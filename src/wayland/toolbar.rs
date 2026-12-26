@@ -13,6 +13,7 @@ use crate::{
         AnnotationStyle, AnnotationTool, LOUPE_ZOOM_MAX, LOUPE_ZOOM_MIN, LoupeShape, PICKER_PRESETS,
     },
     geometry::RectI,
+    ime::{CaretRectLogical, ComposedView},
     text::TextEngine,
     theme::{self, ACCENT_LIME, IconKind, ON_ACCENT, STATUS_RED, TEXT_PRIMARY, TEXT_SECONDARY},
 };
@@ -65,7 +66,20 @@ pub enum ToolbarDrag {
     HueBar,
 }
 
-/// Interactive hit-test result across main capsule, secondary attribute capsule, and HSV picker.
+/// Number of visible rows in the scrollable font picker list.
+pub const FONT_VISIBLE_ROWS: usize = 7;
+
+/// Single row displayed inside the searchable font picker popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontPickerEntry {
+    /// `None` represents `"默认字体"` (clears explicit font override);
+    /// `Some(name)` is an installed system font family name.
+    pub family: Option<String>,
+    /// `true` when this system font is in the user's `recent_fonts` MRU list.
+    pub is_recent: bool,
+}
+
+/// Interactive hit-test result across main capsule, secondary attribute capsule, HSV picker, and font picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarHit {
     Tool(AnnotationTool),
@@ -75,6 +89,11 @@ pub enum ToolbarHit {
     ColorSlot(ColorChannel),
     LinkFillColor,
     Eyedropper,
+    FontButton,
+    FontPickerPanel,
+    FontSearchInput,
+    FontSearchClear,
+    FontListItem(usize),
     Slider(SliderKind),
     LoupeShape(LoupeShape),
     LoupeBadgeToggle,
@@ -83,8 +102,8 @@ pub enum ToolbarHit {
     PickerPreset(usize),
 }
 
-/// Read-only snapshot of editor state driving toolbar layout, slider readouts, and picker UI.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Read-only snapshot of editor state driving toolbar layout, slider readouts, and popovers.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolbarState {
     pub active_tool: Option<AnnotationTool>,
     pub selected_item_tool: Option<AnnotationTool>,
@@ -93,6 +112,12 @@ pub struct ToolbarState {
     pub can_redo: bool,
     pub active_color_channel: ColorChannel,
     pub color_picker_open: bool,
+    pub font_picker_open: bool,
+    pub font_search_view: ComposedView,
+    pub font_entries: Vec<FontPickerEntry>,
+    pub font_highlighted: usize,
+    pub font_scroll_offset: usize,
+    pub font_caret_visible: bool,
     pub eyedropper_active: bool,
     pub picker_hsv: (f32, f32, f32),
 }
@@ -121,9 +146,19 @@ impl ToolbarState {
         self.show_attributes() && self.effective_tool() != Some(AnnotationTool::Mosaic)
     }
 
+    /// Show the font selector pill in the secondary attribute capsule (for `Text`).
+    pub fn has_font_control(&self) -> bool {
+        self.effective_tool() == Some(AnnotationTool::Text)
+    }
+
+    /// Whether the searchable font picker popover should currently be rendered.
+    pub fn show_font_picker(&self) -> bool {
+        self.font_picker_open && self.has_font_control()
+    }
+
     /// Whether the collapsible HSV color picker popover should currently be rendered.
     pub fn show_color_picker(&self) -> bool {
-        self.color_picker_open && self.has_color_control()
+        self.color_picker_open && self.has_color_control() && !self.show_font_picker()
     }
 
     /// Effective active color channel (forced to `Stroke` when tool has no fill channel).
@@ -343,6 +378,7 @@ const COLOR_SLOT_SIZE: f32 = 24.0;
 const LINK_BTN_SIZE: f32 = 20.0;
 const COLOR_SLOT_GAP: f32 = 4.0;
 const PICKER_BTN_SIZE: f32 = 22.0;
+const FONT_BTN_W: f32 = 116.0;
 const LOUPE_SHAPE_W: f32 = 40.0;
 const LOUPE_BADGE_W: f32 = 48.0;
 const PILL_H: f32 = 22.0;
@@ -362,6 +398,13 @@ const PICKER_SV_H: f32 = 114.0;
 const PICKER_HUE_H: f32 = 14.0;
 const PICKER_PRESET_SIZE: f32 = 18.0;
 const PICKER_PRESET_GAP: f32 = 3.75; // 9 * 18 + 8 * 3.75 = 192.0
+
+const FONT_PICKER_W: f32 = 244.0;
+const FONT_PICKER_H: f32 = 260.0;
+const FONT_PICKER_PAD: f32 = 10.0;
+const FONT_SEARCH_H: f32 = 28.0;
+const FONT_LIST_TOP_OFF: f32 = 48.0;
+const FONT_ROW_H: f32 = 28.0;
 
 /// Ordered list of the 11 tool buttons in the main capsule.
 pub const TOOLBAR_TOOLS: [(AnnotationTool, IconKind); 11] = [
@@ -397,6 +440,7 @@ struct AttrBlueprint {
     has_stroke_slot: bool,
     has_fill_slot: bool,
     has_picker_btn: bool,
+    has_font_picker: bool,
     has_loupe_shapes: bool,
     has_loupe_badge_toggle: bool,
     sliders: Vec<SliderBlueprint>,
@@ -413,12 +457,13 @@ struct SliderBlueprint {
 }
 
 impl AttrBlueprint {
-    fn for_state(state: ToolbarState) -> Self {
+    fn for_state(state: &ToolbarState) -> Self {
         match state.effective_tool() {
             Some(AnnotationTool::Rect | AnnotationTool::Ellipse) => Self {
                 has_stroke_slot: true,
                 has_fill_slot: true,
                 has_picker_btn: true,
+                has_font_picker: false,
                 has_loupe_shapes: false,
                 has_loupe_badge_toggle: false,
                 sliders: vec![
@@ -460,6 +505,7 @@ impl AttrBlueprint {
                 has_stroke_slot: true,
                 has_fill_slot: false,
                 has_picker_btn: true,
+                has_font_picker: false,
                 has_loupe_shapes: false,
                 has_loupe_badge_toggle: false,
                 sliders: vec![
@@ -483,10 +529,39 @@ impl AttrBlueprint {
                     },
                 ],
             },
-            Some(AnnotationTool::Text | AnnotationTool::StepBadge) => Self {
+            Some(AnnotationTool::Text) => Self {
                 has_stroke_slot: true,
                 has_fill_slot: false,
                 has_picker_btn: true,
+                has_font_picker: true,
+                has_loupe_shapes: false,
+                has_loupe_badge_toggle: false,
+                sliders: vec![
+                    SliderBlueprint {
+                        kind: SliderKind::FontSize,
+                        label: "字号",
+                        label_w: 26.0,
+                        track_w: SLIDER_TRACK_STD,
+                        min: 12.0,
+                        max: 48.0,
+                        snaps: SNAPS_FONT,
+                    },
+                    SliderBlueprint {
+                        kind: SliderKind::StrokeOpacity,
+                        label: "透明",
+                        label_w: 26.0,
+                        track_w: SLIDER_TRACK_STD,
+                        min: 0.0,
+                        max: 100.0,
+                        snaps: SNAPS_OPACITY,
+                    },
+                ],
+            },
+            Some(AnnotationTool::StepBadge) => Self {
+                has_stroke_slot: true,
+                has_fill_slot: false,
+                has_picker_btn: true,
+                has_font_picker: false,
                 has_loupe_shapes: false,
                 has_loupe_badge_toggle: false,
                 sliders: vec![
@@ -514,6 +589,7 @@ impl AttrBlueprint {
                 has_stroke_slot: false,
                 has_fill_slot: false,
                 has_picker_btn: false,
+                has_font_picker: false,
                 has_loupe_shapes: false,
                 has_loupe_badge_toggle: false,
                 sliders: vec![SliderBlueprint {
@@ -530,6 +606,7 @@ impl AttrBlueprint {
                 has_stroke_slot: true,
                 has_fill_slot: false,
                 has_picker_btn: true,
+                has_font_picker: false,
                 has_loupe_shapes: true,
                 has_loupe_badge_toggle: true,
                 sliders: vec![SliderBlueprint {
@@ -546,6 +623,7 @@ impl AttrBlueprint {
                 has_stroke_slot: false,
                 has_fill_slot: false,
                 has_picker_btn: false,
+                has_font_picker: false,
                 has_loupe_shapes: false,
                 has_loupe_badge_toggle: false,
                 sliders: Vec::new(),
@@ -553,10 +631,7 @@ impl AttrBlueprint {
         }
     }
 
-    fn width(&self) -> f32 {
-        let mut w = ATTR_PAD_X * 2.0;
-        let mut need_sep = false;
-
+    fn color_cluster_width(&self) -> f32 {
         let mut color_w = 0.0_f32;
         if self.has_stroke_slot {
             color_w += COLOR_SLOT_SIZE;
@@ -573,8 +648,36 @@ impl AttrBlueprint {
             }
             color_w += PICKER_BTN_SIZE;
         }
+        color_w
+    }
+
+    fn font_btn_offset_x(&self) -> Option<f32> {
+        if !self.has_font_picker {
+            return None;
+        }
+        let mut x = ATTR_PAD_X;
+        let color_w = self.color_cluster_width();
+        if color_w > 0.0 {
+            x += color_w + SEP_W;
+        }
+        Some(x)
+    }
+
+    fn width(&self) -> f32 {
+        let mut w = ATTR_PAD_X * 2.0;
+        let mut need_sep = false;
+
+        let color_w = self.color_cluster_width();
         if color_w > 0.0 {
             w += color_w;
+            need_sep = true;
+        }
+
+        if self.has_font_picker {
+            if need_sep {
+                w += SEP_W;
+            }
+            w += FONT_BTN_W;
             need_sep = true;
         }
 
@@ -603,17 +706,20 @@ impl AttrBlueprint {
     }
 }
 
-/// Computed logical geometry for main capsule, secondary attribute capsule, and HSV picker popover.
+/// Computed logical geometry for main capsule, secondary attribute capsule, HSV picker, and font picker.
 #[derive(Debug, Clone)]
 pub struct ToolbarLayout {
     pub main_rect: (f32, f32, f32, f32),
     pub attr_rect: Option<(f32, f32, f32, f32)>,
     pub picker_rect: Option<(f32, f32, f32, f32)>,
+    pub font_picker_rect: Option<(f32, f32, f32, f32)>,
     main_seps: [f32; 2],
     attr_seps: Vec<f32>,
     sliders: Vec<SnapSlider>,
     sv_rect: Option<(f32, f32, f32, f32)>,
     hue_rect: Option<(f32, f32, f32, f32)>,
+    font_search_rect: Option<(f32, f32, f32, f32)>,
+    font_list_rect: Option<(f32, f32, f32, f32)>,
     items: Vec<HitItem>,
 }
 
@@ -634,7 +740,7 @@ impl ToolbarLayout {
     }
 
     /// Secondary attribute capsule logical dimensions `(width, height)`.
-    pub fn attr_size(state: ToolbarState) -> (f32, f32) {
+    pub fn attr_size(state: &ToolbarState) -> (f32, f32) {
         let bp = AttrBlueprint::for_state(state);
         (bp.width(), ATTR_H)
     }
@@ -643,7 +749,7 @@ impl ToolbarLayout {
     /// with `shadow_pad` logical margin on every side.
     pub fn standalone_surface_size(
         mode: ToolbarMode,
-        state: ToolbarState,
+        state: &ToolbarState,
         shadow_pad: u32,
     ) -> (u32, u32) {
         Self::standalone_surface_size_with_top_pad(mode, state, shadow_pad, 0)
@@ -653,7 +759,7 @@ impl ToolbarLayout {
     /// with `shadow_pad` on all sides plus `extra_top_pad` transparent headroom for hover tooltips.
     pub fn standalone_surface_size_with_top_pad(
         mode: ToolbarMode,
-        state: ToolbarState,
+        state: &ToolbarState,
         shadow_pad: u32,
         extra_top_pad: u32,
     ) -> (u32, u32) {
@@ -666,6 +772,8 @@ impl ToolbarLayout {
         };
         let (pw, ph) = if state.show_color_picker() {
             (PICKER_W, ATTR_GAP_Y + PICKER_H)
+        } else if state.show_font_picker() {
+            (FONT_PICKER_W, ATTR_GAP_Y + FONT_PICKER_H)
         } else {
             (0.0, 0.0)
         };
@@ -680,12 +788,13 @@ impl ToolbarLayout {
         bounds_w: u32,
         bounds_h: u32,
         mode: ToolbarMode,
-        state: ToolbarState,
+        state: &ToolbarState,
     ) -> Self {
         let (mw, mh) = Self::main_size(mode);
         let show_attr = state.show_attributes();
+        let bp = AttrBlueprint::for_state(state);
         let (aw, ah) = if show_attr {
-            Self::attr_size(state)
+            (bp.width(), ATTR_H)
         } else {
             (0.0, 0.0)
         };
@@ -726,34 +835,55 @@ impl ToolbarLayout {
             None
         };
 
+        let place_popover = |anchor_x: f32, ay: f32, pop_w: f32, pop_h: f32| {
+            let px = anchor_x.clamp(margin, (bw - pop_w - margin).max(margin));
+            let below_attr = ay + ah + ATTR_GAP_Y;
+            let top_most = main_y.min(ay);
+            let py = if !attr_above && below_attr + pop_h + margin <= bh {
+                below_attr
+            } else if top_most - ATTR_GAP_Y - pop_h >= margin {
+                top_most - ATTR_GAP_Y - pop_h
+            } else if below_attr + pop_h + margin <= bh {
+                below_attr
+            } else {
+                (bh - pop_h - margin).max(margin)
+            };
+            (px, py)
+        };
+
         let picker_origin = if let Some((ax, ay)) = attr_origin
             && state.show_color_picker()
         {
-            let px = ax.clamp(margin, (bw - PICKER_W - margin).max(margin));
-            let below_attr = ay + ah + ATTR_GAP_Y;
-            let top_most = main_y.min(ay);
-            let py = if !attr_above && below_attr + PICKER_H + margin <= bh {
-                below_attr
-            } else if top_most - ATTR_GAP_Y - PICKER_H >= margin {
-                top_most - ATTR_GAP_Y - PICKER_H
-            } else if below_attr + PICKER_H + margin <= bh {
-                below_attr
-            } else {
-                (bh - PICKER_H - margin).max(margin)
-            };
-            Some((px, py))
+            Some(place_popover(ax, ay, PICKER_W, PICKER_H))
         } else {
             None
         };
 
-        Self::build(main_x, main_y, attr_origin, picker_origin, mode, state)
+        let font_picker_origin = if let Some((ax, ay)) = attr_origin
+            && state.show_font_picker()
+        {
+            let anchor_x = ax + bp.font_btn_offset_x().unwrap_or(0.0);
+            Some(place_popover(anchor_x, ay, FONT_PICKER_W, FONT_PICKER_H))
+        } else {
+            None
+        };
+
+        Self::build(
+            main_x,
+            main_y,
+            attr_origin,
+            picker_origin,
+            font_picker_origin,
+            mode,
+            state,
+        )
     }
 
     /// Compute layout inside a standalone floating surface starting at `(pad, pad)`.
     pub fn compute_standalone(
         pad: f32,
         mode: ToolbarMode,
-        state: ToolbarState,
+        state: &ToolbarState,
         attr_above: bool,
     ) -> Self {
         Self::compute_standalone_with_top_pad(pad, pad, mode, state, attr_above)
@@ -764,58 +894,89 @@ impl ToolbarLayout {
         pad_x: f32,
         pad_top: f32,
         mode: ToolbarMode,
-        state: ToolbarState,
+        state: &ToolbarState,
         attr_above: bool,
     ) -> Self {
         let (mw, mh) = Self::main_size(mode);
         let show_attr = state.show_attributes();
-        let show_picker = state.show_color_picker();
+        let show_color = state.show_color_picker();
+        let show_font = state.show_font_picker();
+        let bp = AttrBlueprint::for_state(state);
         let (aw, ah) = if show_attr {
-            Self::attr_size(state)
+            (bp.width(), ATTR_H)
         } else {
             (0.0, 0.0)
         };
-        let outer_w = mw.max(aw).max(if show_picker { PICKER_W } else { 0.0 });
+        let pop_w = if show_color {
+            PICKER_W
+        } else if show_font {
+            FONT_PICKER_W
+        } else {
+            0.0
+        };
+        let outer_w = mw.max(aw).max(pop_w);
         let main_x = pad_x + (outer_w - mw) * 0.5;
         let ax = pad_x + (outer_w - aw) * 0.5;
         let px = ax.clamp(pad_x, (pad_x + outer_w - PICKER_W).max(pad_x));
+        let fx = (ax + bp.font_btn_offset_x().unwrap_or(0.0))
+            .clamp(pad_x, (pad_x + outer_w - FONT_PICKER_W).max(pad_x));
 
-        let (main_y, attr_origin, picker_origin) = if show_attr {
+        let (main_y, attr_origin, picker_origin, font_picker_origin) = if show_attr {
             if attr_above {
-                if show_picker {
+                if show_color {
                     let py = pad_top;
                     let ay = py + PICKER_H + ATTR_GAP_Y;
                     let my = ay + ah + ATTR_GAP_Y;
-                    (my, Some((ax, ay)), Some((px, py)))
+                    (my, Some((ax, ay)), Some((px, py)), None)
+                } else if show_font {
+                    let fy = pad_top;
+                    let ay = fy + FONT_PICKER_H + ATTR_GAP_Y;
+                    let my = ay + ah + ATTR_GAP_Y;
+                    (my, Some((ax, ay)), None, Some((fx, fy)))
                 } else {
                     let ay = pad_top;
                     let my = ay + ah + ATTR_GAP_Y;
-                    (my, Some((ax, ay)), None)
+                    (my, Some((ax, ay)), None, None)
                 }
             } else {
                 let my = pad_top;
                 let ay = my + mh + ATTR_GAP_Y;
-                let picker = if show_picker {
+                let picker = if show_color {
                     Some((px, ay + ah + ATTR_GAP_Y))
                 } else {
                     None
                 };
-                (my, Some((ax, ay)), picker)
+                let font_picker = if show_font {
+                    Some((fx, ay + ah + ATTR_GAP_Y))
+                } else {
+                    None
+                };
+                (my, Some((ax, ay)), picker, font_picker)
             }
         } else {
-            (pad_top, None, None)
+            (pad_top, None, None, None)
         };
 
-        Self::build(main_x, main_y, attr_origin, picker_origin, mode, state)
+        Self::build(
+            main_x,
+            main_y,
+            attr_origin,
+            picker_origin,
+            font_picker_origin,
+            mode,
+            state,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         main_x: f32,
         main_y: f32,
         attr_origin: Option<(f32, f32)>,
         picker_origin: Option<(f32, f32)>,
+        font_picker_origin: Option<(f32, f32)>,
         mode: ToolbarMode,
-        state: ToolbarState,
+        state: &ToolbarState,
     ) -> Self {
         let (mw, mh) = Self::main_size(mode);
         let mut items = Vec::with_capacity(36);
@@ -981,6 +1142,22 @@ impl ToolbarLayout {
                 need_sep = true;
             }
 
+            if bp.has_font_picker {
+                if need_sep {
+                    attr_seps.push(acx + SEP_W * 0.5);
+                    acx += SEP_W;
+                }
+                items.push(HitItem {
+                    hit: ToolbarHit::FontButton,
+                    x: acx,
+                    y: ay + (ah - PILL_H) * 0.5,
+                    w: FONT_BTN_W,
+                    h: PILL_H,
+                });
+                acx += FONT_BTN_W;
+                need_sep = true;
+            }
+
             if bp.has_loupe_shapes {
                 if need_sep {
                     attr_seps.push(acx + SEP_W * 0.5);
@@ -1102,15 +1279,80 @@ impl ToolbarLayout {
             }
         }
 
+        let mut font_picker_rect = None;
+        let mut font_search_rect = None;
+        let mut font_list_rect = None;
+        if let Some((fx, fy)) = font_picker_origin {
+            font_picker_rect = Some((fx, fy, FONT_PICKER_W, FONT_PICKER_H));
+            // Panel background hit item goes first so child controls pushed after take top priority.
+            items.push(HitItem {
+                hit: ToolbarHit::FontPickerPanel,
+                x: fx,
+                y: fy,
+                w: FONT_PICKER_W,
+                h: FONT_PICKER_H,
+            });
+
+            let sx = fx + FONT_PICKER_PAD;
+            let sy = fy + FONT_PICKER_PAD;
+            let sw = FONT_PICKER_W - FONT_PICKER_PAD * 2.0;
+            let sh = FONT_SEARCH_H;
+            font_search_rect = Some((sx, sy, sw, sh));
+            items.push(HitItem {
+                hit: ToolbarHit::FontSearchInput,
+                x: sx,
+                y: sy,
+                w: sw,
+                h: sh,
+            });
+
+            if !state.font_search_view.full_text.is_empty() {
+                items.push(HitItem {
+                    hit: ToolbarHit::FontSearchClear,
+                    x: sx + sw - 22.0,
+                    y: sy + 3.0,
+                    w: 20.0,
+                    h: sh - 6.0,
+                });
+            }
+
+            let lx = fx + 8.0;
+            let ly = fy + FONT_LIST_TOP_OFF;
+            let lw = FONT_PICKER_W - 16.0;
+            let lh = FONT_VISIBLE_ROWS as f32 * FONT_ROW_H;
+            font_list_rect = Some((lx, ly, lw, lh));
+
+            let has_scrollbar = state.font_entries.len() > FONT_VISIBLE_ROWS;
+            let row_w = lw - if has_scrollbar { 7.0 } else { 0.0 };
+            let max_scroll = state.font_entries.len().saturating_sub(FONT_VISIBLE_ROWS);
+            let start_idx = state.font_scroll_offset.min(max_scroll);
+            for vis_i in 0..FONT_VISIBLE_ROWS {
+                let entry_idx = start_idx + vis_i;
+                if entry_idx >= state.font_entries.len() {
+                    break;
+                }
+                items.push(HitItem {
+                    hit: ToolbarHit::FontListItem(entry_idx),
+                    x: lx,
+                    y: ly + vis_i as f32 * FONT_ROW_H,
+                    w: row_w,
+                    h: FONT_ROW_H,
+                });
+            }
+        }
+
         Self {
             main_rect: (main_x, main_y, mw, mh),
             attr_rect,
             picker_rect,
+            font_picker_rect,
             main_seps: [sep1, sep2],
             attr_seps,
             sliders,
             sv_rect,
             hue_rect,
+            font_search_rect,
+            font_list_rect,
             items,
         }
     }
@@ -1128,6 +1370,16 @@ impl ToolbarLayout {
     /// Logical bounding rect `(x, y, w, h)` of the HSV Hue rainbow bar when open.
     pub fn hue_rect(&self) -> Option<(f32, f32, f32, f32)> {
         self.hue_rect
+    }
+
+    /// Logical bounding rect `(x, y, w, h)` of the font picker search input when open.
+    pub fn font_search_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        self.font_search_rect
+    }
+
+    /// Logical bounding rect `(x, y, w, h)` of the scrollable font list area when open.
+    pub fn font_list_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        self.font_list_rect
     }
 
     /// Hit-test a surface-local logical point `(px, py)` against all interactive controls.
@@ -1152,7 +1404,7 @@ impl ToolbarLayout {
     }
 
     /// Return `true` when `(px, py)` lies inside the main capsule, secondary attribute capsule,
-    /// or open HSV color picker popover.
+    /// open HSV color picker popover, or open font picker popover.
     pub fn contains_any_capsule(&self, px: f64, py: f64) -> bool {
         let px = px as f32;
         let py = py as f32;
@@ -1161,6 +1413,7 @@ impl ToolbarLayout {
         in_rect(self.main_rect)
             || self.attr_rect.is_some_and(in_rect)
             || self.picker_rect.is_some_and(in_rect)
+            || self.font_picker_rect.is_some_and(in_rect)
     }
 
     /// Draw a floating hover tooltip bubble for `hovered` clamped within `(bounds_w, bounds_h)`.
@@ -1201,16 +1454,19 @@ impl ToolbarLayout {
         );
     }
 
-    /// Render main capsule, attribute capsule (color slots, sliders, shape pills), and optional
-    /// HSV color picker popover onto `pixmap`.
+    /// Render main capsule, attribute capsule (color slots, font selector, sliders, shape pills),
+    /// and optional HSV color picker or searchable font picker popover onto `pixmap`.
+    ///
+    /// Returns the surface-logical [`CaretRectLogical`] of the font search input box when the font
+    /// picker popover is open, so the Wayland host can position Fcitx5's candidate window cleanly.
     pub fn draw(
         &self,
         pixmap: &mut Pixmap,
-        state: ToolbarState,
+        state: &ToolbarState,
         hovered: Option<ToolbarHit>,
         text: &mut TextEngine,
         scale: f32,
-    ) {
+    ) -> Option<CaretRectLogical> {
         let (mx, my, mw, mh) = self.main_rect;
         theme::draw_capsule(pixmap, mx, my, mw, mh, mh * 0.5, true, scale);
 
@@ -1449,6 +1705,20 @@ impl ToolbarLayout {
                     let fg = if active { ON_ACCENT } else { TEXT_PRIMARY };
                     theme::draw_icon(pixmap, IconKind::Eyedropper, cx, cy, 13.0, fg, scale);
                 }
+                ToolbarHit::FontButton => {
+                    draw_font_selector_pill(
+                        pixmap,
+                        item.x,
+                        item.y,
+                        item.w,
+                        item.h,
+                        state.style.font_family.as_deref(),
+                        state.show_font_picker(),
+                        is_hovered,
+                        text,
+                        scale,
+                    );
+                }
                 ToolbarHit::LoupeShape(shape) => {
                     let selected = state.style.loupe_shape == shape;
                     draw_compact_pill(
@@ -1485,7 +1755,11 @@ impl ToolbarLayout {
                 ToolbarHit::Slider(_)
                 | ToolbarHit::PickerSv
                 | ToolbarHit::PickerHue
-                | ToolbarHit::PickerPreset(_) => {}
+                | ToolbarHit::PickerPreset(_)
+                | ToolbarHit::FontPickerPanel
+                | ToolbarHit::FontSearchInput
+                | ToolbarHit::FontSearchClear
+                | ToolbarHit::FontListItem(_) => {}
             }
         }
 
@@ -1510,6 +1784,18 @@ impl ToolbarLayout {
                 scale,
             );
         }
+
+        // Draw searchable system font picker popover on top.
+        if let (Some(fr), Some(sr), Some(lr)) = (
+            self.font_picker_rect,
+            self.font_search_rect,
+            self.font_list_rect,
+        ) {
+            return Some(draw_font_picker_popover(
+                pixmap, fr, sr, lr, state, hovered, text, scale,
+            ));
+        }
+        None
     }
 }
 
@@ -1519,6 +1805,8 @@ pub fn cursor_shape_for_toolbar_hit(hit: ToolbarHit, can_undo: bool, can_redo: b
         ToolbarHit::Undo if !can_undo => Shape::Default,
         ToolbarHit::Redo if !can_redo => Shape::Default,
         ToolbarHit::PickerSv => Shape::Crosshair,
+        ToolbarHit::FontSearchInput => Shape::Text,
+        ToolbarHit::FontPickerPanel => Shape::Default,
         _ => Shape::Pointer,
     }
 }
@@ -1594,6 +1882,11 @@ pub fn tooltip_for_hit(
         ToolbarHit::ColorSlot(ColorChannel::Fill) => Some(("填充".to_owned(), None)),
         ToolbarHit::LinkFillColor => Some(("关联颜色".to_owned(), None)),
         ToolbarHit::Eyedropper => Some(("吸管".to_owned(), None)),
+        ToolbarHit::FontButton => Some(("字体".to_owned(), None)),
+        ToolbarHit::FontSearchClear => Some(("清空".to_owned(), None)),
+        ToolbarHit::FontPickerPanel | ToolbarHit::FontSearchInput | ToolbarHit::FontListItem(_) => {
+            None
+        }
         ToolbarHit::Slider(kind) => {
             let label = match kind {
                 SliderKind::StrokeWidth => "粗细",
@@ -2026,7 +2319,7 @@ fn draw_hsv_picker_popover(
     picker_rect: (f32, f32, f32, f32),
     sv_rect: (f32, f32, f32, f32),
     hue_rect: (f32, f32, f32, f32),
-    state: ToolbarState,
+    state: &ToolbarState,
     hovered: Option<ToolbarHit>,
     items: &[HitItem],
     text: &mut TextEngine,
@@ -2197,6 +2490,586 @@ fn draw_hsv_picker_popover(
         ACCENT_LIME,
         scale,
     );
+}
+
+fn truncate_ui_label(text: &mut TextEngine, raw: &str, font_size: f32, max_w: f32) -> String {
+    if text.measure_label(raw, font_size, false).0 <= max_w {
+        return raw.to_owned();
+    }
+    let ellipsis = "…";
+    let ell_w = text.measure_label(ellipsis, font_size, false).0;
+    let budget = (max_w - ell_w).max(0.0);
+    let mut end = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        let next_end = idx + ch.len_utf8();
+        if text.measure_label(&raw[..next_end], font_size, false).0 > budget {
+            break;
+        }
+        end = next_end;
+    }
+    let mut out = raw[..end].trim_end().to_owned();
+    out.push_str(ellipsis);
+    out
+}
+
+fn truncate_family_label(
+    text: &mut TextEngine,
+    raw: &str,
+    family: &str,
+    font_size: f32,
+    max_w: f32,
+) -> String {
+    if text.measure_annotation_text(raw, font_size, Some(family)).0 <= max_w {
+        return raw.to_owned();
+    }
+    let ellipsis = "…";
+    let ell_w = text
+        .measure_annotation_text(ellipsis, font_size, Some(family))
+        .0;
+    let budget = (max_w - ell_w).max(0.0);
+    let mut end = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        let next_end = idx + ch.len_utf8();
+        if text
+            .measure_annotation_text(&raw[..next_end], font_size, Some(family))
+            .0
+            > budget
+        {
+            break;
+        }
+        end = next_end;
+    }
+    let mut out = raw[..end].trim_end().to_owned();
+    out.push_str(ellipsis);
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_font_selector_pill(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    font_family: Option<&str>,
+    open: bool,
+    hovered: bool,
+    text: &mut TextEngine,
+    scale: f32,
+) {
+    let xf = Transform::from_scale(scale, scale);
+    let r = h * 0.5;
+    let (fill, border, fg, chevron_fg) = if open {
+        (
+            (ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 46),
+            (ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 188),
+            ACCENT_LIME,
+            ACCENT_LIME,
+        )
+    } else if hovered {
+        (
+            (255, 255, 255, 36),
+            (255, 255, 255, 58),
+            TEXT_PRIMARY,
+            TEXT_PRIMARY,
+        )
+    } else {
+        (
+            (255, 255, 255, 18),
+            (255, 255, 255, 32),
+            TEXT_PRIMARY,
+            TEXT_SECONDARY,
+        )
+    };
+
+    if let Some(path) = theme::rounded_rect_path(x, y, w, h, r) {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        paint.set_color_rgba8(fill.0, fill.1, fill.2, fill.3);
+        pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
+
+        let px = 1.0 / scale.max(0.5);
+        let mut bpaint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        bpaint.set_color_rgba8(border.0, border.1, border.2, border.3);
+        let st = Stroke {
+            width: px.max(0.85),
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &bpaint, &st, xf, None);
+    }
+
+    let raw_label = font_family.unwrap_or("默认字体");
+    let label_max_w = (w - 26.0).max(24.0);
+    let label = truncate_ui_label(text, raw_label, 11.0, label_max_w);
+    let line_h = 11.0 * 1.35;
+    text.draw_label(
+        pixmap,
+        &label,
+        x + 8.0,
+        y + (h - line_h) * 0.5,
+        label_max_w,
+        11.0,
+        false,
+        fg,
+        scale,
+    );
+
+    theme::draw_icon(
+        pixmap,
+        IconKind::ChevronDown,
+        x + w - 11.0,
+        y + h * 0.5,
+        11.0,
+        chevron_fg,
+        scale,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_font_picker_popover(
+    pixmap: &mut Pixmap,
+    panel_rect: (f32, f32, f32, f32),
+    search_rect: (f32, f32, f32, f32),
+    list_rect: (f32, f32, f32, f32),
+    state: &ToolbarState,
+    hovered: Option<ToolbarHit>,
+    text: &mut TextEngine,
+    scale: f32,
+) -> CaretRectLogical {
+    let (fx, fy, fw, fh) = panel_rect;
+    let (sx, sy, sw, sh) = search_rect;
+    let (lx, ly, lw, lh) = list_rect;
+    let xf = Transform::from_scale(scale, scale);
+
+    // 1. SkyPath Apple Modern Dark floating popover card.
+    theme::draw_capsule(pixmap, fx, fy, fw, fh, 12.0, true, scale);
+
+    // 2. Inset search input row with magnifying glass icon, live query + preedit, caret, and clear `×`.
+    if let Some(bg) = theme::rounded_rect_path(sx, sy, sw, sh, 7.0) {
+        let mut fill = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        fill.set_color_rgba8(14, 16, 20, 228);
+        pixmap.fill_path(&bg, &fill, FillRule::Winding, xf, None);
+
+        let px = 1.0 / scale.max(0.5);
+        let mut border = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        border.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 138);
+        let st = Stroke {
+            width: px.max(0.95),
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&bg, &border, &st, xf, None);
+    }
+
+    theme::draw_icon(
+        pixmap,
+        IconKind::Search,
+        sx + 13.0,
+        sy + sh * 0.5,
+        12.5,
+        TEXT_SECONDARY,
+        scale,
+    );
+
+    let composed = &state.font_search_view;
+    let has_text = !composed.full_text.is_empty();
+    let text_x = sx + 24.0;
+    let text_max_w = (sw - 24.0 - if has_text { 24.0 } else { 8.0 }).max(32.0);
+    let search_font = 11.5_f32;
+    let search_line_h = search_font * 1.35;
+    let text_y = sy + (sh - search_line_h) * 0.5;
+
+    let caret_surf_x = if !has_text {
+        text.draw_label(
+            pixmap,
+            "搜索字体…",
+            text_x,
+            text_y,
+            text_max_w,
+            search_font,
+            false,
+            (TEXT_SECONDARY.0, TEXT_SECONDARY.1, TEXT_SECONDARY.2, 155),
+            scale,
+        );
+        text_x
+    } else {
+        let full = &composed.full_text;
+        let caret_idx = composed.caret_byte_index.min(full.len());
+        let caret_prefix_w = if caret_idx > 0 && full.is_char_boundary(caret_idx) {
+            text.measure_label(&full[..caret_idx], search_font, false).0
+        } else {
+            0.0
+        };
+
+        // Keep caret inside visible search input field when query overflows.
+        let scroll_x = if caret_prefix_w > text_max_w - 4.0 {
+            caret_prefix_w - (text_max_w - 4.0)
+        } else {
+            0.0
+        };
+
+        // Determine visible slice starting near scroll_x to keep text cleanly clipped on left too.
+        let mut slice_start = 0usize;
+        if scroll_x > 0.5 {
+            for (idx, _) in full.char_indices() {
+                if text.measure_label(&full[..idx], search_font, false).0 >= scroll_x {
+                    slice_start = idx;
+                    break;
+                }
+            }
+        }
+        let visible_str = &full[slice_start..];
+        let vis_caret_rel = caret_idx.saturating_sub(slice_start).min(visible_str.len());
+        let vis_caret_w = if vis_caret_rel > 0 && visible_str.is_char_boundary(vis_caret_rel) {
+            text.measure_label(&visible_str[..vis_caret_rel], search_font, false)
+                .0
+        } else {
+            0.0
+        };
+
+        // Highlight preedit selection range if present.
+        if let Some((sel_s, sel_e)) = composed.preedit_selection_range {
+            let ov_s = sel_s.max(slice_start);
+            let ov_e = sel_e.min(full.len());
+            if ov_s < ov_e
+                && visible_str.is_char_boundary(ov_s - slice_start)
+                && visible_str.is_char_boundary(ov_e - slice_start)
+            {
+                let pre_w = text
+                    .measure_label(&visible_str[..ov_s - slice_start], search_font, false)
+                    .0;
+                let seg_w = text
+                    .measure_label(
+                        &visible_str[ov_s - slice_start..ov_e - slice_start],
+                        search_font,
+                        false,
+                    )
+                    .0;
+                let rx = text_x + pre_w;
+                let rw = seg_w.min((text_x + text_max_w - rx).max(0.0));
+                if rw > 0.5
+                    && let Some(hl) = Rect::from_xywh(rx, text_y, rw, search_line_h)
+                {
+                    let mut hl_paint = Paint::default();
+                    hl_paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 62);
+                    pixmap.fill_rect(hl, &hl_paint, xf, None);
+                }
+            }
+        }
+
+        text.draw_label(
+            pixmap,
+            visible_str,
+            text_x,
+            text_y,
+            text_max_w,
+            search_font,
+            false,
+            TEXT_PRIMARY,
+            scale,
+        );
+
+        // Crisp lime underline beneath active Fcitx5 preedit string.
+        if let Some((pre_s, pre_e)) = composed.preedit_range {
+            let ov_s = pre_s.max(slice_start);
+            let ov_e = pre_e.min(full.len());
+            if ov_s < ov_e
+                && visible_str.is_char_boundary(ov_s - slice_start)
+                && visible_str.is_char_boundary(ov_e - slice_start)
+            {
+                let pre_w = text
+                    .measure_label(&visible_str[..ov_s - slice_start], search_font, false)
+                    .0;
+                let seg_w = text
+                    .measure_label(
+                        &visible_str[ov_s - slice_start..ov_e - slice_start],
+                        search_font,
+                        false,
+                    )
+                    .0;
+                let ux0 = text_x + pre_w;
+                let ux1 = (ux0 + seg_w.max(4.0)).min(text_x + text_max_w);
+                let uy = sy + sh - 5.0;
+                if ux1 > ux0 {
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(ux0, uy);
+                    pb.line_to(ux1, uy);
+                    if let Some(ul) = pb.finish() {
+                        let mut ul_paint = Paint {
+                            anti_alias: true,
+                            ..Paint::default()
+                        };
+                        ul_paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 255);
+                        let st = Stroke {
+                            width: 1.6,
+                            ..Stroke::default()
+                        };
+                        pixmap.stroke_path(&ul, &ul_paint, &st, xf, None);
+                    }
+                }
+            }
+        }
+
+        (text_x + vis_caret_w).min(text_x + text_max_w)
+    };
+
+    // Blinking search input caret.
+    if state.font_caret_visible
+        && !composed.caret_hidden
+        && let Some(cr) = Rect::from_xywh(caret_surf_x, sy + 6.0, 1.6, sh - 12.0)
+    {
+        let mut cp = Paint::default();
+        cp.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 255);
+        pixmap.fill_rect(cr, &cp, xf, None);
+    }
+
+    // Optional clear `×` button when query is non-empty.
+    if has_text {
+        let clear_cx = sx + sw - 12.0;
+        let clear_cy = sy + sh * 0.5;
+        let clear_hov = hovered == Some(ToolbarHit::FontSearchClear);
+        if clear_hov && let Some(bg) = PathBuilder::from_circle(clear_cx, clear_cy, 8.0) {
+            let mut p = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            p.set_color_rgba8(255, 255, 255, 34);
+            pixmap.fill_path(&bg, &p, FillRule::Winding, xf, None);
+        }
+        let fg = if clear_hov {
+            TEXT_PRIMARY
+        } else {
+            TEXT_SECONDARY
+        };
+        theme::draw_icon(
+            pixmap,
+            IconKind::Cancel,
+            clear_cx,
+            clear_cy,
+            10.5,
+            fg,
+            scale,
+        );
+    }
+
+    // 3. Subtle horizontal divider between search bar and list.
+    let div_y = sy + sh + 5.0;
+    if let Some(div) = Rect::from_xywh(
+        fx + FONT_PICKER_PAD,
+        div_y,
+        fw - FONT_PICKER_PAD * 2.0,
+        (1.0 / scale.max(0.5)).max(0.75),
+    ) {
+        let mut p = Paint::default();
+        p.set_color_rgba8(255, 255, 255, 24);
+        pixmap.fill_rect(div, &p, xf, None);
+    }
+
+    // 4. Scrollable font list (or empty state).
+    let total = state.font_entries.len();
+    if total == 0 {
+        text.draw_label_centered(
+            pixmap,
+            "未找到匹配字体",
+            lx,
+            ly,
+            lw,
+            lh,
+            12.0,
+            false,
+            TEXT_SECONDARY,
+            scale,
+        );
+    } else {
+        let has_scrollbar = total > FONT_VISIBLE_ROWS;
+        let row_w = lw - if has_scrollbar { 7.0 } else { 0.0 };
+        let max_scroll = total.saturating_sub(FONT_VISIBLE_ROWS);
+        let start_idx = state.font_scroll_offset.min(max_scroll);
+        let cfg_default_label = text.font_config().annotation_family().map(str::to_owned);
+
+        for vis_i in 0..FONT_VISIBLE_ROWS {
+            let entry_idx = start_idx + vis_i;
+            let Some(entry) = state.font_entries.get(entry_idx) else {
+                break;
+            };
+            let ry = ly + vis_i as f32 * FONT_ROW_H;
+            let is_selected = match (&entry.family, &state.style.font_family) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            };
+            let is_highlighted = entry_idx == state.font_highlighted;
+            let is_hovered = hovered == Some(ToolbarHit::FontListItem(entry_idx));
+
+            if (is_highlighted || is_hovered)
+                && let Some(hl) =
+                    theme::rounded_rect_path(lx, ry + 1.0, row_w, FONT_ROW_H - 2.0, 6.0)
+            {
+                let mut fill = Paint {
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                if is_highlighted {
+                    fill.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 34);
+                } else {
+                    fill.set_color_rgba8(255, 255, 255, 24);
+                }
+                pixmap.fill_path(&hl, &fill, FillRule::Winding, xf, None);
+
+                if is_highlighted {
+                    let mut border = Paint {
+                        anti_alias: true,
+                        ..Paint::default()
+                    };
+                    border.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 128);
+                    let st = Stroke {
+                        width: (1.0 / scale.max(0.5)).max(0.85),
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(&hl, &border, &st, xf, None);
+                }
+            }
+
+            if is_selected {
+                theme::draw_icon(
+                    pixmap,
+                    IconKind::CopyCheck,
+                    lx + 11.0,
+                    ry + FONT_ROW_H * 0.5,
+                    12.0,
+                    ACCENT_LIME,
+                    scale,
+                );
+            }
+
+            // Optional right-aligned subtle tag ("最近" or configured default family name).
+            let mut right_tag_w = 0.0_f32;
+            if entry.is_recent {
+                let tag_w = 26.0;
+                right_tag_w = tag_w + 4.0;
+                text.draw_label_centered(
+                    pixmap,
+                    "最近",
+                    lx + row_w - tag_w - 4.0,
+                    ry,
+                    tag_w,
+                    FONT_ROW_H,
+                    9.5,
+                    false,
+                    TEXT_SECONDARY,
+                    scale,
+                );
+            } else if entry.family.is_none()
+                && let Some(cfg_fam) = cfg_default_label.as_deref()
+            {
+                let max_tag = 72.0_f32;
+                let tag = truncate_ui_label(text, cfg_fam, 9.5, max_tag);
+                let (tw, _) = text.measure_label(&tag, 9.5, false);
+                let tag_w = tw.min(max_tag);
+                right_tag_w = tag_w + 8.0;
+                text.draw_label(
+                    pixmap,
+                    &tag,
+                    lx + row_w - tag_w - 6.0,
+                    ry + (FONT_ROW_H - 9.5 * 1.35) * 0.5,
+                    tag_w + 2.0,
+                    9.5,
+                    false,
+                    (TEXT_SECONDARY.0, TEXT_SECONDARY.1, TEXT_SECONDARY.2, 190),
+                    scale,
+                );
+            }
+
+            let label_x = lx + 23.0;
+            let label_max_w = (row_w - 23.0 - right_tag_w - 6.0).max(40.0);
+            let fg = if is_selected {
+                ACCENT_LIME
+            } else {
+                TEXT_PRIMARY
+            };
+            let row_font = 12.0_f32;
+            let row_y_text = ry + (FONT_ROW_H - row_font * 1.35) * 0.5;
+
+            match &entry.family {
+                None => {
+                    text.draw_label(
+                        pixmap,
+                        "默认字体",
+                        label_x,
+                        row_y_text,
+                        label_max_w,
+                        row_font,
+                        false,
+                        fg,
+                        scale,
+                    );
+                }
+                Some(fam) => {
+                    let display = truncate_family_label(text, fam, fam, row_font, label_max_w);
+                    text.draw_label_with_family(
+                        pixmap,
+                        &display,
+                        label_x,
+                        row_y_text,
+                        label_max_w,
+                        row_font,
+                        Some(fam),
+                        fg,
+                        scale,
+                    );
+                }
+            }
+        }
+
+        // 5. Thin subtle scrollbar indicator when list overflows.
+        if has_scrollbar {
+            let track_x = lx + lw - 3.5;
+            let track_y = ly + 2.0;
+            let track_h = (lh - 4.0).max(20.0);
+            let thumb_h =
+                ((FONT_VISIBLE_ROWS as f32 / total as f32) * track_h).clamp(18.0, track_h);
+            let ratio = if max_scroll > 0 {
+                start_idx as f32 / max_scroll as f32
+            } else {
+                0.0
+            };
+            let thumb_y = track_y + ratio * (track_h - thumb_h);
+
+            if let Some(track_p) = theme::rounded_rect_path(track_x, track_y, 3.0, track_h, 1.5) {
+                let mut tp = Paint {
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                tp.set_color_rgba8(255, 255, 255, 20);
+                pixmap.fill_path(&track_p, &tp, FillRule::Winding, xf, None);
+            }
+            if let Some(thumb_p) = theme::rounded_rect_path(track_x, thumb_y, 3.0, thumb_h, 1.5) {
+                let mut thp = Paint {
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                thp.set_color_rgba8(255, 255, 255, 96);
+                pixmap.fill_path(&thumb_p, &thp, FillRule::Winding, xf, None);
+            }
+        }
+    }
+
+    CaretRectLogical::new(
+        caret_surf_x.round() as i32,
+        sy.round() as i32,
+        2,
+        sh.round().max(18.0) as i32,
+    )
 }
 
 #[inline]
@@ -2409,6 +3282,16 @@ fn fill_checker_rect(pixmap: &mut Pixmap, rect: (f32, f32, f32, f32), corner_r: 
 mod tests {
     use super::*;
 
+    fn empty_composed_view() -> ComposedView {
+        ComposedView {
+            full_text: String::new(),
+            preedit_range: None,
+            preedit_selection_range: None,
+            caret_byte_index: 0,
+            caret_hidden: false,
+        }
+    }
+
     fn sample_state(tool: Option<AnnotationTool>, picker_open: bool) -> ToolbarState {
         ToolbarState {
             active_tool: tool,
@@ -2418,6 +3301,12 @@ mod tests {
             can_redo: false,
             active_color_channel: ColorChannel::Stroke,
             color_picker_open: picker_open,
+            font_picker_open: false,
+            font_search_view: empty_composed_view(),
+            font_entries: Vec::new(),
+            font_highlighted: 0,
+            font_scroll_offset: 0,
+            font_caret_visible: true,
             eyedropper_active: false,
             picker_hsv: rgb_to_hsv(200, 245, 38),
         }
@@ -2515,7 +3404,7 @@ mod tests {
             1920,
             1080,
             ToolbarMode::Overlay,
-            rect_state,
+            &rect_state,
         );
         assert!(layout.attr_rect.is_some());
         assert!(layout.picker_rect.is_some());
@@ -2541,7 +3430,7 @@ mod tests {
             1920,
             1080,
             ToolbarMode::Overlay,
-            loupe_state,
+            &loupe_state,
         );
         assert!(
             loupe_layout
@@ -2561,14 +3450,14 @@ mod tests {
         assert!(loupe_layout.slider(SliderKind::LoupeZoom).is_some());
 
         // Standalone pin toolbar with picker open renders cleanly at fractional scale 1.25x.
-        let (sw, sh) = ToolbarLayout::standalone_surface_size(ToolbarMode::Pin, rect_state, 16);
+        let (sw, sh) = ToolbarLayout::standalone_surface_size(ToolbarMode::Pin, &rect_state, 16);
         let standalone =
-            ToolbarLayout::compute_standalone(16.0, ToolbarMode::Pin, rect_state, false);
+            ToolbarLayout::compute_standalone(16.0, ToolbarMode::Pin, &rect_state, false);
         let mut pix = Pixmap::new((sw as f32 * 1.25) as u32, (sh as f32 * 1.25) as u32).unwrap();
         let mut text = TextEngine::new();
         standalone.draw(
             &mut pix,
-            rect_state,
+            &rect_state,
             Some(ToolbarHit::ColorSlot(ColorChannel::Fill)),
             &mut text,
             1.25,
@@ -2585,10 +3474,11 @@ mod tests {
             1280,
             720,
             ToolbarMode::Overlay,
-            state,
+            &state,
         );
         assert!(layout.attr_rect.is_none());
         assert!(layout.picker_rect.is_none());
+        assert!(layout.font_picker_rect.is_none());
     }
 
     #[test]
@@ -2617,6 +3507,8 @@ mod tests {
             ToolbarHit::ColorSlot(ColorChannel::Fill),
             ToolbarHit::LinkFillColor,
             ToolbarHit::Eyedropper,
+            ToolbarHit::FontButton,
+            ToolbarHit::FontSearchClear,
             ToolbarHit::Slider(SliderKind::StrokeWidth),
             ToolbarHit::Slider(SliderKind::StrokeOpacity),
             ToolbarHit::Slider(SliderKind::FillOpacity),
@@ -2660,6 +3552,35 @@ mod tests {
         );
 
         assert_eq!(
+            tooltip_for_hit(ToolbarHit::FontButton, ToolbarMode::Overlay, &km),
+            Some(("字体".to_owned(), None))
+        );
+        assert_eq!(
+            tooltip_for_hit(ToolbarHit::FontPickerPanel, ToolbarMode::Overlay, &km),
+            None
+        );
+        assert_eq!(
+            tooltip_for_hit(ToolbarHit::FontSearchInput, ToolbarMode::Overlay, &km),
+            None
+        );
+        assert_eq!(
+            tooltip_for_hit(ToolbarHit::FontListItem(0), ToolbarMode::Overlay, &km),
+            None
+        );
+        assert_eq!(
+            cursor_shape_for_toolbar_hit(ToolbarHit::FontSearchInput, false, false),
+            Shape::Text
+        );
+        assert_eq!(
+            cursor_shape_for_toolbar_hit(ToolbarHit::FontPickerPanel, false, false),
+            Shape::Default
+        );
+        assert_eq!(
+            cursor_shape_for_toolbar_hit(ToolbarHit::FontButton, false, false),
+            Shape::Pointer
+        );
+
+        assert_eq!(
             cursor_shape_for_toolbar_hit(ToolbarHit::Undo, false, true),
             Shape::Default
         );
@@ -2691,16 +3612,22 @@ mod tests {
             can_redo: false,
             active_color_channel: ColorChannel::Fill,
             color_picker_open: true,
+            font_picker_open: false,
+            font_search_view: empty_composed_view(),
+            font_entries: Vec::new(),
+            font_highlighted: 0,
+            font_scroll_offset: 0,
+            font_caret_visible: true,
             eyedropper_active: false,
             picker_hsv: rgb_to_hsv(0xF5, 0xB8, 0x2E),
         };
         assert_eq!(state.active_channel_rgba(), [0xF5, 0xB8, 0x2E, 128]);
 
-        let (sw, sh) = ToolbarLayout::standalone_surface_size(ToolbarMode::Pin, state, 16);
-        let layout = ToolbarLayout::compute_standalone(16.0, ToolbarMode::Pin, state, false);
+        let (sw, sh) = ToolbarLayout::standalone_surface_size(ToolbarMode::Pin, &state, 16);
+        let layout = ToolbarLayout::compute_standalone(16.0, ToolbarMode::Pin, &state, false);
         let mut pix = Pixmap::new(sw, sh).unwrap();
         let mut text = TextEngine::new();
-        layout.draw(&mut pix, state, None, &mut text, 1.0);
+        layout.draw(&mut pix, &state, None, &mut text, 1.0);
 
         // Inspect actual pixel on Stroke slot's ring (offset +7px from center): must be Scene lime!
         let sr = layout
@@ -2725,5 +3652,125 @@ mod tests {
             f_px.red() > 225 && (160..=205).contains(&f_px.green()) && f_px.blue() < 70,
             "Fill slot disc must render Amber #F5B82E, got {f_px:?}"
         );
+    }
+
+    #[test]
+    fn text_tool_font_picker_layout_hit_testing_and_render() {
+        let mut state = sample_state(Some(AnnotationTool::Text), false);
+        state.font_picker_open = true;
+        state.font_search_view = ComposedView {
+            full_text: "sans".to_owned(),
+            preedit_range: None,
+            preedit_selection_range: None,
+            caret_byte_index: 4,
+            caret_hidden: false,
+        };
+        state.font_entries = (0..12)
+            .map(|i| FontPickerEntry {
+                family: if i == 0 {
+                    None
+                } else {
+                    Some(format!("FontFamily {i}"))
+                },
+                is_recent: i == 1,
+            })
+            .collect();
+        state.font_scroll_offset = 2;
+        state.font_highlighted = 3;
+
+        assert!(state.has_font_control());
+        assert!(state.show_font_picker());
+        assert!(!state.show_color_picker());
+
+        // Overlay layout places FontButton between Eyedropper and FontSize slider.
+        let layout = ToolbarLayout::compute_for_overlay(
+            RectI::new(200, 120, 640, 320),
+            1920,
+            1080,
+            ToolbarMode::Overlay,
+            &state,
+        );
+        let eye = layout.item_rect(ToolbarHit::Eyedropper).unwrap();
+        let font_btn = layout.item_rect(ToolbarHit::FontButton).unwrap();
+        let font_size = layout.slider(SliderKind::FontSize).unwrap();
+        assert!(font_btn.0 > eye.0 + eye.2);
+        assert!(font_btn.0 + font_btn.2 < font_size.label_x);
+
+        let panel = layout.font_picker_rect.expect("font picker popover rect");
+        assert!((panel.2 - FONT_PICKER_W).abs() < 0.1);
+        assert!((panel.3 - FONT_PICKER_H).abs() < 0.1);
+        assert!(layout.contains_any_capsule((panel.0 + 4.0) as f64, (panel.1 + 4.0) as f64));
+        // Padding edge hits FontPickerPanel so clicks don't fall through to canvas.
+        assert_eq!(
+            layout.hit_test((panel.0 + 3.0) as f64, (panel.1 + panel.3 - 3.0) as f64),
+            Some(ToolbarHit::FontPickerPanel)
+        );
+        // Search input & clear button hit-test accurately.
+        let sr = layout.font_search_rect().unwrap();
+        assert_eq!(
+            layout.hit_test((sr.0 + 30.0) as f64, (sr.1 + sr.3 * 0.5) as f64),
+            Some(ToolbarHit::FontSearchInput)
+        );
+        let clear = layout.item_rect(ToolbarHit::FontSearchClear).unwrap();
+        assert_eq!(
+            layout.hit_test(
+                (clear.0 + clear.2 * 0.5) as f64,
+                (clear.1 + clear.3 * 0.5) as f64
+            ),
+            Some(ToolbarHit::FontSearchClear)
+        );
+        // Visible rows correspond to scroll_offset..(scroll_offset + FONT_VISIBLE_ROWS).
+        assert!(layout.item_rect(ToolbarHit::FontListItem(1)).is_none());
+        let row2 = layout.item_rect(ToolbarHit::FontListItem(2)).unwrap();
+        assert_eq!(
+            layout.hit_test((row2.0 + 20.0) as f64, (row2.1 + row2.3 * 0.5) as f64),
+            Some(ToolbarHit::FontListItem(2))
+        );
+        assert!(
+            layout
+                .item_rect(ToolbarHit::FontListItem(2 + FONT_VISIBLE_ROWS - 1))
+                .is_some()
+        );
+        assert!(
+            layout
+                .item_rect(ToolbarHit::FontListItem(2 + FONT_VISIBLE_ROWS))
+                .is_none()
+        );
+
+        // Standalone PinToolbarSurface sizing expands to accommodate font picker popover & renders cleanly.
+        let (sw, sh) =
+            ToolbarLayout::standalone_surface_size_with_top_pad(ToolbarMode::Pin, &state, 16, 36);
+        let standalone = ToolbarLayout::compute_standalone_with_top_pad(
+            16.0,
+            52.0,
+            ToolbarMode::Pin,
+            &state,
+            false,
+        );
+        let mut pix = Pixmap::new(sw, sh).unwrap();
+        let mut text = TextEngine::new();
+        let caret = standalone
+            .draw(
+                &mut pix,
+                &state,
+                Some(ToolbarHit::FontListItem(3)),
+                &mut text,
+                1.0,
+            )
+            .expect("search caret rect returned when font picker is open");
+        assert!(caret.w >= 2 && caret.h >= 18);
+        assert!(pix.data().iter().any(|&b| b != 0));
+
+        // StepBadge does NOT show FontButton.
+        let badge_state = sample_state(Some(AnnotationTool::StepBadge), false);
+        assert!(!badge_state.has_font_control());
+        let badge_layout = ToolbarLayout::compute_for_overlay(
+            RectI::new(200, 120, 640, 320),
+            1920,
+            1080,
+            ToolbarMode::Overlay,
+            &badge_state,
+        );
+        assert!(badge_layout.item_rect(ToolbarHit::FontButton).is_none());
     }
 }

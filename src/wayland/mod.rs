@@ -78,12 +78,13 @@ use wayland_protocols::wp::{
 
 use crate::{
     action::{Action, ActionScope, KeyStroke, Keymap},
-    annotate::{self, AnnotationDoc, AnnotationTool},
+    annotate::{self, AnnotationDoc, AnnotationStyle, AnnotationTool, PersistedStyle},
     clipboard::{self, ClipboardContent, WaylandClipboard},
+    config::AppConfig,
     geometry::{LayerDragTarget, MonitorRect, RectI, resolve_layer_drag},
     history::{HistoryKind, HistoryStore},
     image_io::{self, RgbaImage},
-    ime::CaretRectLogical,
+    ime::{CaretRectLogical, TextInputState},
     protocol::{
         self, AnnotateSource, CaptureCommand, CaptureDelivery, CaptureMode, DaemonRequest,
         DaemonStatus, ERR_INTERNAL_ERROR, IncomingRpc, PinSource, PinSummary, RpcResult,
@@ -96,7 +97,7 @@ use crate::{
 };
 
 use self::{
-    editor::{EditorPointerEvent, TextEditSession, TextKeyOutcome},
+    editor::{EditorPointerEvent, FontKeyOutcome, TextKeyOutcome},
     overlay::{CaptureOverlay, OverlayMonitor, OverlayPointerOutcome},
     pin::{ContextMenu, PIN_SHADOW_PAD, PinToolbarSurface, PinWindow, scroll_steps},
     toolbar::{ToolbarAction, ToolbarHit},
@@ -121,6 +122,8 @@ pub struct DragSyncCallback {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTextTarget {
+    OverlayFontSearch(usize),
+    PinFontSearch(u64),
     Overlay(usize),
     Pin(u64),
 }
@@ -128,6 +131,8 @@ enum ActiveTextTarget {
 /// Start the resident `scene` Wayland daemon and run until `Action::Quit` or fatal error.
 pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let keymap = Keymap::load_default_path();
+    let app_config = AppConfig::load_default_path();
+    let text_engine = TextEngine::with_config(app_config.font.clone());
 
     let conn = Connection::connect_to_env()?;
     let (globals, event_queue) = registry_queue_init::<DaemonState>(&conn)?;
@@ -209,13 +214,16 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         modifiers: Modifiers::default(),
 
         keymap,
+        app_config,
         session: CaptureSession::new(),
         clipboard: WaylandClipboard::new(),
-        text_engine: TextEngine::new(),
+        text_engine,
         history: HistoryStore::default(),
         history_logical_sizes: HashMap::new(),
         style_path: crate::annotate::default_style_path(),
-        last_style: crate::annotate::load_persisted_style(&crate::annotate::default_style_path()),
+        persisted_style: crate::annotate::load_persisted_style(
+            &crate::annotate::default_style_path(),
+        ),
         tray,
 
         overlay: None,
@@ -309,13 +317,14 @@ pub struct DaemonState {
     modifiers: Modifiers,
 
     keymap: Keymap,
+    app_config: AppConfig,
     session: CaptureSession,
     clipboard: WaylandClipboard,
     text_engine: TextEngine,
     history: HistoryStore,
     history_logical_sizes: HashMap<u64, (u32, u32)>,
     style_path: PathBuf,
-    last_style: crate::annotate::AnnotationStyle,
+    persisted_style: PersistedStyle,
     tray: Option<TrayHandle>,
 
     overlay: Option<CaptureOverlay>,
@@ -338,11 +347,22 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
-    fn persist_style_if_changed(&mut self, style: crate::annotate::AnnotationStyle) {
-        let style = style.sanitized();
-        if self.last_style != style {
-            self.last_style = style;
-            if let Err(err) = crate::annotate::save_persisted_style(&self.style_path, &style) {
+    /// Loaded application configuration (`config.toml`).
+    pub fn app_config(&self) -> &AppConfig {
+        &self.app_config
+    }
+
+    fn persist_style_if_changed(&mut self, style: AnnotationStyle, recent_fonts: Vec<String>) {
+        let next = PersistedStyle {
+            style,
+            recent_fonts,
+        }
+        .sanitized();
+        if self.persisted_style != next {
+            self.persisted_style = next;
+            if let Err(err) =
+                crate::annotate::save_persisted_style(&self.style_path, &self.persisted_style)
+            {
                 eprintln!("scene: failed to persist annotation style: {err}");
             }
         }
@@ -436,7 +456,7 @@ impl DaemonState {
         if self
             .overlay
             .as_ref()
-            .is_some_and(|ov| ov.editor.is_text_editing())
+            .is_some_and(|ov| ov.editor.is_text_editing() || ov.editor.is_font_picker_open())
         {
             self.disable_ime();
         }
@@ -491,11 +511,8 @@ impl DaemonState {
             && tb.wl_surface() == surface
         {
             if let Some(pin) = self.pins.iter().find(|p| p.id == tb.pin_id) {
-                return tb.cursor_shape_at(
-                    pin.editor.toolbar_state(),
-                    pin.editor.toolbar_drag,
-                    pos,
-                );
+                let st = pin.editor.toolbar_state();
+                return tb.cursor_shape_at(&st, pin.editor.toolbar_drag, pos);
             }
             return Shape::Default;
         }
@@ -529,13 +546,23 @@ impl DaemonState {
 
     fn active_text_target(&self) -> Option<ActiveTextTarget> {
         if let Some(ov) = &self.overlay
-            && ov.editor.is_text_editing()
             && let Some(mon_idx) = ov.selected_monitor_idx()
         {
-            return Some(ActiveTextTarget::Overlay(mon_idx));
+            if ov.editor.is_font_picker_open() {
+                return Some(ActiveTextTarget::OverlayFontSearch(mon_idx));
+            }
+            if ov.editor.is_text_editing() {
+                return Some(ActiveTextTarget::Overlay(mon_idx));
+            }
         }
         for pin in &self.pins {
-            if pin.annotating && pin.editor.is_text_editing() {
+            if !pin.annotating {
+                continue;
+            }
+            if pin.editor.is_font_picker_open() {
+                return Some(ActiveTextTarget::PinFontSearch(pin.id));
+            }
+            if pin.editor.is_text_editing() {
                 return Some(ActiveTextTarget::Pin(pin.id));
             }
         }
@@ -544,11 +571,16 @@ impl DaemonState {
 
     fn surface_for_text_target(&self, target: ActiveTextTarget) -> Option<wl_surface::WlSurface> {
         match target {
-            ActiveTextTarget::Overlay(idx) => self
+            ActiveTextTarget::OverlayFontSearch(idx) | ActiveTextTarget::Overlay(idx) => self
                 .overlay
                 .as_ref()
                 .and_then(|ov| ov.monitors.get(idx))
                 .map(|m| m.wl_surface().clone()),
+            ActiveTextTarget::PinFontSearch(pin_id) => self
+                .pin_toolbar
+                .as_ref()
+                .filter(|tb| tb.pin_id == pin_id)
+                .map(|tb| tb.wl_surface().clone()),
             ActiveTextTarget::Pin(pin_id) => self
                 .pins
                 .iter()
@@ -557,59 +589,118 @@ impl DaemonState {
         }
     }
 
-    fn active_text_session(&self) -> Option<&TextEditSession> {
+    fn active_text_input(&self) -> Option<&TextInputState> {
         match self.active_text_target()? {
+            ActiveTextTarget::OverlayFontSearch(_) => self
+                .overlay
+                .as_ref()
+                .map(|ov| &ov.editor.font_picker.search),
+            ActiveTextTarget::PinFontSearch(pin_id) => self
+                .pins
+                .iter()
+                .find(|p| p.id == pin_id)
+                .map(|p| &p.editor.font_picker.search),
             ActiveTextTarget::Overlay(_) => self
                 .overlay
                 .as_ref()
-                .and_then(|ov| ov.editor.text_session.as_ref()),
+                .and_then(|ov| ov.editor.text_session.as_ref().map(|ts| &ts.ime)),
             ActiveTextTarget::Pin(pin_id) => self
                 .pins
                 .iter()
                 .find(|p| p.id == pin_id)
-                .and_then(|p| p.editor.text_session.as_ref()),
+                .and_then(|p| p.editor.text_session.as_ref().map(|ts| &ts.ime)),
         }
     }
 
-    fn active_text_session_mut(&mut self) -> Option<&mut TextEditSession> {
+    fn active_text_input_mut(&mut self) -> Option<&mut TextInputState> {
         match self.active_text_target()? {
+            ActiveTextTarget::OverlayFontSearch(_) => self
+                .overlay
+                .as_mut()
+                .map(|ov| &mut ov.editor.font_picker.search),
+            ActiveTextTarget::PinFontSearch(pin_id) => self
+                .pins
+                .iter_mut()
+                .find(|p| p.id == pin_id)
+                .map(|p| &mut p.editor.font_picker.search),
             ActiveTextTarget::Overlay(_) => self
                 .overlay
                 .as_mut()
-                .and_then(|ov| ov.editor.text_session.as_mut()),
+                .and_then(|ov| ov.editor.text_session.as_mut().map(|ts| &mut ts.ime)),
             ActiveTextTarget::Pin(pin_id) => self
                 .pins
                 .iter_mut()
                 .find(|p| p.id == pin_id)
-                .and_then(|p| p.editor.text_session.as_mut()),
+                .and_then(|p| p.editor.text_session.as_mut().map(|ts| &mut ts.ime)),
         }
     }
 
     fn current_caret_rect_fallback(&self, target: ActiveTextTarget) -> CaretRectLogical {
-        if let Some(ts) = self.active_text_session()
-            && let Some(rect) = ts.last_caret_rect
-        {
-            return rect;
-        }
         match target {
+            ActiveTextTarget::OverlayFontSearch(idx) => {
+                if let Some(ov) = &self.overlay {
+                    if let Some(rect) = ov.editor.font_picker.last_caret_rect {
+                        return rect;
+                    }
+                    if let Some((sel_idx, sel_rect)) = ov.active_selection()
+                        && sel_idx == idx
+                        && let Some((sx, sy, _, sh)) =
+                            ov.toolbar_layout(idx, sel_rect).font_search_rect()
+                    {
+                        return CaretRectLogical::new(
+                            (sx + 24.0).round() as i32,
+                            sy.round() as i32,
+                            2,
+                            sh.round().max(18.0) as i32,
+                        );
+                    }
+                }
+            }
+            ActiveTextTarget::PinFontSearch(pin_id) => {
+                if let Some(pin) = self.pins.iter().find(|p| p.id == pin_id) {
+                    if let Some(rect) = pin.editor.font_picker.last_caret_rect {
+                        return rect;
+                    }
+                    if let Some(tb) = &self.pin_toolbar
+                        && tb.pin_id == pin_id
+                    {
+                        let st = pin.editor.toolbar_state();
+                        if let Some((sx, sy, _, sh)) = tb.layout(&st).font_search_rect() {
+                            return CaretRectLogical::new(
+                                (sx + 24.0).round() as i32,
+                                sy.round() as i32,
+                                2,
+                                sh.round().max(18.0) as i32,
+                            );
+                        }
+                    }
+                }
+            }
             ActiveTextTarget::Overlay(_) => {
                 if let Some(ov) = &self.overlay
-                    && let Some((_, rect)) = ov.active_selection()
                     && let Some(ts) = &ov.editor.text_session
                 {
-                    let h = (ts.style.font_size * 1.35).round().max(16.0) as i32;
-                    return CaretRectLogical::new(
-                        rect.x + ts.canvas_x.round() as i32,
-                        rect.y + ts.canvas_y.round() as i32,
-                        2,
-                        h,
-                    );
+                    if let Some(rect) = ts.last_caret_rect {
+                        return rect;
+                    }
+                    if let Some((_, rect)) = ov.active_selection() {
+                        let h = (ts.style.font_size * 1.35).round().max(16.0) as i32;
+                        return CaretRectLogical::new(
+                            rect.x + ts.canvas_x.round() as i32,
+                            rect.y + ts.canvas_y.round() as i32,
+                            2,
+                            h,
+                        );
+                    }
                 }
             }
             ActiveTextTarget::Pin(pin_id) => {
                 if let Some(pin) = self.pins.iter().find(|p| p.id == pin_id)
                     && let Some(ts) = &pin.editor.text_session
                 {
+                    if let Some(rect) = ts.last_caret_rect {
+                        return rect;
+                    }
                     let pad = pin.transform.shadow_pad as f32;
                     let zoom = pin.transform.zoom;
                     let h = (ts.style.font_size * 1.35 * zoom).round().max(16.0) as i32;
@@ -640,11 +731,11 @@ impl DaemonState {
         };
 
         let caret = self.current_caret_rect_fallback(target);
-        let surrounding = match self.active_text_session_mut() {
-            Some(ts) => {
-                ts.ime.ime_entered = true;
-                ts.ime.ime_enabled = true;
-                ts.ime.surrounding_text_window()
+        let surrounding = match self.active_text_input_mut() {
+            Some(ime) => {
+                ime.ime_entered = true;
+                ime.ime_enabled = true;
+                ime.surrounding_text_window()
             }
             None => return,
         };
@@ -655,8 +746,8 @@ impl DaemonState {
         ti.set_cursor_rectangle(caret.x, caret.y, caret.w, caret.h);
         ti.commit();
 
-        if let Some(ts) = self.active_text_session_mut() {
-            ts.ime.record_client_commit();
+        if let Some(ime) = self.active_text_input_mut() {
+            ime.record_client_commit();
         }
         self.ime_enabled_surface = Some(target_surface.clone());
         self.last_sent_surrounding = Some(surrounding);
@@ -668,8 +759,17 @@ impl DaemonState {
     }
 
     fn disable_ime(&mut self) {
-        if let Some(ts) = self.active_text_session_mut() {
-            let _ = ts.ime.on_disable();
+        if let Some(ov) = &mut self.overlay {
+            let _ = ov.editor.font_picker.search.on_disable();
+            if let Some(ts) = &mut ov.editor.text_session {
+                let _ = ts.ime.on_disable();
+            }
+        }
+        for pin in &mut self.pins {
+            let _ = pin.editor.font_picker.search.on_disable();
+            if let Some(ts) = &mut pin.editor.text_session {
+                let _ = ts.ime.on_disable();
+            }
         }
         self.last_sent_cursor_rect = None;
         self.last_sent_surrounding = None;
@@ -678,12 +778,22 @@ impl DaemonState {
             if let Some(ti) = &self.text_input {
                 ti.disable();
                 ti.commit();
-                if let Some(ts) = self.active_text_session_mut() {
-                    ts.ime.record_client_commit();
+                if let Some(ime) = self.active_text_input_mut() {
+                    ime.record_client_commit();
                 }
             }
             prev_surface.commit();
             let _ = self.conn.flush();
+        }
+    }
+
+    /// Cleanly disable IME on the previous target and re-enable it on the newly active target
+    /// (font search input when font picker opens, or active [`TextEditSession`] when it closes).
+    fn retarget_ime_after_font_picker_toggle(&mut self) {
+        self.disable_ime();
+        if let Some(target) = self.active_text_target() {
+            self.redraw_active_text_surface_now(target);
+            self.enable_ime_for_active_editor();
         }
     }
 
@@ -704,8 +814,8 @@ impl DaemonState {
         };
 
         let caret = self.current_caret_rect_fallback(target);
-        let surrounding = match self.active_text_session() {
-            Some(ts) if ts.ime.ime_enabled => ts.ime.surrounding_text_window(),
+        let surrounding = match self.active_text_input() {
+            Some(ime) if ime.ime_enabled => ime.surrounding_text_window(),
             _ => return,
         };
 
@@ -727,8 +837,8 @@ impl DaemonState {
             self.last_sent_cursor_rect = Some(caret);
         }
         ti.commit();
-        if let Some(ts) = self.active_text_session_mut() {
-            ts.ime.record_client_commit();
+        if let Some(ime) = self.active_text_input_mut() {
+            ime.record_client_commit();
         }
         if force_surface_commit {
             target_surface.commit();
@@ -737,39 +847,80 @@ impl DaemonState {
     }
 
     fn on_caret_tick(&mut self) {
-        if let Some(ov) = &mut self.overlay
-            && let Some(ts) = &mut ov.editor.text_session
-        {
-            let vis = ts.caret_visible_now();
-            if vis != ts.last_caret_visible {
-                ts.last_caret_visible = vis;
-                if let Some(idx) = ov.selected_monitor_idx() {
-                    ov.mark_dirty(idx);
+        if let Some(ov) = &mut self.overlay {
+            let mut dirty = false;
+            if let Some(ts) = &mut ov.editor.text_session {
+                let vis = ts.caret_visible_now();
+                if vis != ts.last_caret_visible {
+                    ts.last_caret_visible = vis;
+                    dirty = true;
                 }
             }
+            if ov.editor.font_picker.open {
+                let vis = ov.editor.font_picker.caret_visible_now();
+                if vis != ov.editor.font_picker.last_caret_visible {
+                    ov.editor.font_picker.last_caret_visible = vis;
+                    dirty = true;
+                }
+            }
+            if dirty && let Some(idx) = ov.selected_monitor_idx() {
+                ov.mark_dirty(idx);
+            }
         }
+        let mut dirty_toolbar_pin: Option<u64> = None;
         for pin in &mut self.pins {
-            if pin.annotating
-                && let Some(ts) = &mut pin.editor.text_session
-            {
+            if !pin.annotating {
+                continue;
+            }
+            if let Some(ts) = &mut pin.editor.text_session {
                 let vis = ts.caret_visible_now();
                 if vis != ts.last_caret_visible {
                     ts.last_caret_visible = vis;
                     pin.mark_dirty();
                 }
             }
+            if pin.editor.font_picker.open {
+                let vis = pin.editor.font_picker.caret_visible_now();
+                if vis != pin.editor.font_picker.last_caret_visible {
+                    pin.editor.font_picker.last_caret_visible = vis;
+                    dirty_toolbar_pin = Some(pin.id);
+                }
+            }
+        }
+        if let Some(pid) = dirty_toolbar_pin
+            && let Some(tb) = &mut self.pin_toolbar
+            && tb.pin_id == pid
+        {
+            tb.needs_redraw = true;
         }
     }
 
     fn redraw_active_text_surface_now(&mut self, target: ActiveTextTarget) {
         match target {
-            ActiveTextTarget::Overlay(idx) => {
+            ActiveTextTarget::OverlayFontSearch(idx) | ActiveTextTarget::Overlay(idx) => {
                 if let Some(ov) = &mut self.overlay
                     && let Some(mon) = ov.monitors.get_mut(idx)
                 {
                     mon.needs_redraw = true;
                     if mon.configured && !mon.frame_pending {
                         ov.draw_monitor(idx, &self.keymap, &mut self.text_engine, &self.qh);
+                    }
+                }
+            }
+            ActiveTextTarget::PinFontSearch(pin_id) => {
+                if let Some(tb) = &mut self.pin_toolbar
+                    && tb.pin_id == pin_id
+                {
+                    tb.needs_redraw = true;
+                    if tb.configured
+                        && !tb.frame_pending
+                        && let Some(pin_idx) = self.pins.iter().position(|p| p.id == pin_id)
+                    {
+                        let st = self.pins[pin_idx].editor.toolbar_state();
+                        let caret = tb.draw(&st, &self.keymap, &mut self.text_engine, &self.qh);
+                        if let Some(rect) = caret {
+                            self.pins[pin_idx].editor.font_picker.last_caret_rect = Some(rect);
+                        }
                     }
                 }
             }
@@ -1031,6 +1182,14 @@ impl DaemonState {
             }
             Action::OverlayCancel => {
                 if let Some(ov) = &mut self.overlay
+                    && ov.editor.close_font_picker()
+                {
+                    ov.mark_all_dirty();
+                    self.retarget_ime_after_font_picker_toggle();
+                    self.refresh_cursor_at_last_pointer();
+                    return;
+                }
+                if let Some(ov) = &mut self.overlay
                     && ov.editor.cancel_eyedropper()
                 {
                     ov.mark_all_dirty();
@@ -1183,6 +1342,17 @@ impl DaemonState {
             }
             Action::PinClose => {
                 if let Some(pin_id) = self.target_pin_id() {
+                    let closed_font_picker = self
+                        .pins
+                        .iter_mut()
+                        .find(|p| p.id == pin_id && p.annotating)
+                        .is_some_and(|p| p.editor.close_font_picker());
+                    if closed_font_picker {
+                        self.sync_pin_toolbar_if_active(pin_id);
+                        self.retarget_ime_after_font_picker_toggle();
+                        self.refresh_cursor_at_last_pointer();
+                        return;
+                    }
                     let cancelled_eyedropper = self
                         .pins
                         .iter_mut()
@@ -1237,7 +1407,8 @@ impl DaemonState {
         if let Some(pin_id) = self.annotating_pin_id() {
             let mut ended = false;
             if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
-                ended = pin.editor.select_tool(tool, false);
+                let was_font_open = pin.editor.is_font_picker_open();
+                ended = pin.editor.select_tool(tool, false) || was_font_open;
                 pin.mark_dirty();
             }
             if ended {
@@ -1250,13 +1421,14 @@ impl DaemonState {
 
     fn dispatch_annotate_undo(&mut self) {
         if let Some(ov) = &mut self.overlay {
+            let was_font_open = ov.editor.close_font_picker();
             let ended = ov.editor.commit_text_session();
             if ov.editor.undo()
                 && let Some(idx) = ov.selected_monitor_idx()
             {
                 ov.mark_dirty(idx);
             }
-            if ended {
+            if ended || was_font_open {
                 self.disable_ime();
             }
             return;
@@ -1264,7 +1436,8 @@ impl DaemonState {
         if let Some(pin_id) = self.annotating_pin_id() {
             let mut ended = false;
             if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
-                ended = pin.editor.commit_text_session();
+                let was_font_open = pin.editor.close_font_picker();
+                ended = pin.editor.commit_text_session() || was_font_open;
                 if pin.editor.undo() {
                     pin.mark_dirty();
                 }
@@ -1278,13 +1451,14 @@ impl DaemonState {
 
     fn dispatch_annotate_redo(&mut self) {
         if let Some(ov) = &mut self.overlay {
+            let was_font_open = ov.editor.close_font_picker();
             let ended = ov.editor.commit_text_session();
             if ov.editor.redo()
                 && let Some(idx) = ov.selected_monitor_idx()
             {
                 ov.mark_dirty(idx);
             }
-            if ended {
+            if ended || was_font_open {
                 self.disable_ime();
             }
             return;
@@ -1292,7 +1466,8 @@ impl DaemonState {
         if let Some(pin_id) = self.annotating_pin_id() {
             let mut ended = false;
             if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
-                ended = pin.editor.commit_text_session();
+                let was_font_open = pin.editor.close_font_picker();
+                ended = pin.editor.commit_text_session() || was_font_open;
                 if pin.editor.redo() {
                     pin.mark_dirty();
                 }
@@ -1362,7 +1537,10 @@ impl DaemonState {
             }
             pin.stop_drag();
             pin.annotating = true;
-            pin.editor.set_default_style(self.last_style);
+            pin.editor.set_default_style_and_recent(
+                self.persisted_style.style.clone(),
+                self.persisted_style.recent_fonts.clone(),
+            );
             if pin.editor.active_tool.is_none() {
                 pin.editor.active_tool = Some(AnnotationTool::Arrow);
             }
@@ -1397,15 +1575,17 @@ impl DaemonState {
     }
 
     fn exit_pin_annotate(&mut self, pin_id: u64) {
-        let mut ended_text = false;
+        let mut ended_ime = false;
         if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
-            ended_text = pin.editor.commit_text_session();
+            let closed_font = pin.editor.close_font_picker();
+            let ended_text = pin.editor.commit_text_session();
+            ended_ime = closed_font || ended_text;
             pin.annotating = false;
             pin.editor.draft = None;
             pin.editor.selected_item = None;
             pin.mark_dirty();
         }
-        if ended_text {
+        if ended_ime {
             self.disable_ime();
         }
         if self
@@ -1598,7 +1778,8 @@ impl DaemonState {
             monitors,
             window_rects,
             initial_selection,
-            self.last_style,
+            self.persisted_style.style.clone(),
+            self.persisted_style.recent_fonts.clone(),
         ));
         let _ = self.conn.flush();
         Ok(json!({ "overlay_active": true }))
@@ -1721,7 +1902,8 @@ impl DaemonState {
             mon,
             canvas_rect,
             initial_doc,
-            self.last_style,
+            self.persisted_style.style.clone(),
+            self.persisted_style.recent_fonts.clone(),
             label,
         ));
         let _ = self.conn.flush();
@@ -1974,7 +2156,8 @@ impl DaemonState {
             label,
             image,
             initial_doc,
-            self.last_style,
+            self.persisted_style.style.clone(),
+            self.persisted_style.recent_fonts.clone(),
             margin_x,
             margin_y,
             base_w,
@@ -2333,7 +2516,9 @@ impl DaemonState {
                     && !ov.monitors[idx].frame_pending
                 {
                     ov.draw_monitor(idx, &self.keymap, &mut self.text_engine, &self.qh);
-                    if active_text == Some(ActiveTextTarget::Overlay(idx)) {
+                    if active_text == Some(ActiveTextTarget::Overlay(idx))
+                        || active_text == Some(ActiveTextTarget::OverlayFontSearch(idx))
+                    {
                         drew_active_text = true;
                     }
                 }
@@ -2357,10 +2542,16 @@ impl DaemonState {
             && tb.configured
             && tb.needs_redraw
             && !tb.frame_pending
-            && let Some(pin) = self.pins.iter().find(|p| p.id == tb.pin_id)
+            && let Some(pin_idx) = self.pins.iter().position(|p| p.id == tb.pin_id)
         {
-            let tb_state = pin.editor.toolbar_state();
-            tb.draw(tb_state, &self.keymap, &mut self.text_engine, &self.qh);
+            let tb_state = self.pins[pin_idx].editor.toolbar_state();
+            let caret = tb.draw(&tb_state, &self.keymap, &mut self.text_engine, &self.qh);
+            if let Some(rect) = caret {
+                self.pins[pin_idx].editor.font_picker.last_caret_rect = Some(rect);
+            }
+            if active_text == Some(ActiveTextTarget::PinFontSearch(tb.pin_id)) {
+                drew_active_text = true;
+            }
         }
 
         if let Some(menu) = &mut self.context_menu
@@ -2387,6 +2578,52 @@ impl DaemonState {
 
         // 2. Active capture overlay / standalone annotate window handles keyboard input.
         if self.overlay.is_some() {
+            let font_picker_open = self
+                .overlay
+                .as_ref()
+                .is_some_and(|ov| ov.editor.is_font_picker_open());
+            if font_picker_open {
+                let outcome = self.overlay.as_mut().map_or(FontKeyOutcome::Ignored, |ov| {
+                    ov.editor
+                        .handle_font_picker_key(event, &self.modifiers, &self.text_engine)
+                });
+                match outcome {
+                    FontKeyOutcome::Updated { query_changed } => {
+                        if let Some(idx) =
+                            self.overlay.as_ref().and_then(|o| o.selected_monitor_idx())
+                        {
+                            self.redraw_active_text_surface_now(
+                                ActiveTextTarget::OverlayFontSearch(idx),
+                            );
+                            self.sync_ime_state(query_changed.then_some(ChangeCause::Other), true);
+                        }
+                    }
+                    FontKeyOutcome::Applied => {
+                        if let Some((style, recents)) = self
+                            .overlay
+                            .as_ref()
+                            .map(|ov| (ov.editor.style.clone(), ov.editor.recent_fonts.clone()))
+                        {
+                            self.persist_style_if_changed(style, recents);
+                        }
+                        if let Some(ov) = &mut self.overlay {
+                            ov.mark_all_dirty();
+                        }
+                        self.retarget_ime_after_font_picker_toggle();
+                        self.refresh_cursor_at_last_pointer();
+                    }
+                    FontKeyOutcome::Closed => {
+                        if let Some(ov) = &mut self.overlay {
+                            ov.mark_all_dirty();
+                        }
+                        self.retarget_ime_after_font_picker_toggle();
+                        self.refresh_cursor_at_last_pointer();
+                    }
+                    FontKeyOutcome::Ignored => {}
+                }
+                return;
+            }
+
             let text_editing = self
                 .overlay
                 .as_ref()
@@ -2471,15 +2708,60 @@ impl DaemonState {
             return;
         }
 
-        // 3. Focused pin window routes IME text editing, Annotate tools, and Pin shortcuts.
-        if let Some(pin_id) = self.focused_pin_id {
-            let (annotating, text_editing) = self
+        // 3. Focused pin window (or active pin toolbar font picker) routes keyboard input.
+        let active_pin_id = self.focused_pin_id.or_else(|| self.annotating_pin_id());
+        if let Some(pin_id) = active_pin_id {
+            let (annotating, font_picker_open, text_editing) = self
                 .pins
                 .iter()
                 .find(|p| p.id == pin_id)
-                .map_or((false, false), |p| {
-                    (p.annotating, p.editor.is_text_editing())
+                .map_or((false, false, false), |p| {
+                    (
+                        p.annotating,
+                        p.editor.is_font_picker_open(),
+                        p.editor.is_text_editing(),
+                    )
                 });
+
+            if annotating && font_picker_open {
+                let outcome = self.pins.iter_mut().find(|p| p.id == pin_id).map_or(
+                    FontKeyOutcome::Ignored,
+                    |p| {
+                        p.editor
+                            .handle_font_picker_key(event, &self.modifiers, &self.text_engine)
+                    },
+                );
+                match outcome {
+                    FontKeyOutcome::Updated { query_changed } => {
+                        self.redraw_active_text_surface_now(ActiveTextTarget::PinFontSearch(
+                            pin_id,
+                        ));
+                        self.sync_ime_state(query_changed.then_some(ChangeCause::Other), true);
+                    }
+                    FontKeyOutcome::Applied => {
+                        let persisted = self.pins.iter_mut().find(|p| p.id == pin_id).map(|p| {
+                            p.mark_dirty();
+                            (p.editor.style.clone(), p.editor.recent_fonts.clone())
+                        });
+                        if let Some((style, recents)) = persisted {
+                            self.persist_style_if_changed(style, recents);
+                        }
+                        self.sync_pin_toolbar_if_active(pin_id);
+                        self.retarget_ime_after_font_picker_toggle();
+                        self.refresh_cursor_at_last_pointer();
+                    }
+                    FontKeyOutcome::Closed => {
+                        if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
+                            pin.mark_dirty();
+                        }
+                        self.sync_pin_toolbar_if_active(pin_id);
+                        self.retarget_ime_after_font_picker_toggle();
+                        self.refresh_cursor_at_last_pointer();
+                    }
+                    FontKeyOutcome::Ignored => {}
+                }
+                return;
+            }
 
             if annotating && text_editing {
                 let outcome = self
@@ -2612,10 +2894,12 @@ impl CompositorHandler for DaemonState {
             tb.frame_pending = false;
             if tb.configured
                 && tb.needs_redraw
-                && let Some(pin) = self.pins.iter().find(|p| p.id == tb.pin_id)
+                && let Some(pin_idx) = self.pins.iter().position(|p| p.id == tb.pin_id)
             {
-                let st = pin.editor.toolbar_state();
-                tb.draw(st, &self.keymap, &mut self.text_engine, &self.qh);
+                let st = self.pins[pin_idx].editor.toolbar_state();
+                if let Some(rect) = tb.draw(&st, &self.keymap, &mut self.text_engine, &self.qh) {
+                    self.pins[pin_idx].editor.font_picker.last_caret_rect = Some(rect);
+                }
             }
             return;
         }
@@ -2764,13 +3048,15 @@ impl LayerShellHandler for DaemonState {
             let first_configure = !tb.configured;
             tb.configured = true;
             tb.needs_redraw = true;
-            if let Some(pin) = self.pins.iter().find(|p| p.id == tb.pin_id) {
-                let st = pin.editor.toolbar_state();
+            if let Some(pin_idx) = self.pins.iter().position(|p| p.id == tb.pin_id) {
+                let st = self.pins[pin_idx].editor.toolbar_state();
                 if first_configure {
-                    tb.apply_input_region(st, &self.compositor_state);
+                    tb.apply_input_region(&st, &self.compositor_state);
                 }
-                if !tb.frame_pending {
-                    tb.draw(st, &self.keymap, &mut self.text_engine, &self.qh);
+                if !tb.frame_pending
+                    && let Some(rect) = tb.draw(&st, &self.keymap, &mut self.text_engine, &self.qh)
+                {
+                    self.pins[pin_idx].editor.font_picker.last_caret_rect = Some(rect);
                 }
             }
             return;
@@ -2933,6 +3219,12 @@ impl KeyboardHandler for DaemonState {
             menu.keyboard_focused = true;
             return;
         }
+        if let Some(tb) = &self.pin_toolbar
+            && tb.wl_surface() == surface
+        {
+            self.focused_pin_id = Some(tb.pin_id);
+            return;
+        }
         if let Some(pin) = self.pins.iter().find(|p| p.matches_surface(surface)) {
             self.focused_pin_id = Some(pin.id);
         }
@@ -2950,6 +3242,23 @@ impl KeyboardHandler for DaemonState {
             && menu.wl_surface() == surface
         {
             self.close_context_menu();
+            return;
+        }
+        if let Some(tb_pin_id) = self
+            .pin_toolbar
+            .as_ref()
+            .filter(|tb| tb.wl_surface() == surface)
+            .map(|tb| tb.pin_id)
+        {
+            let closed = self
+                .pins
+                .iter_mut()
+                .find(|p| p.id == tb_pin_id)
+                .is_some_and(|p| p.editor.close_font_picker());
+            if closed {
+                self.sync_pin_toolbar_if_active(tb_pin_id);
+                self.retarget_ime_after_font_picker_toggle();
+            }
             return;
         }
         if let Some(pin_id) = self
@@ -3114,10 +3423,14 @@ impl PointerHandler for DaemonState {
                             .overlay
                             .as_mut()
                             .map_or(OverlayPointerOutcome::None, |ov| {
-                                ov.on_left_press(mon_idx, event.position)
+                                ov.on_left_press(mon_idx, event.position, &self.text_engine)
                             });
-                        if let Some(style) = self.overlay.as_ref().map(|ov| ov.editor.style) {
-                            self.persist_style_if_changed(style);
+                        if let Some((style, recents)) = self
+                            .overlay
+                            .as_ref()
+                            .map(|ov| (ov.editor.style.clone(), ov.editor.recent_fonts.clone()))
+                        {
+                            self.persist_style_if_changed(style, recents);
                         }
                         self.handle_overlay_pointer_outcome(outcome, Some(serial));
                     }
@@ -3128,8 +3441,12 @@ impl PointerHandler for DaemonState {
                             .map_or(OverlayPointerOutcome::None, |ov| {
                                 ov.on_left_release(mon_idx, event.position)
                             });
-                        if let Some(style) = self.overlay.as_ref().map(|ov| ov.editor.style) {
-                            self.persist_style_if_changed(style);
+                        if let Some((style, recents)) = self
+                            .overlay
+                            .as_ref()
+                            .map(|ov| (ov.editor.style.clone(), ov.editor.recent_fonts.clone()))
+                        {
+                            self.persist_style_if_changed(style, recents);
                         }
                         self.handle_overlay_pointer_outcome(outcome, Some(serial));
                     }
@@ -3139,6 +3456,14 @@ impl PointerHandler for DaemonState {
                             .as_mut()
                             .map_or(OverlayPointerOutcome::None, CaptureOverlay::on_right_press);
                         self.handle_overlay_pointer_outcome(outcome, Some(serial));
+                    }
+                    PointerEventKind::Axis { vertical, .. } => {
+                        if let Some(steps) =
+                            scroll_steps(vertical.value120, vertical.discrete, vertical.absolute)
+                            && let Some(ov) = &mut self.overlay
+                        {
+                            let _ = ov.on_pointer_axis(mon_idx, event.position, steps);
+                        }
                     }
                     _ => {}
                 }
@@ -3171,7 +3496,7 @@ impl PointerHandler for DaemonState {
                         });
                         if is_tb_dragging {
                             if let (Some(id), Some(st), Some(tb)) =
-                                (pin_id, tb_state, &mut self.pin_toolbar)
+                                (pin_id, tb_state.as_ref(), &mut self.pin_toolbar)
                             {
                                 let layout = tb.layout(st);
                                 if let Some(pin) = self.pins.iter_mut().find(|p| p.id == id)
@@ -3181,7 +3506,9 @@ impl PointerHandler for DaemonState {
                                     tb.needs_redraw = true;
                                 }
                             }
-                        } else if let (Some(tb), Some(st)) = (&mut self.pin_toolbar, tb_state) {
+                        } else if let (Some(tb), Some(st)) =
+                            (&mut self.pin_toolbar, tb_state.as_ref())
+                        {
                             let hit = tb.hit_test(st, event.position);
                             if tb.hovered != hit {
                                 tb.hovered = hit;
@@ -3199,7 +3526,7 @@ impl PointerHandler for DaemonState {
                     }
                     PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
                         self.close_context_menu();
-                        if let (Some(id), Some(st)) = (pin_id, tb_state)
+                        if let (Some(id), Some(st)) = (pin_id, tb_state.as_ref())
                             && let Some(layout) = self.pin_toolbar.as_ref().map(|tb| tb.layout(st))
                             && let Some(hit) = layout.hit_test(event.position.0, event.position.1)
                         {
@@ -3228,13 +3555,45 @@ impl PointerHandler for DaemonState {
                             && let Some(pin) = self.pins.iter_mut().find(|p| p.id == id)
                             && pin.editor.end_toolbar_drag()
                         {
-                            ended_style = Some(pin.editor.style);
+                            ended_style =
+                                Some((pin.editor.style.clone(), pin.editor.recent_fonts.clone()));
                             if let Some(tb) = &mut self.pin_toolbar {
                                 tb.needs_redraw = true;
                             }
                         }
-                        if let Some(style) = ended_style {
-                            self.persist_style_if_changed(style);
+                        if let Some((style, recents)) = ended_style {
+                            self.persist_style_if_changed(style, recents);
+                        }
+                    }
+                    PointerEventKind::Axis { vertical, .. } => {
+                        if let (Some(id), Some(st)) = (pin_id, tb_state.as_ref())
+                            && let Some(steps) = scroll_steps(
+                                vertical.value120,
+                                vertical.discrete,
+                                vertical.absolute,
+                            )
+                            && let Some(layout) = self.pin_toolbar.as_ref().map(|tb| tb.layout(st))
+                            && layout.font_picker_rect.is_some_and(|(x, y, w, h)| {
+                                let px = event.position.0 as f32;
+                                let py = event.position.1 as f32;
+                                px >= x && px <= x + w && py >= y && py <= y + h
+                            })
+                        {
+                            let mut scrolled = false;
+                            let mut next_st = None;
+                            if let Some(pin) = self.pins.iter_mut().find(|p| p.id == id)
+                                && pin.editor.scroll_font_picker(steps)
+                            {
+                                scrolled = true;
+                                next_st = Some(pin.editor.toolbar_state());
+                            }
+                            if scrolled
+                                && let (Some(tb), Some(nst)) =
+                                    (&mut self.pin_toolbar, next_st.as_ref())
+                            {
+                                tb.hovered = tb.hit_test(nst, event.position);
+                                tb.needs_redraw = true;
+                            }
                         }
                     }
                     _ => {}
@@ -3328,16 +3687,21 @@ impl PointerHandler for DaemonState {
                         PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                             self.close_context_menu();
                             self.focused_pin_id = Some(pin_id);
-                            if self.pins[pin_idx].editor.eyedropper_active {
+                            if self.pins[pin_idx].editor.close_font_picker() {
+                                self.pins[pin_idx].mark_dirty();
+                                self.sync_pin_toolbar_if_active(pin_id);
+                                self.retarget_ime_after_font_picker_toggle();
+                            } else if self.pins[pin_idx].editor.eyedropper_active {
                                 let sampled = self.pins[pin_idx].sample_pixel_at(event.position);
                                 if let Some([r, g, b, _]) = sampled {
                                     self.pins[pin_idx].editor.apply_eyedropper_rgb(r, g, b);
                                 } else {
                                     let _ = self.pins[pin_idx].editor.cancel_eyedropper();
                                 }
-                                let style = self.pins[pin_idx].editor.style;
+                                let style = self.pins[pin_idx].editor.style.clone();
+                                let recents = self.pins[pin_idx].editor.recent_fonts.clone();
                                 self.pins[pin_idx].mark_dirty();
-                                self.persist_style_if_changed(style);
+                                self.persist_style_if_changed(style, recents);
                                 self.sync_pin_toolbar_if_active(pin_id);
                             } else {
                                 let (cx, cy) = self.pins[pin_idx].surface_to_canvas(event.position);
@@ -3370,7 +3734,11 @@ impl PointerHandler for DaemonState {
                         }
                         PointerEventKind::Press { button, .. } if button == BTN_RIGHT => {
                             self.focused_pin_id = Some(pin_id);
-                            if self.pins[pin_idx].editor.cancel_eyedropper() {
+                            if self.pins[pin_idx].editor.close_font_picker() {
+                                self.pins[pin_idx].mark_dirty();
+                                self.sync_pin_toolbar_if_active(pin_id);
+                                self.retarget_ime_after_font_picker_toggle();
+                            } else if self.pins[pin_idx].editor.cancel_eyedropper() {
                                 self.pins[pin_idx].mark_dirty();
                                 self.sync_pin_toolbar_if_active(pin_id);
                             } else if self.pins[pin_idx].editor.cancel_text_session() {
@@ -3535,6 +3903,15 @@ impl DaemonState {
             OverlayPointerOutcome::ImeDisable => {
                 self.disable_ime();
             }
+            OverlayPointerOutcome::ImeRetarget => {
+                self.retarget_ime_after_font_picker_toggle();
+            }
+            OverlayPointerOutcome::ImeSyncSearch => {
+                if let Some(idx) = self.overlay.as_ref().and_then(|o| o.selected_monitor_idx()) {
+                    self.redraw_active_text_surface_now(ActiveTextTarget::OverlayFontSearch(idx));
+                }
+                self.sync_ime_state(Some(ChangeCause::Other), true);
+            }
         }
     }
 
@@ -3557,21 +3934,28 @@ impl DaemonState {
                 ToolbarAction::Pin => {}
             },
             other => {
-                let mut ended_text = false;
-                let mut next_style = None;
+                let mut outcome = Default::default();
+                let mut next_persisted = None;
                 if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
-                    let (_, ended) = pin.editor.apply_toolbar_hit(other);
-                    ended_text = ended;
-                    next_style = Some(pin.editor.style);
+                    outcome = pin.editor.apply_toolbar_hit(other, &self.text_engine);
+                    if outcome.style_changed {
+                        next_persisted =
+                            Some((pin.editor.style.clone(), pin.editor.recent_fonts.clone()));
+                    }
                     pin.mark_dirty();
                 }
-                if let Some(style) = next_style {
-                    self.persist_style_if_changed(style);
-                }
-                if ended_text {
-                    self.disable_ime();
+                if let Some((style, recents)) = next_persisted {
+                    self.persist_style_if_changed(style, recents);
                 }
                 self.sync_pin_toolbar_if_active(pin_id);
+                if outcome.ime_retarget {
+                    self.retarget_ime_after_font_picker_toggle();
+                } else if outcome.font_search_cleared {
+                    self.redraw_active_text_surface_now(ActiveTextTarget::PinFontSearch(pin_id));
+                    self.sync_ime_state(Some(ChangeCause::Other), true);
+                } else if outcome.ended_text_session {
+                    self.disable_ime();
+                }
             }
         }
     }
@@ -3764,8 +4148,8 @@ impl Dispatch<ZwpTextInputV3, ()> for DaemonState {
                 state.ime_entered_surface = Some(surface);
                 state.last_sent_cursor_rect = None;
                 state.last_sent_surrounding = None;
-                if let Some(ts) = state.active_text_session_mut() {
-                    ts.ime.on_enter();
+                if let Some(ime) = state.active_text_input_mut() {
+                    ime.on_enter();
                 }
                 state.enable_ime_for_active_editor();
             }
@@ -3776,14 +4160,22 @@ impl Dispatch<ZwpTextInputV3, ()> for DaemonState {
                     state.last_sent_cursor_rect = None;
                     state.last_sent_surrounding = None;
                     let target = state.active_text_target();
-                    if let Some(ts) = state.active_text_session_mut() {
-                        let _ = ts.ime.on_leave();
+                    if let Some(ime) = state.active_text_input_mut() {
+                        let _ = ime.on_leave();
                     }
                     if let Some(t) = target {
                         match t {
-                            ActiveTextTarget::Overlay(idx) => {
+                            ActiveTextTarget::OverlayFontSearch(idx)
+                            | ActiveTextTarget::Overlay(idx) => {
                                 if let Some(ov) = &mut state.overlay {
                                     ov.mark_dirty(idx);
+                                }
+                            }
+                            ActiveTextTarget::PinFontSearch(pin_id) => {
+                                if let Some(tb) = &mut state.pin_toolbar
+                                    && tb.pin_id == pin_id
+                                {
+                                    tb.needs_redraw = true;
                                 }
                             }
                             ActiveTextTarget::Pin(pin_id) => {
@@ -3800,38 +4192,64 @@ impl Dispatch<ZwpTextInputV3, ()> for DaemonState {
                 cursor_begin,
                 cursor_end,
             } => {
-                if let Some(ts) = state.active_text_session_mut() {
-                    ts.ime.queue_preedit(text, cursor_begin, cursor_end);
+                if let Some(ime) = state.active_text_input_mut() {
+                    ime.queue_preedit(text, cursor_begin, cursor_end);
                 }
             }
             zwp_text_input_v3::Event::CommitString { text } => {
-                if let Some(ts) = state.active_text_session_mut() {
-                    ts.ime.queue_commit(text);
+                if let Some(ime) = state.active_text_input_mut() {
+                    ime.queue_commit(text);
                 }
             }
             zwp_text_input_v3::Event::DeleteSurroundingText {
                 before_length,
                 after_length,
             } => {
-                if let Some(ts) = state.active_text_session_mut() {
-                    ts.ime.queue_delete_surrounding(before_length, after_length);
+                if let Some(ime) = state.active_text_input_mut() {
+                    ime.queue_delete_surrounding(before_length, after_length);
                 }
             }
             zwp_text_input_v3::Event::Done { serial } => {
                 let Some(target) = state.active_text_target() else {
                     return;
                 };
-                let outcome = match state.active_text_session_mut() {
-                    Some(ts) => {
-                        let out = ts.ime.on_done(serial);
-                        if out.changed {
-                            ts.reset_caret_blink();
-                        }
-                        out
-                    }
+                let outcome = match state.active_text_input_mut() {
+                    Some(ime) => ime.on_done(serial),
                     None => return,
                 };
                 if outcome.changed {
+                    match target {
+                        ActiveTextTarget::OverlayFontSearch(_) => {
+                            if let Some(ov) = &mut state.overlay {
+                                ov.editor.font_picker.reset_caret_blink();
+                                if outcome.text_changed {
+                                    ov.editor.rebuild_font_entries(&state.text_engine);
+                                }
+                            }
+                        }
+                        ActiveTextTarget::PinFontSearch(pin_id) => {
+                            if let Some(pin) = state.pins.iter_mut().find(|p| p.id == pin_id) {
+                                pin.editor.font_picker.reset_caret_blink();
+                                if outcome.text_changed {
+                                    pin.editor.rebuild_font_entries(&state.text_engine);
+                                }
+                            }
+                        }
+                        ActiveTextTarget::Overlay(_) => {
+                            if let Some(ov) = &mut state.overlay
+                                && let Some(ts) = &mut ov.editor.text_session
+                            {
+                                ts.reset_caret_blink();
+                            }
+                        }
+                        ActiveTextTarget::Pin(pin_id) => {
+                            if let Some(pin) = state.pins.iter_mut().find(|p| p.id == pin_id)
+                                && let Some(ts) = &mut pin.editor.text_session
+                            {
+                                ts.reset_caret_blink();
+                            }
+                        }
+                    }
                     state.redraw_active_text_surface_now(target);
                     state.sync_ime_state(None, true);
                 } else if outcome.serial_matched {

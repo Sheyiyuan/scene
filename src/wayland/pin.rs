@@ -30,6 +30,7 @@ use crate::{
     annotate::{self, AnnotationDoc, AnnotationStyle, AnnotationTool, LoupePart, PreviewViewport},
     geometry::{MonitorRect, PinTransform, physical_size},
     image_io::RgbaImage,
+    ime::CaretRectLogical,
     protocol::PinSummary,
     text::TextEngine,
     theme::{
@@ -137,6 +138,7 @@ impl PinWindow {
         image: RgbaImage,
         initial_doc: AnnotationDoc,
         initial_style: AnnotationStyle,
+        initial_recent_fonts: Vec<String>,
         margin_x: f64,
         margin_y: f64,
         base_w: u32,
@@ -162,11 +164,12 @@ impl PinWindow {
             output,
             visible: true,
             surface: None,
-            editor: CanvasEditor::with_doc_and_style(
+            editor: CanvasEditor::with_doc_style_and_recent(
                 initial_doc,
                 false,
                 Some(AnnotationTool::Arrow),
                 initial_style,
+                initial_recent_fonts,
             ),
             annotating: false,
             hovered: false,
@@ -890,8 +893,10 @@ pub fn scroll_steps(value120: i32, discrete: i32, absolute: f64) -> Option<f32> 
 
 /// Floating `Layer::Top` dual-capsule annotation bar attached to a [`PinWindow`].
 ///
-/// Uses `KeyboardInteractivity::None` so clicking tool/color buttons never steals keyboard or
-/// Fcitx5 `zwp_text_input_v3` focus from the parent [`PinWindow`].
+/// Uses `KeyboardInteractivity::None` normally so clicking tool/color buttons never steals keyboard
+/// or Fcitx5 `zwp_text_input_v3` focus from the parent [`PinWindow`], and switches dynamically to
+/// `KeyboardInteractivity::Exclusive` while the searchable font picker popover is open so typing
+/// and Fcitx5 IME work seamlessly on the toolbar surface.
 pub struct PinToolbarSurface {
     pub id: u64,
     pub pin_id: u64,
@@ -904,6 +909,7 @@ pub struct PinToolbarSurface {
     pub surface_h: u32,
     pub attr_above: bool,
     pub hovered: Option<ToolbarHit>,
+    pub keyboard_interactivity: KeyboardInteractivity,
     pub integer_scale: i32,
     pub fractional_scale: Option<f64>,
     pub configured: bool,
@@ -927,7 +933,7 @@ impl PinToolbarSurface {
         let state = pin.editor.toolbar_state();
         let (surface_w, surface_h) = ToolbarLayout::standalone_surface_size_with_top_pad(
             ToolbarMode::Pin,
-            state,
+            &state,
             PIN_TOOLBAR_PAD,
             PIN_TOOLBAR_TOP_EXTRA,
         );
@@ -949,12 +955,16 @@ impl PinToolbarSurface {
             Some("scene-pin-toolbar"),
             pin.output.as_ref(),
         );
+        let keyboard_interactivity = if state.show_font_picker() {
+            KeyboardInteractivity::Exclusive
+        } else {
+            KeyboardInteractivity::None
+        };
         layer.set_anchor(Anchor::TOP | Anchor::LEFT);
         layer.set_exclusive_zone(-1);
         layer.set_margin(margin_y, 0, 0, margin_x);
         layer.set_size(surface_w, surface_h);
-        // Never steal keyboard or IME focus from the PinWindow.
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.set_keyboard_interactivity(keyboard_interactivity);
 
         let init_bytes = ((surface_w as usize) * (surface_h as usize) * 4 * 4).max(256 * 1024);
         let pool = SlotPool::new(init_bytes, shm)
@@ -974,13 +984,14 @@ impl PinToolbarSurface {
             surface_h,
             attr_above,
             hovered: None,
+            keyboard_interactivity,
             integer_scale: pin.surface.as_ref().map_or(1, |s| s.integer_scale),
             fractional_scale: initial_scale,
             configured: false,
             needs_redraw: true,
             frame_pending: false,
         };
-        toolbar.apply_input_region(state, compositor);
+        toolbar.apply_input_region(&state, compositor);
         toolbar.layer.commit();
         Ok(toolbar)
     }
@@ -1007,9 +1018,9 @@ impl PinToolbarSurface {
         f64::from(self.integer_scale.max(1))
     }
 
-    /// Restrict pointer input strictly to the visible main/attribute capsules so the transparent
-    /// 36px top tooltip headroom and outer shadow margins stay completely click-through.
-    pub fn apply_input_region(&self, state: ToolbarState, compositor: &CompositorState) {
+    /// Restrict pointer input strictly to the visible main/attribute capsules and open popovers so
+    /// the transparent 36px top tooltip headroom and outer shadow margins stay click-through.
+    pub fn apply_input_region(&self, state: &ToolbarState, compositor: &CompositorState) {
         let Ok(region) = Region::new(compositor) else {
             return;
         };
@@ -1037,12 +1048,21 @@ impl PinToolbarSurface {
                 ph.ceil() as i32,
             );
         }
+        if let Some((fx, fy, fw, fh)) = layout.font_picker_rect {
+            region.add(
+                fx.floor() as i32,
+                fy.floor() as i32,
+                fw.ceil() as i32,
+                fh.ceil() as i32,
+            );
+        }
         self.layer
             .wl_surface()
             .set_input_region(Some(region.wl_region()));
     }
 
-    /// Update floating toolbar size & screen position when pin moves/zooms or attribute bar toggles.
+    /// Update floating toolbar size, screen position, input region, and keyboard interactivity when
+    /// pin moves/zooms or attribute bar / HSV picker / font picker toggles.
     pub fn sync_geometry(
         &mut self,
         pin: &PinWindow,
@@ -1052,7 +1072,7 @@ impl PinToolbarSurface {
         let state = pin.editor.toolbar_state();
         let (new_w, new_h) = ToolbarLayout::standalone_surface_size_with_top_pad(
             ToolbarMode::Pin,
-            state,
+            &state,
             PIN_TOOLBAR_PAD,
             PIN_TOOLBAR_TOP_EXTRA,
         );
@@ -1066,12 +1086,21 @@ impl PinToolbarSurface {
         if size_changed {
             self.layer.set_size(new_w, new_h);
         }
-        self.apply_input_region(state, compositor);
+        let want_kbd = if state.show_font_picker() {
+            KeyboardInteractivity::Exclusive
+        } else {
+            KeyboardInteractivity::None
+        };
+        if self.keyboard_interactivity != want_kbd {
+            self.keyboard_interactivity = want_kbd;
+            self.layer.set_keyboard_interactivity(want_kbd);
+        }
+        self.apply_input_region(&state, compositor);
         self.needs_redraw = true;
         self.layer.commit();
     }
 
-    pub fn layout(&self, state: ToolbarState) -> ToolbarLayout {
+    pub fn layout(&self, state: &ToolbarState) -> ToolbarLayout {
         ToolbarLayout::compute_standalone_with_top_pad(
             PIN_TOOLBAR_PAD as f32,
             (PIN_TOOLBAR_PAD + PIN_TOOLBAR_TOP_EXTRA) as f32,
@@ -1081,13 +1110,13 @@ impl PinToolbarSurface {
         )
     }
 
-    pub fn hit_test(&self, state: ToolbarState, pos: (f64, f64)) -> Option<ToolbarHit> {
+    pub fn hit_test(&self, state: &ToolbarState, pos: (f64, f64)) -> Option<ToolbarHit> {
         self.layout(state).hit_test(pos.0, pos.1)
     }
 
     pub fn cursor_shape_at(
         &self,
-        state: ToolbarState,
+        state: &ToolbarState,
         drag: Option<ToolbarDrag>,
         pos: (f64, f64),
     ) -> Shape {
@@ -1103,19 +1132,19 @@ impl PinToolbarSurface {
 
     pub fn draw(
         &mut self,
-        state: ToolbarState,
+        state: &ToolbarState,
         keymap: &Keymap,
         text: &mut TextEngine,
         qh: &QueueHandle<DaemonState>,
-    ) {
+    ) -> Option<CaretRectLogical> {
         if !self.configured || self.frame_pending {
-            return;
+            return None;
         }
         let scale = self.effective_scale();
         let scale_f = scale as f32;
         let (phys_w, phys_h) = physical_size(self.surface_w, self.surface_h, scale);
         if phys_w == 0 || phys_h == 0 {
-            return;
+            return None;
         }
 
         let layout = self.layout(state);
@@ -1128,12 +1157,10 @@ impl PinToolbarSurface {
         if need_new {
             self.pixmap = Pixmap::new(phys_w, phys_h);
         }
-        let Some(pixmap) = self.pixmap.as_mut() else {
-            return;
-        };
+        let pixmap = self.pixmap.as_mut()?;
         pixmap.fill(Color::TRANSPARENT);
 
-        layout.draw(pixmap, state, hovered, text, scale_f);
+        let search_caret = layout.draw(pixmap, state, hovered, text, scale_f);
         layout.draw_hover_tooltip(
             pixmap,
             hovered,
@@ -1152,7 +1179,7 @@ impl PinToolbarSurface {
             stride,
             wl_shm::Format::Argb8888,
         ) else {
-            return;
+            return search_caret;
         };
 
         theme::copy_pixmap_to_shm_argb8888(pixmap, canvas);
@@ -1172,6 +1199,7 @@ impl PinToolbarSurface {
             self.needs_redraw = false;
             self.frame_pending = true;
         }
+        search_caret
     }
 }
 

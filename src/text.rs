@@ -1,8 +1,12 @@
 //! `cosmic-text` physical-pixel typography engine and text-pin card renderer.
 //!
 //! Rasterizes glyphs directly at physical pixel scale for razor-sharp fractional-DPI rendering
-//! on Wayland surfaces, and can render plain clipboard/CLI text into a styled SkyPath Apple
-//! Modern Dark rounded card as straight RGBA8 pixels.
+//! on Wayland surfaces, embeds a lightweight MiSans UI subset for consistent Chinese/Latin UI
+//! typography, exposes filtered system font families for the annotation font picker, and renders
+//! plain clipboard/CLI text into a styled SkyPath Apple Modern Dark rounded card as straight RGBA8
+//! pixels.
+
+use std::collections::HashSet;
 
 use cosmic_text::{
     Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent,
@@ -10,15 +14,30 @@ use cosmic_text::{
 };
 use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
+use crate::config::FontConfig;
 use crate::theme::{
     ACCENT_LIME, CAPSULE_BG_ACTIVE, CAPSULE_BORDER, CAPSULE_SPECULAR_TOP, TEXT_PRIMARY,
     rounded_rect_path,
 };
 
+const EMBEDDED_UI_FONT_FAMILY: &str = "MiSans";
+const MISANS_REGULAR_SUBSET: &[u8] = include_bytes!("../assets/fonts/MiSans-Regular-subset.ttf");
+const MISANS_MEDIUM_SUBSET: &[u8] = include_bytes!("../assets/fonts/MiSans-Medium-subset.ttf");
+
+#[derive(Clone, Copy)]
+enum FamilySpec<'a> {
+    Ui,
+    Mono,
+    UiOrName(Option<&'a str>),
+    Annotation(Option<&'a str>),
+}
+
 /// Crisp physical-pixel text layout and rasterization engine backed by `cosmic-text`.
 pub struct TextEngine {
     font_system: FontSystem,
     swash_cache: SwashCache,
+    font_config: FontConfig,
+    system_families: Vec<String>,
 }
 
 impl Default for TextEngine {
@@ -28,31 +47,97 @@ impl Default for TextEngine {
 }
 
 impl TextEngine {
-    /// Create a new text engine loading system fonts.
+    /// Create a new text engine loading system fonts with default [`FontConfig`].
     pub fn new() -> Self {
+        Self::with_config(FontConfig::default())
+    }
+
+    /// Create a new text engine loading system fonts and applying `font_config`.
+    ///
+    /// System font families are captured *before* registering the embedded MiSans UI subsets so
+    /// machines without a full system MiSans installation do not expose the UI subset in the
+    /// text-annotation font list, while machines with full MiSans installed retain it and match
+    /// full MiSans faces first.
+    pub fn with_config(font_config: FontConfig) -> Self {
+        let mut font_system = FontSystem::new();
+        let system_families = collect_system_families(&font_system);
+
+        font_system
+            .db_mut()
+            .load_font_data(MISANS_REGULAR_SUBSET.to_vec());
+        font_system
+            .db_mut()
+            .load_font_data(MISANS_MEDIUM_SUBSET.to_vec());
+
         Self {
-            font_system: FontSystem::new(),
+            font_system,
             swash_cache: SwashCache::new(),
+            font_config,
+            system_families,
         }
     }
 
-    /// Measure the logical `(width, height)` of `text` without rasterizing.
+    /// Active font family configuration.
+    pub fn font_config(&self) -> &FontConfig {
+        &self.font_config
+    }
+
+    /// Deduplicated, sorted list of system font family names captured prior to loading embedded UI subsets.
+    pub fn system_font_families(&self) -> &[String] {
+        &self.system_families
+    }
+
+    /// Filter and rank system font families for an interactive font picker.
+    ///
+    /// - When `query.trim().is_empty()`, valid `recent` fonts come first (preserving `recent` order),
+    ///   followed by all remaining system fonts.
+    /// - Otherwise performs case-insensitive multi-token substring matching, ranking matching
+    ///   `recent` fonts first, then full-query prefix matches, then first-token prefix matches,
+    ///   then remaining substring matches.
+    pub fn filter_font_families(&self, query: &str, recent: &[String]) -> Vec<String> {
+        filter_font_family_list(&self.system_families, query, recent)
+    }
+
+    /// Measure the logical `(width, height)` of UI `text` without rasterizing.
     pub fn measure_label(&mut self, text: &str, font_size: f32, mono: bool) -> (f32, f32) {
+        let spec = if mono {
+            FamilySpec::Mono
+        } else {
+            FamilySpec::Ui
+        };
+        self.measure_with_spec(text, font_size, spec)
+    }
+
+    /// Measure the logical `(width, height)` of annotation `text`, using `font_family` if provided,
+    /// otherwise falling back to `font_config.annotation_family()` and then `Family::SansSerif`.
+    pub fn measure_annotation_text(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        font_family: Option<&str>,
+    ) -> (f32, f32) {
+        self.measure_with_spec(text, font_size, FamilySpec::Annotation(font_family))
+    }
+
+    fn measure_with_spec(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        family_spec: FamilySpec<'_>,
+    ) -> (f32, f32) {
         let size = font_size.max(6.0);
         let line_height = (size * 1.35).max(size + 2.0);
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_height));
         buffer.set_wrap(&mut self.font_system, Wrap::None);
         buffer.set_size(&mut self.font_system, None, None);
 
-        let mut attrs = Attrs::new().weight(Weight::NORMAL);
-        if mono {
-            attrs = attrs.family(Family::Monospace);
-        }
+        let family = resolve_family_spec(&self.font_config, family_spec);
+        let attrs = Attrs::new().weight(Weight::NORMAL).family(family);
         buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced, None);
         measure_buffer(&buffer, line_height)
     }
 
-    /// Render `text` at logical position `(x, y)` clipped horizontally to `max_w` (when `max_w > 0`),
+    /// Render UI `text` at logical position `(x, y)` clipped horizontally to `max_w` (when `max_w > 0`),
     /// returning the laid-out logical `(width, height)` for dynamic capsule sizing.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_label(
@@ -64,6 +149,83 @@ impl TextEngine {
         max_w: f32,
         font_size: f32,
         mono: bool,
+        color: (u8, u8, u8, u8),
+        scale: f32,
+    ) -> (f32, f32) {
+        let spec = if mono {
+            FamilySpec::Mono
+        } else {
+            FamilySpec::Ui
+        };
+        self.draw_with_spec(pixmap, text, x, y, max_w, font_size, spec, color, scale)
+    }
+
+    /// Render `text` using `Family::Name(f)` when `family` is `Some(f)` (non-empty), or the default
+    /// UI font family when `None`, allowing font-picker rows to preview each typeface in itself.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_label_with_family(
+        &mut self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        font_size: f32,
+        family: Option<&str>,
+        color: (u8, u8, u8, u8),
+        scale: f32,
+    ) -> (f32, f32) {
+        self.draw_with_spec(
+            pixmap,
+            text,
+            x,
+            y,
+            max_w,
+            font_size,
+            FamilySpec::UiOrName(family),
+            color,
+            scale,
+        )
+    }
+
+    /// Render annotation `text` at logical `(x, y)`, using `font_family` if provided, otherwise
+    /// falling back to `font_config.annotation_family()` and then `Family::SansSerif`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_annotation_text(
+        &mut self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        font_size: f32,
+        font_family: Option<&str>,
+        color: (u8, u8, u8, u8),
+        scale: f32,
+    ) -> (f32, f32) {
+        self.draw_with_spec(
+            pixmap,
+            text,
+            x,
+            y,
+            max_w,
+            font_size,
+            FamilySpec::Annotation(font_family),
+            color,
+            scale,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_with_spec(
+        &mut self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        font_size: f32,
+        family_spec: FamilySpec<'_>,
         color: (u8, u8, u8, u8),
         scale: f32,
     ) -> (f32, f32) {
@@ -81,10 +243,11 @@ impl TextEngine {
         buffer.set_size(&mut self.font_system, width_opt, None);
 
         let text_color = Color::rgba(color.0, color.1, color.2, color.3);
-        let mut attrs = Attrs::new().color(text_color).weight(Weight::NORMAL);
-        if mono {
-            attrs = attrs.family(Family::Monospace);
-        }
+        let family = resolve_family_spec(&self.font_config, family_spec);
+        let attrs = Attrs::new()
+            .color(text_color)
+            .weight(Weight::NORMAL)
+            .family(family);
         buffer.set_text(&mut self.font_system, text, &attrs, Shaping::Advanced, None);
 
         let (measured_w, measured_h) = measure_buffer(&buffer, line_height);
@@ -140,10 +303,16 @@ impl TextEngine {
         );
 
         let text_color = Color::rgba(color.0, color.1, color.2, color.3);
-        let mut attrs = Attrs::new().color(text_color).weight(Weight::MEDIUM);
-        if mono {
-            attrs = attrs.family(Family::Monospace);
-        }
+        let spec = if mono {
+            FamilySpec::Mono
+        } else {
+            FamilySpec::Ui
+        };
+        let family = resolve_family_spec(&self.font_config, spec);
+        let attrs = Attrs::new()
+            .color(text_color)
+            .weight(Weight::MEDIUM)
+            .family(family);
         buffer.set_text(
             &mut self.font_system,
             text,
@@ -203,7 +372,11 @@ impl TextEngine {
             TEXT_PRIMARY.2,
             TEXT_PRIMARY.3,
         );
-        let attrs = Attrs::new().color(text_color).weight(Weight::NORMAL);
+        let family = resolve_family_spec(&self.font_config, FamilySpec::Ui);
+        let attrs = Attrs::new()
+            .color(text_color)
+            .weight(Weight::NORMAL)
+            .family(family);
         buffer.set_text(
             &mut self.font_system,
             display_text,
@@ -471,6 +644,141 @@ pub fn render_text_pin_card(text: &str, max_width: u32) -> (u32, u32, Vec<u8>) {
     engine.render_text_pin_card(text, max_width)
 }
 
+fn resolve_family_spec<'a>(cfg: &'a FontConfig, spec: FamilySpec<'a>) -> Family<'a> {
+    match spec {
+        FamilySpec::Ui => Family::Name(cfg.ui_family().unwrap_or(EMBEDDED_UI_FONT_FAMILY)),
+        FamilySpec::Mono => match cfg.mono_family() {
+            Some(name) => Family::Name(name),
+            None => Family::Monospace,
+        },
+        FamilySpec::UiOrName(name_opt) => {
+            if let Some(name) = name_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                Family::Name(name)
+            } else {
+                Family::Name(cfg.ui_family().unwrap_or(EMBEDDED_UI_FONT_FAMILY))
+            }
+        }
+        FamilySpec::Annotation(name_opt) => {
+            if let Some(name) = name_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                Family::Name(name)
+            } else if let Some(name) = cfg.annotation_family() {
+                Family::Name(name)
+            } else {
+                Family::SansSerif
+            }
+        }
+    }
+}
+
+fn collect_system_families(font_system: &FontSystem) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut families = Vec::new();
+    for face in font_system.db().faces() {
+        for (raw_name, _) in &face.families {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_owned()) {
+                families.push(trimmed.to_owned());
+            }
+        }
+    }
+    sort_font_families(&mut families);
+    families
+}
+
+fn sort_font_families(families: &mut [String]) {
+    families.sort_by(|a, b| font_sort_key(a).cmp(&font_sort_key(b)));
+}
+
+fn font_sort_key(name: &str) -> (u8, String, &str) {
+    let group = match name.chars().next() {
+        Some(c) if c.is_ascii_alphanumeric() => 0,
+        Some(c) if c.is_ascii() => 1,
+        _ => 2,
+    };
+    (group, name.to_ascii_lowercase(), name)
+}
+
+fn filter_font_family_list(families: &[String], query: &str, recent: &[String]) -> Vec<String> {
+    let trimmed = query.trim();
+
+    // Resolve valid recent entries against known system families (deduplicated, preserving order).
+    let mut valid_recent = Vec::new();
+    let mut recent_seen = HashSet::new();
+    for rec in recent {
+        let rec_trimmed = rec.trim();
+        if rec_trimmed.is_empty() {
+            continue;
+        }
+        if let Some(canonical) = families
+            .iter()
+            .find(|f| f.eq_ignore_ascii_case(rec_trimmed))
+            && recent_seen.insert(canonical.as_str())
+        {
+            valid_recent.push(canonical.clone());
+        }
+    }
+
+    if trimmed.is_empty() {
+        let mut out = Vec::with_capacity(families.len());
+        out.extend(valid_recent);
+        for fam in families {
+            if !recent_seen.contains(fam.as_str()) {
+                out.push(fam.clone());
+            }
+        }
+        return out;
+    }
+
+    let query_lower = trimmed.to_lowercase();
+    let tokens: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|tok| tok.to_lowercase())
+        .collect();
+    let matches_tokens =
+        |fam_lower: &str| tokens.iter().all(|tok| fam_lower.contains(tok.as_str()));
+
+    let mut out = Vec::new();
+    let mut emitted = HashSet::new();
+
+    // 1. Matching recent entries first (preserving recency order).
+    for rec in &valid_recent {
+        if matches_tokens(&rec.to_lowercase()) && emitted.insert(rec.as_str()) {
+            out.push(rec.clone());
+        }
+    }
+
+    // 2. Prefix matches (full query prefix first, then first-token prefix), then substring matches.
+    let mut full_prefix = Vec::new();
+    let mut token_prefix = Vec::new();
+    let mut substring = Vec::new();
+    let first_tok = tokens.first().map(String::as_str).unwrap_or("");
+
+    for fam in families {
+        if emitted.contains(fam.as_str()) {
+            continue;
+        }
+        let fam_lower = fam.to_lowercase();
+        if !matches_tokens(&fam_lower) {
+            continue;
+        }
+        if fam_lower.starts_with(&query_lower) {
+            full_prefix.push(fam.clone());
+        } else if !first_tok.is_empty() && fam_lower.starts_with(first_tok) {
+            token_prefix.push(fam.clone());
+        } else {
+            substring.push(fam.clone());
+        }
+    }
+
+    out.extend(full_prefix);
+    out.extend(token_prefix);
+    out.extend(substring);
+    out
+}
+
 #[inline]
 fn safe_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.01 {
@@ -602,5 +910,158 @@ mod tests {
         let (w, h, rgba) = render_text_pin_card("   ", 320);
         assert!(w >= 160 && h >= 56);
         assert_eq!(rgba.len(), (w as usize) * (h as usize) * 4);
+    }
+
+    #[test]
+    fn embedded_misans_subsets_load_and_system_families_are_deduplicated_and_sorted() {
+        let cfg = FontConfig {
+            ui: Some("MiSans".to_owned()),
+            mono: None,
+            annotation: Some("Noto Sans".to_owned()),
+        };
+        let mut engine = TextEngine::with_config(cfg.clone());
+        assert_eq!(engine.font_config(), &cfg);
+
+        // Both embedded MiSans faces (Regular & Medium) must be loaded in fontdb.
+        let misans_faces = engine
+            .font_system
+            .db()
+            .faces()
+            .filter(|f| f.families.iter().any(|(name, _)| name == "MiSans"))
+            .count();
+        assert!(
+            misans_faces >= 2,
+            "expected embedded MiSans Regular & Medium faces, found {misans_faces}"
+        );
+
+        // system_font_families must contain no empty or duplicate names and follow sort order.
+        let fams = engine.system_font_families();
+        let unique: HashSet<&str> = fams.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), fams.len());
+        assert!(fams.iter().all(|f| !f.trim().is_empty()));
+        let mut resorted = fams.to_vec();
+        sort_font_families(&mut resorted);
+        assert_eq!(fams, resorted.as_slice());
+
+        // draw_label_with_family and annotation text helpers render cleanly.
+        let mut pixmap = Pixmap::new(300, 120).unwrap();
+        let (w1, h1) = engine.draw_label_with_family(
+            &mut pixmap,
+            "矩形 椭圆 放大镜",
+            8.0,
+            8.0,
+            260.0,
+            14.0,
+            Some("MiSans"),
+            TEXT_PRIMARY,
+            1.0,
+        );
+        assert!(w1 > 0.0 && h1 > 0.0);
+
+        let (aw, ah) = engine.measure_annotation_text("Hello 标注文字", 18.0, None);
+        assert!(aw > 0.0 && ah >= 18.0);
+        let (dw, dh) = engine.draw_annotation_text(
+            &mut pixmap,
+            "Hello 标注文字",
+            8.0,
+            40.0,
+            0.0,
+            18.0,
+            None,
+            TEXT_PRIMARY,
+            1.25,
+        );
+        assert!(dw > 0.0 && dh > 0.0);
+        assert!(pixmap.data().iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn filter_font_families_ranks_recent_prefix_and_multi_token_matches() {
+        let mut families = vec![
+            "Source Han Sans SC".to_owned(),
+            "Noto Serif CJK SC".to_owned(),
+            "Noto Sans CJK SC".to_owned(),
+            "iA Writer Mono".to_owned(),
+            "DejaVu Sans".to_owned(),
+            "思源黑体".to_owned(),
+            "霞鹜文楷".to_owned(),
+            "Fira Code".to_owned(),
+        ];
+        sort_font_families(&mut families);
+
+        // ASCII/Latin sorted case-insensitively before CJK.
+        assert_eq!(
+            families,
+            vec![
+                "DejaVu Sans",
+                "Fira Code",
+                "iA Writer Mono",
+                "Noto Sans CJK SC",
+                "Noto Serif CJK SC",
+                "Source Han Sans SC",
+                "思源黑体",
+                "霞鹜文楷",
+            ]
+        );
+
+        let recent = vec![
+            "Noto Serif CJK SC".to_owned(),
+            "NonExistentFont".to_owned(),
+            "Fira Code".to_owned(),
+            "fira code".to_owned(),
+        ];
+
+        // Empty / whitespace query: valid recent first (deduped), then remaining system fonts.
+        let empty_res = filter_font_family_list(&families, "   ", &recent);
+        assert_eq!(
+            empty_res,
+            vec![
+                "Noto Serif CJK SC",
+                "Fira Code",
+                "DejaVu Sans",
+                "iA Writer Mono",
+                "Noto Sans CJK SC",
+                "Source Han Sans SC",
+                "思源黑体",
+                "霞鹜文楷",
+            ]
+        );
+
+        // Query "noto": matching recent first ("Noto Serif CJK SC"), then prefix ("Noto Sans CJK SC").
+        let noto_res = filter_font_family_list(&families, "NOTO", &recent);
+        assert_eq!(noto_res, vec!["Noto Serif CJK SC", "Noto Sans CJK SC"]);
+
+        // Query "sans": no recent match, no prefix match -> sorted substring matches.
+        let sans_res = filter_font_family_list(&families, "sans", &recent);
+        assert_eq!(
+            sans_res,
+            vec!["DejaVu Sans", "Noto Sans CJK SC", "Source Han Sans SC"]
+        );
+
+        // Multi-token query "noto cjk" matches both Noto CJK fonts with recent first.
+        let multi_res = filter_font_family_list(&families, "noto cjk", &recent);
+        assert_eq!(multi_res, vec!["Noto Serif CJK SC", "Noto Sans CJK SC"]);
+
+        // Prefix beats non-prefix substring when neither is recent.
+        let prefix_vs_sub = filter_font_family_list(&families, "deja", &[]);
+        assert_eq!(prefix_vs_sub, vec!["DejaVu Sans"]);
+
+        let f_prefix_vs_sub = filter_font_family_list(
+            &[
+                "Alpha Noto".to_owned(),
+                "Noto Mono".to_owned(),
+                "Noto Sans".to_owned(),
+            ],
+            "noto",
+            &[],
+        );
+        assert_eq!(
+            f_prefix_vs_sub,
+            vec!["Noto Mono", "Noto Sans", "Alpha Noto"]
+        );
+
+        // CJK substring query.
+        let cjk_res = filter_font_family_list(&families, "文楷", &recent);
+        assert_eq!(cjk_res, vec!["霞鹜文楷"]);
     }
 }

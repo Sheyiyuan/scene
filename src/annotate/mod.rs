@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 
 /// Maximum number of undo/redo snapshots retained by [`AnnotationDoc`].
 pub const MAX_UNDO_STEPS: usize = 64;
+/// Maximum number of recently used font families persisted in `style.json`.
+pub const MAX_RECENT_FONTS: usize = 6;
 
 /// Scene red (`#ff453a`), default annotation ink color.
 pub const COLOR_RED: [u8; 4] = [255, 69, 58, 255];
@@ -159,7 +161,7 @@ impl StrokePreset {
 }
 
 /// Visual style attached to each [`Annotation`].
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnnotationStyle {
     /// Straight-alpha RGBA8 stroke / primary ink color (`color[3]` controls stroke/ink opacity).
     pub color: [u8; 4],
@@ -176,6 +178,9 @@ pub struct AnnotationStyle {
     pub stroke_width: f32,
     /// Logical text/badge font size (`12.0..=48.0`).
     pub font_size: f32,
+    /// Optional explicit font family for [`AnnotationKind::Text`] (`None` = "默认字体").
+    #[serde(default)]
+    pub font_family: Option<String>,
     /// Logical pixel block size for [`AnnotationKind::Mosaic`] (`4..=32`).
     pub mosaic_block: u32,
     /// Magnification factor for [`AnnotationKind::Loupe`] (`1.2..=6.0`).
@@ -197,6 +202,7 @@ impl Default for AnnotationStyle {
             unlinked_fill_rgb: DEFAULT_UNLINKED_FILL_RGB,
             stroke_width: StrokePreset::Medium.stroke_width(),
             font_size: StrokePreset::Medium.font_size(),
+            font_family: None,
             mosaic_block: 12,
             loupe_zoom: 2.5,
             loupe_shape: LoupeShape::Ellipse,
@@ -289,7 +295,7 @@ impl AnnotationStyle {
     }
 
     /// Return a copy with the specified straight RGBA8 stroke/primary color.
-    pub const fn with_color(mut self, color: [u8; 4]) -> Self {
+    pub fn with_color(mut self, color: [u8; 4]) -> Self {
         self.color = color;
         if self.link_fill_color {
             self.fill_color[0] = color[0];
@@ -300,10 +306,21 @@ impl AnnotationStyle {
     }
 
     /// Return a copy with an explicit independent RGBA8 interior fill color.
-    pub const fn with_fill_color(mut self, fill_color: [u8; 4]) -> Self {
+    pub fn with_fill_color(mut self, fill_color: [u8; 4]) -> Self {
         self.link_fill_color = false;
         self.unlinked_fill_rgb = [fill_color[0], fill_color[1], fill_color[2]];
         self.fill_color = fill_color;
+        self
+    }
+
+    /// Update the optional annotation font family, normalizing empty/whitespace values to `None`.
+    pub fn set_font_family(&mut self, font_family: Option<String>) {
+        self.font_family = normalize_opt_font(font_family);
+    }
+
+    /// Return a copy with the specified optional annotation font family.
+    pub fn with_font_family(mut self, font_family: Option<String>) -> Self {
+        self.set_font_family(font_family);
         self
     }
 
@@ -319,6 +336,7 @@ impl AnnotationStyle {
         } else {
             StrokePreset::Medium.font_size()
         };
+        self.font_family = normalize_opt_font(self.font_family);
         self.mosaic_block = self.mosaic_block.clamp(4, 32);
         self.loupe_zoom = sanitize_loupe_zoom(self.loupe_zoom);
         if self.link_fill_color {
@@ -362,13 +380,13 @@ impl AnnotationStyle {
     }
 
     /// Return a copy with the specified [`LoupeShape`].
-    pub const fn with_loupe_shape(mut self, shape: LoupeShape) -> Self {
+    pub fn with_loupe_shape(mut self, shape: LoupeShape) -> Self {
         self.loupe_shape = shape;
         self
     }
 
     /// Return a copy with [`Self::loupe_show_badge`] set to `show`.
-    pub const fn with_loupe_show_badge(mut self, show: bool) -> Self {
+    pub fn with_loupe_show_badge(mut self, show: bool) -> Self {
         self.loupe_show_badge = show;
         self
     }
@@ -468,6 +486,8 @@ pub enum AnnotationKind {
         x: f32,
         y: f32,
         content: String,
+        #[serde(default)]
+        font_family: Option<String>,
     },
 }
 
@@ -550,13 +570,13 @@ pub fn normalize_rect(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
 
 /// Compute the logical radius of a [`AnnotationKind::StepBadge`] from its style.
 #[inline]
-pub fn step_badge_radius(style: AnnotationStyle) -> f32 {
+pub fn step_badge_radius(style: &AnnotationStyle) -> f32 {
     (style.font_size * 0.72).clamp(12.0, 22.0)
 }
 
 /// Compute the logical stroke width of a [`AnnotationKind::Highlighter`] from its style.
 #[inline]
-pub fn highlighter_stroke_width(style: AnnotationStyle) -> f32 {
+pub fn highlighter_stroke_width(style: &AnnotationStyle) -> f32 {
     (style.stroke_width * 4.2).max(12.0)
 }
 
@@ -595,7 +615,71 @@ fn sanitize_loupe_zoom(zoom: f32) -> f32 {
     }
 }
 
-/// Default persistence path for the user's most recent [`AnnotationStyle`]:
+#[inline]
+fn normalize_opt_font(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else if trimmed.len() == s.len() {
+            Some(s)
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+/// Insert `family` at the front of `recent` (case-insensitive deduplication, capped at [`MAX_RECENT_FONTS`]).
+pub fn record_recent_font(recent: &mut Vec<String>, family: &str) {
+    let trimmed = family.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    recent.retain(|item| !item.eq_ignore_ascii_case(trimmed));
+    recent.insert(0, trimmed.to_owned());
+    if recent.len() > MAX_RECENT_FONTS {
+        recent.truncate(MAX_RECENT_FONTS);
+    }
+}
+
+/// Persisted annotation style and MRU font family list stored in `style.json`.
+///
+/// Uses `#[serde(flatten)]` on `style` for full backward compatibility with legacy `style.json`
+/// files that only stored [`AnnotationStyle`] fields at the top level.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PersistedStyle {
+    #[serde(flatten)]
+    pub style: AnnotationStyle,
+    #[serde(default)]
+    pub recent_fonts: Vec<String>,
+}
+
+impl PersistedStyle {
+    /// Sanitize both `style` and `recent_fonts` (trimming, deduplicating, and capping at [`MAX_RECENT_FONTS`]).
+    pub fn sanitized(mut self) -> Self {
+        self.style = self.style.sanitized();
+        let mut deduped = Vec::with_capacity(self.recent_fonts.len().min(MAX_RECENT_FONTS));
+        for raw in self.recent_fonts {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !deduped
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+            {
+                deduped.push(trimmed.to_owned());
+                if deduped.len() >= MAX_RECENT_FONTS {
+                    break;
+                }
+            }
+        }
+        self.recent_fonts = deduped;
+        self
+    }
+}
+
+/// Default persistence path for the user's most recent [`PersistedStyle`]:
 /// `${XDG_STATE_HOME:-$HOME/.local/state}/scene/style.json`.
 pub fn default_style_path() -> PathBuf {
     if let Some(state_dir) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
@@ -607,23 +691,24 @@ pub fn default_style_path() -> PathBuf {
     PathBuf::from(".local/state/scene/style.json")
 }
 
-/// Load a persisted [`AnnotationStyle`] from `path`, falling back to [`AnnotationStyle::default`]
+/// Load a persisted [`PersistedStyle`] from `path`, falling back to [`PersistedStyle::default`]
 /// if the file does not exist or cannot be parsed.
-pub fn load_persisted_style(path: &Path) -> AnnotationStyle {
+pub fn load_persisted_style(path: &Path) -> PersistedStyle {
     let Ok(raw) = fs::read_to_string(path) else {
-        return AnnotationStyle::default();
+        return PersistedStyle::default();
     };
-    serde_json::from_str::<AnnotationStyle>(&raw)
-        .map(AnnotationStyle::sanitized)
+    serde_json::from_str::<PersistedStyle>(&raw)
+        .map(PersistedStyle::sanitized)
         .unwrap_or_default()
 }
 
-/// Atomically persist `style` as JSON to `path` (creating parent directories as needed).
-pub fn save_persisted_style(path: &Path, style: &AnnotationStyle) -> io::Result<()> {
+/// Atomically persist `persisted` as JSON to `path` (creating parent directories as needed).
+pub fn save_persisted_style(path: &Path, persisted: &PersistedStyle) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let json = serde_json::to_string_pretty(&style.sanitized()).map_err(io::Error::other)?;
+    let json =
+        serde_json::to_string_pretty(&persisted.clone().sanitized()).map_err(io::Error::other)?;
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -912,14 +997,17 @@ impl AnnotationDoc {
             self.push_snapshot();
         }
         if let Some(item) = self.items.get_mut(idx) {
-            item.style = style;
+            item.style = style.sanitized();
             match &mut item.kind {
                 AnnotationKind::Mosaic { block_size, .. } => {
-                    *block_size = style.mosaic_block.clamp(4, 32);
+                    *block_size = item.style.mosaic_block.clamp(4, 32);
                 }
                 AnnotationKind::Loupe { shape, zoom, .. } => {
-                    *zoom = sanitize_loupe_zoom(style.loupe_zoom);
-                    *shape = style.loupe_shape;
+                    *zoom = sanitize_loupe_zoom(item.style.loupe_zoom);
+                    *shape = item.style.loupe_shape;
+                }
+                AnnotationKind::Text { font_family, .. } => {
+                    *font_family = item.style.font_family.clone();
                 }
                 _ => {}
             }
@@ -1000,9 +1088,18 @@ impl AnnotationDoc {
         serde_json::to_string(self)
     }
 
-    /// Deserialize a document from JSON, reconciling `next_id` and `next_step`.
+    /// Deserialize a document from JSON, reconciling `next_id`, `next_step`, and text `font_family`.
     pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
         let mut doc: Self = serde_json::from_str(s)?;
+        for item in &mut doc.items {
+            item.style = item.style.clone().sanitized();
+            if let AnnotationKind::Text { font_family, .. } = &mut item.kind {
+                let normalized = normalize_opt_font(font_family.take())
+                    .or_else(|| item.style.font_family.clone());
+                *font_family = normalized.clone();
+                item.style.font_family = normalized;
+            }
+        }
         let max_id = doc.items.iter().map(|a| a.id).max().unwrap_or(0);
         if doc.next_id <= max_id {
             doc.next_id = max_id.saturating_add(1).max(1);
@@ -1065,7 +1162,7 @@ pub(crate) fn annotation_bounding_box(item: &Annotation) -> Option<(f32, f32, f3
             ))
         }
         AnnotationKind::StepBadge { cx, cy, .. } => {
-            let r = step_badge_radius(item.style);
+            let r = step_badge_radius(&item.style);
             Some((cx - r, cy - r, r * 2.0, r * 2.0))
         }
         AnnotationKind::Loupe {
@@ -1098,7 +1195,7 @@ pub(crate) fn annotation_bounding_box(item: &Annotation) -> Option<(f32, f32, f3
                 (max_y - min_y).max(1.0),
             ))
         }
-        AnnotationKind::Text { x, y, content } => {
+        AnnotationKind::Text { x, y, content, .. } => {
             Some(estimate_text_bounds(*x, *y, content, item.style.font_size))
         }
     }
@@ -1162,11 +1259,11 @@ fn hit_test_annotation(item: &Annotation, px: f32, py: f32, tol: f32) -> Option<
             hit_test_polyline(points, px, py, tol + half_stroke).then_some(None)
         }
         AnnotationKind::Highlighter { points } => {
-            let half_w = highlighter_stroke_width(item.style) * 0.5;
+            let half_w = highlighter_stroke_width(&item.style) * 0.5;
             hit_test_polyline(points, px, py, tol + half_w).then_some(None)
         }
         AnnotationKind::StepBadge { cx, cy, .. } => {
-            let r = step_badge_radius(item.style);
+            let r = step_badge_radius(&item.style);
             ((px - *cx).hypot(py - *cy) <= r + tol).then_some(None)
         }
         AnnotationKind::Mosaic { x, y, w, h, .. } => {
@@ -1220,7 +1317,7 @@ fn hit_test_annotation(item: &Annotation, px: f32, py: f32, tol: f32) -> Option<
                 None
             }
         }
-        AnnotationKind::Text { x, y, content } => {
+        AnnotationKind::Text { x, y, content, .. } => {
             let (tx, ty, tw, th) = estimate_text_bounds(*x, *y, content, item.style.font_size);
             let hit =
                 px >= tx - tol && px <= tx + tw + tol && py >= ty - tol && py <= ty + th + tol;
@@ -1262,7 +1359,7 @@ mod tests {
         let style = AnnotationStyle::default();
 
         doc.add(
-            style,
+            style.clone(),
             AnnotationKind::Rect {
                 x: 10.0,
                 y: 10.0,
@@ -1271,7 +1368,7 @@ mod tests {
             },
         );
         doc.add(
-            style.with_color(COLOR_AMBER),
+            style.clone().with_color(COLOR_AMBER),
             AnnotationKind::Ellipse {
                 x: 120.0,
                 y: 10.0,
@@ -1280,7 +1377,7 @@ mod tests {
             },
         );
         doc.add(
-            style.with_color(COLOR_LIME),
+            style.clone().with_color(COLOR_LIME),
             AnnotationKind::Arrow {
                 x0: 220.0,
                 y0: 20.0,
@@ -1289,20 +1386,20 @@ mod tests {
             },
         );
         doc.add(
-            style.with_color(COLOR_CYAN),
+            style.clone().with_color(COLOR_CYAN),
             AnnotationKind::Freehand {
                 points: vec![(10.0, 100.0), (40.0, 120.0), (80.0, 105.0)],
             },
         );
         doc.add(
-            style.with_color(COLOR_AMBER),
+            style.clone().with_color(COLOR_AMBER),
             AnnotationKind::Highlighter {
                 points: vec![(110.0, 110.0), (190.0, 110.0)],
             },
         );
         let n1 = doc.next_step_number();
         doc.add(
-            style.with_color(COLOR_RED),
+            style.clone().with_color(COLOR_RED),
             AnnotationKind::StepBadge {
                 cx: 250.0,
                 cy: 120.0,
@@ -1310,7 +1407,7 @@ mod tests {
             },
         );
         doc.add(
-            style,
+            style.clone(),
             AnnotationKind::Mosaic {
                 x: 10.0,
                 y: 160.0,
@@ -1320,7 +1417,7 @@ mod tests {
             },
         );
         doc.add(
-            style,
+            style.clone(),
             AnnotationKind::Loupe {
                 shape: LoupeShape::Ellipse,
                 src_cx: 130.0,
@@ -1333,11 +1430,14 @@ mod tests {
             },
         );
         doc.add(
-            style.with_color(COLOR_IVORY),
+            style
+                .with_color(COLOR_IVORY)
+                .with_font_family(Some("MiSans".to_owned())),
             AnnotationKind::Text {
                 x: 310.0,
                 y: 180.0,
                 content: "Hello\nScene".to_owned(),
+                font_family: Some("MiSans".to_owned()),
             },
         );
         doc
@@ -1351,7 +1451,7 @@ mod tests {
 
         let s = AnnotationStyle::default();
         let i0 = doc.add(
-            s,
+            s.clone(),
             AnnotationKind::StepBadge {
                 cx: 20.0,
                 cy: 20.0,
@@ -1362,7 +1462,7 @@ mod tests {
         assert_eq!(doc.next_step_number(), 2);
 
         let i1 = doc.add(
-            s,
+            s.clone(),
             AnnotationKind::StepBadge {
                 cx: 60.0,
                 cy: 20.0,
@@ -1378,12 +1478,16 @@ mod tests {
         assert!(!doc.remove(99));
 
         // Source-first Loupe: changing zoom preserves src_rx/src_ry while scaling view_radii.
-        let i_loupe = doc.add(s, AnnotationKind::loupe_in_place(50.0, 50.0, 20.0, 2.5));
+        let i_loupe = doc.add(
+            s.clone(),
+            AnnotationKind::loupe_in_place(50.0, 50.0, 20.0, 2.5),
+        );
         let updated_style = s
+            .clone()
             .with_loupe_zoom(4.0)
             .with_loupe_shape(LoupeShape::RoundedRect)
             .with_preset(StrokePreset::Large);
-        doc.set_item_style(i_loupe, updated_style);
+        doc.set_item_style(i_loupe, updated_style.clone());
         match doc.get(i_loupe).unwrap().kind {
             AnnotationKind::Loupe {
                 shape,
@@ -1453,6 +1557,7 @@ mod tests {
                 x: 10.0,
                 y: 10.0,
                 content: "old".into(),
+                font_family: None,
             },
         );
         doc.update_text(i_text, "new".into());
@@ -1474,7 +1579,7 @@ mod tests {
         // Add more than MAX_UNDO_STEPS items and verify cap at 64.
         for n in 0..(MAX_UNDO_STEPS + 10) {
             doc.add(
-                style,
+                style.clone(),
                 AnnotationKind::StepBadge {
                     cx: n as f32 * 5.0,
                     cy: 10.0,
@@ -1630,7 +1735,7 @@ mod tests {
         let mut doc = AnnotationDoc::new();
         let style = AnnotationStyle::default();
         let bottom = doc.add(
-            style,
+            style.clone(),
             AnnotationKind::Mosaic {
                 x: 10.0,
                 y: 10.0,
@@ -1761,9 +1866,121 @@ mod tests {
                 .as_nanos()
         ));
         let path = tmp_dir.join("scene").join("style.json");
-        assert_eq!(load_persisted_style(&path), AnnotationStyle::default());
-        save_persisted_style(&path, &s).unwrap();
-        assert_eq!(load_persisted_style(&path), s);
+        assert_eq!(load_persisted_style(&path), PersistedStyle::default());
+        let persisted = PersistedStyle {
+            style: s.clone().with_font_family(Some("MiSans".to_owned())),
+            recent_fonts: vec!["MiSans".to_owned(), "Noto Sans CJK SC".to_owned()],
+        };
+        save_persisted_style(&path, &persisted).unwrap();
+        assert_eq!(load_persisted_style(&path), persisted);
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn font_family_and_recent_fonts_backward_compat_and_undo() {
+        // 1. Legacy style.json without `font_family` or `recent_fonts` deserializes cleanly.
+        let legacy_style_json = r#"{
+            "color": [255, 69, 58, 255],
+            "stroke_width": 4.0,
+            "font_size": 22.0,
+            "mosaic_block": 12,
+            "loupe_zoom": 2.5
+        }"#;
+        let parsed: PersistedStyle = serde_json::from_str(legacy_style_json).unwrap();
+        let parsed = parsed.sanitized();
+        assert_eq!(parsed.style.color, COLOR_RED);
+        assert_eq!(parsed.style.font_family, None);
+        assert!(parsed.recent_fonts.is_empty());
+
+        // 2. Legacy AnnotationDoc JSON with Text missing `font_family` deserializes cleanly.
+        let legacy_doc_json = r#"{
+            "items": [{
+                "id": 1,
+                "style": {
+                    "color": [200, 245, 38, 255],
+                    "stroke_width": 3.5,
+                    "font_size": 20.0,
+                    "mosaic_block": 12,
+                    "loupe_zoom": 2.5
+                },
+                "kind": {
+                    "Text": {
+                        "x": 12.0,
+                        "y": 34.0,
+                        "content": "旧版批注"
+                    }
+                }
+            }],
+            "next_id": 2,
+            "next_step": 1
+        }"#;
+        let mut doc = AnnotationDoc::from_json(legacy_doc_json).unwrap();
+        assert_eq!(doc.len(), 1);
+        assert_eq!(doc.get(0).unwrap().style.font_family, None);
+        assert!(matches!(
+            &doc.get(0).unwrap().kind,
+            AnnotationKind::Text {
+                font_family: None,
+                ..
+            }
+        ));
+
+        // 3. Updating text font_family syncs both style & Text kind, and Undo/Redo restores cleanly.
+        let next_style = doc
+            .get(0)
+            .unwrap()
+            .style
+            .clone()
+            .with_font_family(Some("Noto Serif".to_owned()));
+        doc.set_item_style(0, next_style);
+        assert_eq!(
+            doc.get(0).unwrap().style.font_family.as_deref(),
+            Some("Noto Serif")
+        );
+        assert!(matches!(
+            &doc.get(0).unwrap().kind,
+            AnnotationKind::Text {
+                font_family: Some(f),
+                ..
+            } if f == "Noto Serif"
+        ));
+
+        assert!(doc.undo());
+        assert_eq!(doc.get(0).unwrap().style.font_family, None);
+        assert!(matches!(
+            &doc.get(0).unwrap().kind,
+            AnnotationKind::Text {
+                font_family: None,
+                ..
+            }
+        ));
+
+        assert!(doc.redo());
+        assert_eq!(
+            doc.get(0).unwrap().style.font_family.as_deref(),
+            Some("Noto Serif")
+        );
+
+        // 4. `record_recent_font` deduplicates case-insensitively and caps at MAX_RECENT_FONTS.
+        let mut recents = Vec::new();
+        for name in [
+            "FontA", "FontB", "FontC", "FontD", "FontE", "FontF", "FontG",
+        ] {
+            record_recent_font(&mut recents, name);
+        }
+        assert_eq!(recents.len(), MAX_RECENT_FONTS);
+        assert_eq!(recents[0], "FontG");
+        assert!(!recents.contains(&"FontA".to_owned()));
+
+        record_recent_font(&mut recents, "fontc");
+        assert_eq!(recents.len(), MAX_RECENT_FONTS);
+        assert_eq!(recents[0], "fontc");
+        assert_eq!(
+            recents
+                .iter()
+                .filter(|r| r.eq_ignore_ascii_case("FontC"))
+                .count(),
+            1
+        );
     }
 }

@@ -146,7 +146,7 @@ pub fn render_doc_on_pixmap(
     if let Some(sel_idx) = selected
         && let Some(item) = doc.get(sel_idx)
     {
-        render_selection_overlay(pixmap, &xf, item);
+        render_selection_overlay(pixmap, &xf, item, text);
     }
 }
 
@@ -187,25 +187,25 @@ fn render_annotation(
 ) {
     match &item.kind {
         AnnotationKind::Rect { x, y, w, h } => {
-            draw_rect(pixmap, xf, *x, *y, *w, *h, item.style);
+            draw_rect(pixmap, xf, *x, *y, *w, *h, &item.style);
         }
         AnnotationKind::Ellipse { x, y, w, h } => {
-            draw_ellipse(pixmap, xf, *x, *y, *w, *h, item.style);
+            draw_ellipse(pixmap, xf, *x, *y, *w, *h, &item.style);
         }
         AnnotationKind::Line { x0, y0, x1, y1 } => {
-            draw_line(pixmap, xf, *x0, *y0, *x1, *y1, item.style);
+            draw_line(pixmap, xf, *x0, *y0, *x1, *y1, &item.style);
         }
         AnnotationKind::Arrow { x0, y0, x1, y1 } => {
-            draw_arrow(pixmap, xf, *x0, *y0, *x1, *y1, item.style);
+            draw_arrow(pixmap, xf, *x0, *y0, *x1, *y1, &item.style);
         }
         AnnotationKind::Freehand { points } => {
-            draw_freehand(pixmap, xf, points, item.style, false);
+            draw_freehand(pixmap, xf, points, &item.style, false);
         }
         AnnotationKind::Highlighter { points } => {
-            draw_freehand(pixmap, xf, points, item.style, true);
+            draw_freehand(pixmap, xf, points, &item.style, true);
         }
         AnnotationKind::StepBadge { cx, cy, number } => {
-            draw_step_badge(pixmap, xf, *cx, *cy, *number, item.style, text);
+            draw_step_badge(pixmap, xf, *cx, *cy, *number, &item.style, text);
         }
         AnnotationKind::Mosaic {
             x,
@@ -246,8 +246,23 @@ fn render_annotation(
                 text,
             );
         }
-        AnnotationKind::Text { x, y, content } => {
-            draw_text(pixmap, xf, *x, *y, content, item.style, text);
+        AnnotationKind::Text {
+            x,
+            y,
+            content,
+            font_family,
+        } => {
+            let effective_family = font_family.as_deref().or(item.style.font_family.as_deref());
+            draw_text(
+                pixmap,
+                xf,
+                *x,
+                *y,
+                content,
+                effective_family,
+                &item.style,
+                text,
+            );
         }
     }
 }
@@ -259,7 +274,7 @@ fn draw_rect(
     y: f32,
     w: f32,
     h: f32,
-    style: AnnotationStyle,
+    style: &AnnotationStyle,
 ) {
     let (px, py, pw, ph) = xf.rect_to_phys(x, y, w, h);
     if !px.is_finite() || !py.is_finite() || pw <= 0.5 || ph <= 0.5 {
@@ -310,7 +325,7 @@ fn draw_ellipse(
     y: f32,
     w: f32,
     h: f32,
-    style: AnnotationStyle,
+    style: &AnnotationStyle,
 ) {
     let (px, py, pw, ph) = xf.rect_to_phys(x, y, w, h);
     if !px.is_finite() || !py.is_finite() || pw <= 0.5 || ph <= 0.5 {
@@ -353,7 +368,7 @@ fn draw_line(
     y0: f32,
     x1: f32,
     y1: f32,
-    style: AnnotationStyle,
+    style: &AnnotationStyle,
 ) {
     if style.color[3] == 0 {
         return;
@@ -395,7 +410,7 @@ fn draw_arrow(
     y0: f32,
     x1: f32,
     y1: f32,
-    style: AnnotationStyle,
+    style: &AnnotationStyle,
 ) {
     let (p0x, p0y) = xf.to_phys(x0, y0);
     let (p1x, p1y) = xf.to_phys(x1, y1);
@@ -469,7 +484,7 @@ fn draw_freehand(
     pixmap: &mut Pixmap,
     xf: &CanvasTransform,
     points: &[(f32, f32)],
-    style: AnnotationStyle,
+    style: &AnnotationStyle,
     highlighter: bool,
 ) {
     if points.is_empty() {
@@ -542,7 +557,7 @@ fn draw_step_badge(
     cx: f32,
     cy: f32,
     number: u32,
-    style: AnnotationStyle,
+    style: &AnnotationStyle,
     text: &mut TextEngine,
 ) {
     let (pcx, pcy) = xf.to_phys(cx, cy);
@@ -1169,13 +1184,15 @@ fn draw_loupe_zoom_pill(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_text(
     pixmap: &mut Pixmap,
     xf: &CanvasTransform,
     x: f32,
     y: f32,
     content: &str,
-    style: AnnotationStyle,
+    font_family: Option<&str>,
+    style: &AnnotationStyle,
     text: &mut TextEngine,
 ) {
     if content.is_empty() || !x.is_finite() || !y.is_finite() {
@@ -1195,25 +1212,25 @@ fn draw_text(
         }
         let ly = base_y + line_idx as f32 * line_height;
         // Subtle dark drop shadow ensures crisp legibility over both light and dark screenshots.
-        text.draw_label(
+        text.draw_annotation_text(
             pixmap,
             line,
             base_x + 1.0,
             ly + 1.2,
             0.0,
             font_size,
-            false,
+            font_family,
             (10, 12, 16, shadow_alpha),
             s,
         );
-        text.draw_label(
+        text.draw_annotation_text(
             pixmap,
             line,
             base_x,
             ly,
             0.0,
             font_size,
-            false,
+            font_family,
             (
                 style.color[0],
                 style.color[1],
@@ -1225,7 +1242,36 @@ fn draw_text(
     }
 }
 
-fn render_selection_overlay(pixmap: &mut Pixmap, xf: &CanvasTransform, item: &Annotation) {
+fn measure_text_annotation_bbox(
+    x: f32,
+    y: f32,
+    content: &str,
+    font_size: f32,
+    font_family: Option<&str>,
+    text: &mut TextEngine,
+) -> (f32, f32, f32, f32) {
+    let size = font_size.max(8.0);
+    let line_height = (size * 1.35).max(size + 2.0);
+    let mut line_count = 0usize;
+    let mut max_w = 0.0_f32;
+    for line in content.split('\n') {
+        line_count += 1;
+        if !line.is_empty() {
+            let (lw, _) = text.measure_annotation_text(line, size, font_family);
+            max_w = max_w.max(lw);
+        }
+    }
+    let w = max_w.max(size * 1.5);
+    let h = (line_count.max(1) as f32) * line_height;
+    (x, y, w, h)
+}
+
+fn render_selection_overlay(
+    pixmap: &mut Pixmap,
+    xf: &CanvasTransform,
+    item: &Annotation,
+    text: &mut TextEngine,
+) {
     let s = xf.stroke_scale.max(0.05);
     let lime_paint = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 240]);
     let dash = StrokeDash::new(vec![(5.5 * s).max(2.0), (3.5 * s).max(1.5)], 0.0);
@@ -1283,7 +1329,26 @@ fn render_selection_overlay(pixmap: &mut Pixmap, xf: &CanvasTransform, item: &An
         return;
     }
 
-    let Some((bx, by, bw, bh)) = annotation_bounding_box(item) else {
+    let bbox = match &item.kind {
+        AnnotationKind::Text {
+            x,
+            y,
+            content,
+            font_family,
+        } => {
+            let eff = font_family.as_deref().or(item.style.font_family.as_deref());
+            Some(measure_text_annotation_bbox(
+                *x,
+                *y,
+                content,
+                item.style.font_size,
+                eff,
+                text,
+            ))
+        }
+        _ => annotation_bounding_box(item),
+    };
+    let Some((bx, by, bw, bh)) = bbox else {
         return;
     };
     let (px, py, pw, ph) = xf.rect_to_phys(bx, by, bw, bh);
@@ -1628,7 +1693,7 @@ mod tests {
         let style = AnnotationStyle::default();
 
         doc.add(
-            style.with_color(COLOR_RED),
+            style.clone().with_color(COLOR_RED),
             AnnotationKind::Rect {
                 x: 8.0,
                 y: 8.0,
@@ -1637,7 +1702,7 @@ mod tests {
             },
         );
         doc.add(
-            style.with_color(COLOR_CYAN),
+            style.clone().with_color(COLOR_CYAN),
             AnnotationKind::Ellipse {
                 x: 60.0,
                 y: 8.0,
@@ -1646,7 +1711,7 @@ mod tests {
             },
         );
         doc.add(
-            style.with_color(COLOR_LIME),
+            style.clone().with_color(COLOR_LIME),
             AnnotationKind::Arrow {
                 x0: 110.0,
                 y0: 14.0,
@@ -1655,19 +1720,20 @@ mod tests {
             },
         );
         doc.add(
-            style.with_color(COLOR_AMBER),
+            style.clone().with_color(COLOR_AMBER),
             AnnotationKind::Freehand {
                 points: vec![(10.0, 60.0), (28.0, 74.0), (50.0, 58.0)],
             },
         );
         doc.add(
-            style.with_color(COLOR_AMBER),
+            style.clone().with_color(COLOR_AMBER),
             AnnotationKind::Highlighter {
                 points: vec![(60.0, 65.0), (115.0, 65.0)],
             },
         );
         doc.add(
             style
+                .clone()
                 .with_color(COLOR_LIME)
                 .with_preset(StrokePreset::Small),
             AnnotationKind::StepBadge {
@@ -1677,7 +1743,7 @@ mod tests {
             },
         );
         doc.add(
-            style,
+            style.clone(),
             AnnotationKind::Mosaic {
                 x: 10.0,
                 y: 95.0,
@@ -1687,20 +1753,21 @@ mod tests {
             },
         );
         doc.add(
-            style,
+            style.clone(),
             AnnotationKind::loupe_in_place(90.0, 110.0, 24.0, 2.5),
         );
         doc.add(
-            style.with_color(COLOR_IVORY),
+            style.clone().with_color(COLOR_IVORY),
             AnnotationKind::Text {
                 x: 125.0,
                 y: 100.0,
                 content: "Line 1\n第二行".into(),
+                font_family: None,
             },
         );
         // Intentionally out-of-bounds shapes must not panic.
         doc.add(
-            style,
+            style.clone(),
             AnnotationKind::Mosaic {
                 x: -50.0,
                 y: -50.0,
@@ -1710,7 +1777,7 @@ mod tests {
             },
         );
         doc.add(
-            style,
+            style.clone(),
             AnnotationKind::Loupe {
                 shape: LoupeShape::RoundedRect,
                 src_cx: -40.0,
@@ -1778,7 +1845,7 @@ mod tests {
 
         // 1. Hollow outline only (fill alpha = 0).
         doc.add(
-            s,
+            s.clone(),
             AnnotationKind::Rect {
                 x: 5.0,
                 y: 10.0,
@@ -1788,7 +1855,7 @@ mod tests {
         );
         // 2. Translucent cyan fill + red outline.
         doc.add(
-            s.with_fill_color([56, 189, 248, 80]),
+            s.clone().with_fill_color([56, 189, 248, 80]),
             AnnotationKind::Rect {
                 x: 45.0,
                 y: 10.0,
@@ -1980,5 +2047,42 @@ mod tests {
         let p_with = with_badge.pixel_at(100, 116).unwrap();
         let p_without = without_badge.pixel_at(100, 116).unwrap();
         assert_ne!(p_with, p_without);
+    }
+
+    #[test]
+    fn text_annotation_renders_with_per_item_font_family_and_selection_box() {
+        let base = RgbaImage::new(260, 100, [18, 20, 24, 255].repeat(260 * 100)).unwrap();
+        let mut text = TextEngine::new();
+        let chosen = text.system_font_families().first().cloned();
+
+        let mut doc = AnnotationDoc::new();
+        let style = AnnotationStyle::default()
+            .with_color(COLOR_IVORY)
+            .with_font_family(chosen.clone());
+        doc.add(
+            style,
+            AnnotationKind::Text {
+                x: 16.0,
+                y: 20.0,
+                content: "Scene 字体测试".to_owned(),
+                font_family: chosen,
+            },
+        );
+
+        let exported = render_onto_rgba(&base, 260.0, 100.0, &doc, &mut text);
+        assert_ne!(exported.pixels, base.pixels);
+
+        let mut preview = Pixmap::new(260, 100).unwrap();
+        let vp = PreviewViewport {
+            dst_x: 0.0,
+            dst_y: 0.0,
+            base_logical_w: 260.0,
+            base_logical_h: 100.0,
+            zoom: 1.0,
+            scale: 1.0,
+            flip_h: false,
+        };
+        render_doc_on_pixmap(&mut preview, &base, &vp, &doc, None, Some(0), &mut text);
+        assert!(preview.data().iter().any(|&b| b != 0));
     }
 }

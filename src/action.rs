@@ -270,7 +270,7 @@ impl Action {
             Self::OverlayCopy => "复制选区到剪贴板",
             Self::OverlayPin => "将选区贴到桌面",
             Self::OverlaySave => "保存选区",
-            Self::OverlaySaveAs => "另存选区为...",
+            Self::OverlaySaveAs => "选区另存为",
             Self::OverlayColorCopy => "复制取色值",
             Self::OverlayColorFormatToggle => "切换取色格式",
             Self::OverlayCancel => "取消截图",
@@ -280,23 +280,23 @@ impl Action {
             Self::OverlayNudgeRight => "微调选区向右",
             Self::PinCopy => "复制贴图",
             Self::PinSave => "保存贴图",
-            Self::PinSaveAs => "另存贴图为...",
+            Self::PinSaveAs => "贴图另存为",
             Self::PinGhostToggle => "切换鼠标穿透",
             Self::PinResetZoom => "重置贴图缩放",
             Self::PinFlipH => "水平翻转贴图",
             Self::PinCollapseToggle => "折叠/展开贴图",
-            Self::PinAnnotateToggle => "切换原地二次批注",
+            Self::PinAnnotateToggle => "切换批注模式",
             Self::PinClose => "关闭当前贴图",
-            Self::AnnotateToolSelect => "选择与移动批注",
+            Self::AnnotateToolSelect => "选择批注",
             Self::AnnotateToolRect => "矩形批注",
             Self::AnnotateToolEllipse => "椭圆批注",
-            Self::AnnotateToolLine => "直线",
+            Self::AnnotateToolLine => "直线批注",
             Self::AnnotateToolArrow => "箭头批注",
-            Self::AnnotateToolPen => "自由画笔",
-            Self::AnnotateToolHighlighter => "荧光笔",
-            Self::AnnotateToolStep => "序号气泡",
-            Self::AnnotateToolMosaic => "马赛克打码",
-            Self::AnnotateToolLoupe => "放大镜",
+            Self::AnnotateToolPen => "画笔批注",
+            Self::AnnotateToolHighlighter => "荧光笔批注",
+            Self::AnnotateToolStep => "序号批注",
+            Self::AnnotateToolMosaic => "马赛克批注",
+            Self::AnnotateToolLoupe => "放大镜批注",
             Self::AnnotateToolText => "文字批注",
             Self::AnnotateUndo => "撤销批注",
             Self::AnnotateRedo => "重做批注",
@@ -439,7 +439,7 @@ impl KeyStroke {
         })
     }
 
-    /// Format as a human-readable shortcut label (e.g. `"Ctrl+Shift+S"`).
+    /// Format as a human-readable shortcut label (e.g. `"Ctrl+Shift+S"`, `"Esc"`, `"Enter"`).
     pub fn to_label(&self) -> String {
         let mut parts = Vec::with_capacity(5);
         if self.ctrl {
@@ -452,10 +452,17 @@ impl KeyStroke {
             parts.push("Shift");
         }
         if self.logo {
-            parts.push("Logo");
+            parts.push("Super");
         }
-        let key = canonicalize_key(&self.key);
-        parts.push(&key);
+        let canonical = canonicalize_key(&self.key);
+        let display_key = match canonical.as_str() {
+            "Return" => "Enter",
+            "Escape" => "Esc",
+            "BackSpace" => "Backspace",
+            "Delete" => "Del",
+            other => other,
+        };
+        parts.push(display_key);
         parts.join("+")
     }
 }
@@ -566,18 +573,18 @@ impl Keymap {
         bind(Action::PinAnnotateToggle, &["E"]);
         bind(Action::PinClose, &["Escape"]);
 
-        // Annotate
+        // Annotate (matches toolbar left-to-right order)
         bind(Action::AnnotateToolSelect, &["V"]);
         bind(Action::AnnotateToolRect, &["1"]);
         bind(Action::AnnotateToolEllipse, &["2"]);
-        bind(Action::AnnotateToolLine, &["L"]);
-        bind(Action::AnnotateToolArrow, &["3"]);
-        bind(Action::AnnotateToolPen, &["4"]);
-        bind(Action::AnnotateToolHighlighter, &["5"]);
-        bind(Action::AnnotateToolStep, &["6"]);
-        bind(Action::AnnotateToolMosaic, &["7"]);
-        bind(Action::AnnotateToolLoupe, &["8"]);
-        bind(Action::AnnotateToolText, &["9"]);
+        bind(Action::AnnotateToolLine, &["3"]);
+        bind(Action::AnnotateToolArrow, &["4"]);
+        bind(Action::AnnotateToolPen, &["5"]);
+        bind(Action::AnnotateToolHighlighter, &["6"]);
+        bind(Action::AnnotateToolStep, &["7"]);
+        bind(Action::AnnotateToolMosaic, &["8"]);
+        bind(Action::AnnotateToolLoupe, &["9"]);
+        bind(Action::AnnotateToolText, &["T"]);
         bind(Action::AnnotateUndo, &["Ctrl+Z"]);
         bind(Action::AnnotateRedo, &["Ctrl+Shift+Z", "Ctrl+Y"]);
         bind(Action::AnnotateDelete, &["Delete", "BackSpace"]);
@@ -757,10 +764,14 @@ mod tests {
     fn keystroke_parse_and_format() {
         let cases = [
             ("ctrl+shift+s", "Ctrl+Shift+S"),
-            ("Control+Alt+Delete", "Ctrl+Alt+Delete"),
-            ("return", "Return"),
-            ("Enter", "Return"),
-            ("esc", "Escape"),
+            ("Control+Alt+Delete", "Ctrl+Alt+Del"),
+            ("Control+Alt+Del", "Ctrl+Alt+Del"),
+            ("BackSpace", "Backspace"),
+            ("backspace", "Backspace"),
+            ("return", "Enter"),
+            ("Enter", "Enter"),
+            ("esc", "Esc"),
+            ("Escape", "Esc"),
             ("f1", "F1"),
             ("f3", "F3"),
             ("0", "0"),
@@ -773,7 +784,10 @@ mod tests {
             ("left", "Left"),
             ("right", "Right"),
             ("space", "Space"),
-            ("super+Shift+f3", "Shift+Logo+F3"),
+            ("super+Shift+f3", "Shift+Super+F3"),
+            ("logo+Shift+f3", "Shift+Super+F3"),
+            ("meta+Shift+f3", "Shift+Super+F3"),
+            ("win+Shift+f3", "Shift+Super+F3"),
         ];
         for (input, expected) in cases {
             let parsed = KeyStroke::parse(input).unwrap();
@@ -781,6 +795,12 @@ mod tests {
             let reparsed = KeyStroke::parse(&parsed.to_string()).unwrap();
             assert_eq!(parsed, reparsed);
         }
+
+        // Canonical key names stay aligned with Wayland keysym matching.
+        assert_eq!(KeyStroke::parse("Enter").unwrap().key, "Return");
+        assert_eq!(KeyStroke::parse("Esc").unwrap().key, "Escape");
+        assert_eq!(KeyStroke::parse("Backspace").unwrap().key, "BackSpace");
+        assert_eq!(KeyStroke::parse("Del").unwrap().key, "Delete");
 
         assert!(KeyStroke::parse("").is_err());
         assert!(KeyStroke::parse("Ctrl+Shift").is_err());
@@ -966,16 +986,44 @@ mod tests {
             Some(Action::AnnotateToolRect)
         );
         assert_eq!(
-            km.resolve(ActionScope::Annotate, &KeyStroke::new("L"), false),
+            km.resolve(ActionScope::Annotate, &KeyStroke::new("2"), false),
+            Some(Action::AnnotateToolEllipse)
+        );
+        assert_eq!(
+            km.resolve(ActionScope::Annotate, &KeyStroke::new("3"), false),
             Some(Action::AnnotateToolLine)
         );
         assert_eq!(
+            km.resolve(ActionScope::Annotate, &KeyStroke::new("4"), false),
+            Some(Action::AnnotateToolArrow)
+        );
+        assert_eq!(
+            km.resolve(ActionScope::Annotate, &KeyStroke::new("5"), false),
+            Some(Action::AnnotateToolPen)
+        );
+        assert_eq!(
+            km.resolve(ActionScope::Annotate, &KeyStroke::new("6"), false),
+            Some(Action::AnnotateToolHighlighter)
+        );
+        assert_eq!(
+            km.resolve(ActionScope::Annotate, &KeyStroke::new("7"), false),
+            Some(Action::AnnotateToolStep)
+        );
+        assert_eq!(
             km.resolve(ActionScope::Annotate, &KeyStroke::new("8"), false),
-            Some(Action::AnnotateToolLoupe)
+            Some(Action::AnnotateToolMosaic)
         );
         assert_eq!(
             km.resolve(ActionScope::Annotate, &KeyStroke::new("9"), false),
+            Some(Action::AnnotateToolLoupe)
+        );
+        assert_eq!(
+            km.resolve(ActionScope::Annotate, &KeyStroke::new("T"), false),
             Some(Action::AnnotateToolText)
+        );
+        assert_eq!(
+            km.resolve(ActionScope::Pin, &KeyStroke::new("T"), false),
+            Some(Action::PinGhostToggle)
         );
         assert_eq!(
             km.resolve(ActionScope::Pin, &KeyStroke::new("E"), false),
@@ -1014,6 +1062,24 @@ mod tests {
             Some(Action::AnnotateRedo)
         );
 
+        // Display labels use clean human-friendly key names.
+        assert_eq!(
+            km.display_shortcut(Action::OverlayCancel).as_deref(),
+            Some("Esc")
+        );
+        assert_eq!(
+            km.display_shortcut(Action::ScrollFinish).as_deref(),
+            Some("Enter")
+        );
+        assert_eq!(
+            km.display_shortcut(Action::AnnotateDelete).as_deref(),
+            Some("Del")
+        );
+        assert_eq!(
+            km.display_shortcut(Action::AnnotateToolText).as_deref(),
+            Some("T")
+        );
+
         // During text editing, single-char annotation tool keys & E must be suppressed for Fcitx5.
         for key in [
             "1",
@@ -1025,7 +1091,7 @@ mod tests {
             "7",
             "8",
             "9",
-            "L",
+            "T",
             "V",
             "Delete",
             "BackSpace",

@@ -1,6 +1,7 @@
 pub mod action;
 pub mod annotate;
 pub mod clipboard;
+pub mod config;
 pub mod geometry;
 pub mod history;
 pub mod icons;

@@ -76,6 +76,8 @@ pub const fn svg_source(kind: IconKind) -> &'static str {
         IconKind::Ocr => include_str!("../assets/icons/scan-text.svg"),
         IconKind::QrCode => include_str!("../assets/icons/qr-code.svg"),
         IconKind::Record => include_str!("../assets/icons/video.svg"),
+        IconKind::ChevronDown => include_str!("../assets/icons/chevron-down.svg"),
+        IconKind::Search => include_str!("../assets/icons/search.svg"),
     }
 }
 
@@ -123,6 +125,8 @@ pub fn cached_icon_path(kind: IconKind) -> &'static Path {
         IconKind::Ocr => icon_cache!(svg_source(IconKind::Ocr)),
         IconKind::QrCode => icon_cache!(svg_source(IconKind::QrCode)),
         IconKind::Record => icon_cache!(svg_source(IconKind::Record)),
+        IconKind::ChevronDown => icon_cache!(svg_source(IconKind::ChevronDown)),
+        IconKind::Search => icon_cache!(svg_source(IconKind::Search)),
     }
 }
 

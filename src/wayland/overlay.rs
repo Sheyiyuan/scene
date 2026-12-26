@@ -321,6 +321,10 @@ pub enum OverlayPointerOutcome {
     AutoDeliver,
     ImeEnable(usize),
     ImeDisable,
+    /// Font picker opened or closed; host should retarget `zwp_text_input_v3`.
+    ImeRetarget,
+    /// Font search query was cleared; host should sync surrounding text & cursor rect.
+    ImeSyncSearch,
 }
 
 impl CaptureOverlay {
@@ -331,6 +335,7 @@ impl CaptureOverlay {
         windows: Vec<ScreenRect>,
         initial_selection: Option<(usize, RectI)>,
         initial_style: AnnotationStyle,
+        initial_recent_fonts: Vec<String>,
     ) -> Self {
         let phase = match initial_selection {
             Some((monitor_idx, rect)) if !rect.is_empty() => {
@@ -352,13 +357,19 @@ impl CaptureOverlay {
             cursor_pos: (0.0, 0.0),
             show_rgb: false,
             hovered_toolbar: None,
-            editor: CanvasEditor::new_with_style(true, None, initial_style),
+            editor: CanvasEditor::new_with_style_and_recent(
+                true,
+                None,
+                initial_style,
+                initial_recent_fonts,
+            ),
             cached_crop: None,
             last_click: None,
         }
     }
 
     /// Construct a standalone centered image annotation window (`scene annotate <FILE|->`).
+    #[allow(clippy::too_many_arguments)]
     pub fn new_standalone(
         session_id: u64,
         delivery: CaptureDelivery,
@@ -366,6 +377,7 @@ impl CaptureOverlay {
         canvas_rect: RectI,
         initial_doc: AnnotationDoc,
         initial_style: AnnotationStyle,
+        initial_recent_fonts: Vec<String>,
         label: String,
     ) -> Self {
         let initial_tool = if initial_doc.is_empty() {
@@ -388,11 +400,12 @@ impl CaptureOverlay {
             cursor_pos: (0.0, 0.0),
             show_rgb: false,
             hovered_toolbar: None,
-            editor: CanvasEditor::with_doc_and_style(
+            editor: CanvasEditor::with_doc_style_and_recent(
                 initial_doc,
                 false,
                 initial_tool,
                 initial_style,
+                initial_recent_fonts,
             ),
             cached_crop: None,
             last_click: None,
@@ -537,16 +550,17 @@ impl CaptureOverlay {
         }
     }
 
-    /// Select an annotation tool via keyboard shortcut; returns `true` if IME text edit ended.
+    /// Select an annotation tool via keyboard shortcut; returns `true` if IME should be disabled.
     pub fn select_tool(&mut self, tool: AnnotationTool) -> bool {
         if !matches!(self.phase, OverlayPhase::Selected { .. }) {
             return false;
         }
+        let was_font_open = self.editor.is_font_picker_open();
         let ended = self.editor.select_tool(tool, false);
         if let Some(idx) = self.selected_monitor_idx() {
             self.mark_dirty(idx);
         }
-        ended
+        ended || was_font_open
     }
 
     pub fn on_pointer_enter(&mut self, monitor_idx: usize, pos: (f64, f64)) {
@@ -677,7 +691,40 @@ impl CaptureOverlay {
         }
     }
 
-    pub fn on_left_press(&mut self, monitor_idx: usize, pos: (f64, f64)) -> OverlayPointerOutcome {
+    /// Scroll the open font picker popover when the pointer hovers over it.
+    pub fn on_pointer_axis(&mut self, monitor_idx: usize, pos: (f64, f64), steps: f32) -> bool {
+        let OverlayPhase::Selected {
+            monitor_idx: sel_mon,
+            rect,
+        } = self.phase
+        else {
+            return false;
+        };
+        if sel_mon != monitor_idx || !self.editor.is_font_picker_open() {
+            return false;
+        }
+        let layout = self.toolbar_layout(monitor_idx, rect);
+        let over_panel = layout.font_picker_rect.is_some_and(|(x, y, w, h)| {
+            let px = pos.0 as f32;
+            let py = pos.1 as f32;
+            px >= x && px <= x + w && py >= y && py <= y + h
+        });
+        if !over_panel {
+            return false;
+        }
+        if self.editor.scroll_font_picker(steps) {
+            self.update_hover_state(monitor_idx, pos);
+            self.mark_dirty(monitor_idx);
+        }
+        true
+    }
+
+    pub fn on_left_press(
+        &mut self,
+        monitor_idx: usize,
+        pos: (f64, f64),
+        text: &TextEngine,
+    ) -> OverlayPointerOutcome {
         self.cursor_monitor = Some(monitor_idx);
         self.cursor_pos = pos;
         let ix = pos.0.round() as i32;
@@ -694,6 +741,7 @@ impl CaptureOverlay {
             if let Some(hit) = layout.hit_test(pos.0, pos.1) {
                 match hit {
                     ToolbarHit::Action(act) => {
+                        let _ = self.editor.close_font_picker();
                         let _ = self.editor.commit_text_session();
                         let action = match act {
                             ToolbarAction::Pin => Action::OverlayPin,
@@ -711,10 +759,14 @@ impl CaptureOverlay {
                         return OverlayPointerOutcome::None;
                     }
                     other => {
-                        let (_, ended_text) = self.editor.apply_toolbar_hit(other);
+                        let out = self.editor.apply_toolbar_hit(other, text);
                         self.update_hover_state(monitor_idx, pos);
                         self.mark_dirty(monitor_idx);
-                        return if ended_text {
+                        return if out.ime_retarget {
+                            OverlayPointerOutcome::ImeRetarget
+                        } else if out.font_search_cleared {
+                            OverlayPointerOutcome::ImeSyncSearch
+                        } else if out.ended_text_session {
                             OverlayPointerOutcome::ImeDisable
                         } else {
                             OverlayPointerOutcome::None
@@ -757,6 +809,11 @@ impl CaptureOverlay {
                 self.update_hover_state(monitor_idx, pos);
                 self.mark_dirty(monitor_idx);
                 return OverlayPointerOutcome::None;
+            }
+            if self.editor.close_font_picker() {
+                self.update_hover_state(monitor_idx, pos);
+                self.mark_dirty(monitor_idx);
+                return OverlayPointerOutcome::ImeRetarget;
             }
             if self.editor.color_picker_open {
                 self.editor.color_picker_open = false;
@@ -872,8 +929,9 @@ impl CaptureOverlay {
         let clamped_x = ix.clamp(0, mon.logical_w as i32);
         let clamped_y = iy.clamp(0, mon.logical_h as i32);
         self.hovered_toolbar = None;
-        let prev_style = self.editor.style;
-        self.editor = CanvasEditor::new_with_style(true, None, prev_style);
+        let prev_style = self.editor.style.clone();
+        let prev_recent = self.editor.recent_fonts.clone();
+        self.editor = CanvasEditor::new_with_style_and_recent(true, None, prev_style, prev_recent);
         self.cached_crop = None;
         self.phase = OverlayPhase::DraggingNew {
             monitor_idx,
@@ -970,6 +1028,10 @@ impl CaptureOverlay {
             self.mark_all_dirty();
             return OverlayPointerOutcome::None;
         }
+        if self.editor.close_font_picker() {
+            self.mark_all_dirty();
+            return OverlayPointerOutcome::ImeRetarget;
+        }
         if self.editor.color_picker_open {
             self.editor.color_picker_open = false;
             self.mark_all_dirty();
@@ -1009,7 +1071,10 @@ impl CaptureOverlay {
                     hovered_window: None,
                 };
                 self.hovered_toolbar = None;
-                self.editor = CanvasEditor::new(true, None);
+                let prev_style = self.editor.style.clone();
+                let prev_recent = self.editor.recent_fonts.clone();
+                self.editor =
+                    CanvasEditor::new_with_style_and_recent(true, None, prev_style, prev_recent);
                 self.cached_crop = None;
                 if let Some(idx) = self.cursor_monitor {
                     let pos = self.cursor_pos;
@@ -1050,7 +1115,7 @@ impl CaptureOverlay {
         }
     }
 
-    fn toolbar_layout(&self, monitor_idx: usize, rect: RectI) -> ToolbarLayout {
+    pub(crate) fn toolbar_layout(&self, monitor_idx: usize, rect: RectI) -> ToolbarLayout {
         let mon = &self.monitors[monitor_idx];
         let state = self.editor.toolbar_state();
         ToolbarLayout::compute_for_overlay(
@@ -1058,7 +1123,7 @@ impl CaptureOverlay {
             mon.logical_w,
             mon.logical_h,
             ToolbarMode::Overlay,
-            state,
+            &state,
         )
     }
 
@@ -1455,7 +1520,11 @@ impl CaptureOverlay {
             .as_ref()
             .is_some_and(|l| l.contains_any_capsule(cursor_pos.0, cursor_pos.1));
         if let Some(toolbar) = toolbar_layout.as_ref() {
-            toolbar.draw(pixmap, toolbar_state, hovered_toolbar, text, scale_f);
+            if let Some(search_caret) =
+                toolbar.draw(pixmap, &toolbar_state, hovered_toolbar, text, scale_f)
+            {
+                self.editor.font_picker.last_caret_rect = Some(search_caret);
+            }
             toolbar.draw_hover_tooltip(
                 pixmap,
                 hovered_toolbar,

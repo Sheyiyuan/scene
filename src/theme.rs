@@ -87,6 +87,8 @@ pub enum IconKind {
     Ocr,
     QrCode,
     Record,
+    ChevronDown,
+    Search,
 }
 
 impl IconKind {
@@ -125,6 +127,8 @@ impl IconKind {
         Self::Ocr,
         Self::QrCode,
         Self::Record,
+        Self::ChevronDown,
+        Self::Search,
     ];
 }
 

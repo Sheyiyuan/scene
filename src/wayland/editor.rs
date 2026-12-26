@@ -13,7 +13,7 @@ use crate::{
     annotate::{
         self, Annotation, AnnotationDoc, AnnotationKind, AnnotationStyle, AnnotationTool,
         LOUPE_SRC_MAX_HALF, LOUPE_SRC_MIN_HALF, LoupePart, LoupeShape, PICKER_PRESETS,
-        PreviewViewport, StrokePreset,
+        PreviewViewport, StrokePreset, record_recent_font,
     },
     image_io::RgbaImage,
     ime::{CaretRectLogical, TextInputState},
@@ -22,8 +22,8 @@ use crate::{
 };
 
 use super::toolbar::{
-    ColorChannel, SliderKind, ToolbarDrag, ToolbarHit, ToolbarLayout, ToolbarState, hsv_to_rgb,
-    rgb_to_hsv,
+    ColorChannel, FONT_VISIBLE_ROWS, FontPickerEntry, SliderKind, ToolbarDrag, ToolbarHit,
+    ToolbarLayout, ToolbarState, hsv_to_rgb, rgb_to_hsv,
 };
 
 const DOUBLE_CLICK_MAX_MS: u64 = 320;
@@ -118,6 +118,7 @@ impl TextEditSession {
         };
         let eff = zoom * scale;
         let font_size = self.style.font_size.max(8.0);
+        let font_family = self.style.font_family.as_deref();
         let line_height = (font_size * 1.35).max(font_size + 2.0);
         let composed = self.ime.composed_view();
         let caret_visible = self.caret_visible_now();
@@ -144,7 +145,7 @@ impl TextEditSession {
         for (i, (&start, &line)) in line_starts.iter().zip(line_slices.iter()).enumerate() {
             let end = start + line.len();
             if !line.is_empty() {
-                let (lw, _) = text.measure_label(line, font_size, false);
+                let (lw, _) = text.measure_annotation_text(line, font_size, font_family);
                 max_line_w = max_line_w.max(lw);
             }
             if composed.caret_byte_index >= start && composed.caret_byte_index <= end {
@@ -152,7 +153,9 @@ impl TextEditSession {
                 let rel = composed.caret_byte_index - start;
                 let prefix = &line[..rel.min(line.len())];
                 if !prefix.is_empty() {
-                    caret_x_in_line = text.measure_label(prefix, font_size, false).0;
+                    caret_x_in_line = text
+                        .measure_annotation_text(prefix, font_size, font_family)
+                        .0;
                 } else {
                     caret_x_in_line = 0.0;
                 }
@@ -214,10 +217,14 @@ impl TextEditSession {
                 let ov_e = sel_e.min(end);
                 if ov_s < ov_e {
                     let pre_w = text
-                        .measure_label(&line[..ov_s - start], font_size, false)
+                        .measure_annotation_text(&line[..ov_s - start], font_size, font_family)
                         .0;
                     let seg_w = text
-                        .measure_label(&line[ov_s - start..ov_e - start], font_size, false)
+                        .measure_annotation_text(
+                            &line[ov_s - start..ov_e - start],
+                            font_size,
+                            font_family,
+                        )
                         .0;
                     if let Some(hl) = Rect::from_xywh(
                         surf_x + pre_w * zoom,
@@ -233,25 +240,25 @@ impl TextEditSession {
             }
 
             if !line.is_empty() {
-                text.draw_label(
+                text.draw_annotation_text(
                     pixmap,
                     line,
                     base_draw_x + 1.0,
                     ly + 1.2,
                     0.0,
                     font_size,
-                    false,
+                    font_family,
                     (10, 12, 16, shadow_alpha),
                     eff,
                 );
-                text.draw_label(
+                text.draw_annotation_text(
                     pixmap,
                     line,
                     base_draw_x,
                     ly,
                     0.0,
                     font_size,
-                    false,
+                    font_family,
                     (
                         self.style.color[0],
                         self.style.color[1],
@@ -268,10 +275,14 @@ impl TextEditSession {
                 let ov_e = pre_e.min(end);
                 if ov_s < ov_e {
                     let pre_w = text
-                        .measure_label(&line[..ov_s - start], font_size, false)
+                        .measure_annotation_text(&line[..ov_s - start], font_size, font_family)
                         .0;
                     let seg_w = text
-                        .measure_label(&line[ov_s - start..ov_e - start], font_size, false)
+                        .measure_annotation_text(
+                            &line[ov_s - start..ov_e - start],
+                            font_size,
+                            font_family,
+                        )
                         .0;
                     let ux0 = surf_x + pre_w * zoom;
                     let ux1 = ux0 + seg_w.max(4.0) * zoom;
@@ -367,17 +378,142 @@ pub enum TextKeyOutcome {
     Cancelled,
 }
 
+/// Result returned by [`CanvasEditor::handle_font_picker_key`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontKeyOutcome {
+    /// Key was ignored (e.g. while Fcitx5 preedit is active).
+    Ignored,
+    /// Search query, highlight, or scroll state changed.
+    Updated { query_changed: bool },
+    /// User pressed Enter and applied the highlighted font.
+    Applied,
+    /// User pressed Escape and closed the popover without discarding active text edit.
+    Closed,
+}
+
+/// Result returned by [`CanvasEditor::apply_toolbar_hit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ToolbarHitOutcome {
+    pub handled: bool,
+    pub ended_text_session: bool,
+    /// Font picker opened or closed, requiring the host to retarget `zwp_text_input_v3`.
+    pub ime_retarget: bool,
+    /// Font search query was cleared via the `×` button while the picker stayed open.
+    pub font_search_cleared: bool,
+    /// Style or recent font list may have changed and should be persisted.
+    pub style_changed: bool,
+}
+
+/// Interactive state for the live-searchable system font picker popover.
+#[derive(Debug, Clone)]
+pub struct FontPickerState {
+    pub open: bool,
+    pub search: TextInputState,
+    pub entries: Vec<FontPickerEntry>,
+    pub highlighted: usize,
+    pub scroll_offset: usize,
+    scroll_accum: f32,
+    /// Most recently rendered search input caret rect in Wayland surface logical coordinates.
+    pub last_caret_rect: Option<CaretRectLogical>,
+    pub caret_blink_epoch: Instant,
+    pub last_caret_visible: bool,
+}
+
+impl Default for FontPickerState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FontPickerState {
+    pub fn new() -> Self {
+        Self {
+            open: false,
+            search: TextInputState::new(),
+            entries: Vec::new(),
+            highlighted: 0,
+            scroll_offset: 0,
+            scroll_accum: 0.0,
+            last_caret_rect: None,
+            caret_blink_epoch: Instant::now(),
+            last_caret_visible: true,
+        }
+    }
+
+    pub fn caret_visible_now(&self) -> bool {
+        if self.search.has_preedit() {
+            return true;
+        }
+        let elapsed_ms = self.caret_blink_epoch.elapsed().as_millis();
+        (elapsed_ms / 550).is_multiple_of(2)
+    }
+
+    pub fn reset_caret_blink(&mut self) {
+        self.caret_blink_epoch = Instant::now();
+        self.last_caret_visible = true;
+    }
+
+    fn max_scroll(&self) -> usize {
+        self.entries.len().saturating_sub(FONT_VISIBLE_ROWS)
+    }
+
+    fn ensure_highlighted_visible(&mut self) {
+        if self.entries.is_empty() {
+            self.highlighted = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        self.highlighted = self.highlighted.min(self.entries.len() - 1);
+        if self.highlighted < self.scroll_offset {
+            self.scroll_offset = self.highlighted;
+        } else if self.highlighted >= self.scroll_offset + FONT_VISIBLE_ROWS {
+            self.scroll_offset = self.highlighted + 1 - FONT_VISIBLE_ROWS;
+        }
+        self.scroll_offset = self.scroll_offset.min(self.max_scroll());
+    }
+
+    /// Scroll list by signed wheel steps (`> 0.0` = scroll up, `< 0.0` = scroll down).
+    pub fn scroll_by_steps(&mut self, steps: f32) -> bool {
+        if !steps.is_finite() || steps.abs() < 1e-4 {
+            return false;
+        }
+        let max_scroll = self.max_scroll();
+        if max_scroll == 0 {
+            self.scroll_offset = 0;
+            self.scroll_accum = 0.0;
+            return false;
+        }
+        // Standard mouse wheel detent (`steps = ±1.0`) advances 2 rows smoothly.
+        self.scroll_accum -= steps * 2.0;
+        let delta = self.scroll_accum.trunc() as isize;
+        if delta == 0 {
+            return false;
+        }
+        self.scroll_accum -= delta as f32;
+        let next = (self.scroll_offset as isize + delta).clamp(0, max_scroll as isize) as usize;
+        if next != self.scroll_offset {
+            self.scroll_offset = next;
+            true
+        } else {
+            self.scroll_accum = 0.0;
+            false
+        }
+    }
+}
+
 /// Reusable non-destructive canvas annotation editor shared by Overlay and Pin windows.
 #[derive(Debug, Clone)]
 pub struct CanvasEditor {
     pub doc: AnnotationDoc,
     pub active_tool: Option<AnnotationTool>,
     pub style: AnnotationStyle,
+    pub recent_fonts: Vec<String>,
     pub draft: Option<Annotation>,
     pub selected_item: Option<usize>,
     pub text_session: Option<TextEditSession>,
     pub active_color_channel: ColorChannel,
     pub color_picker_open: bool,
+    pub font_picker: FontPickerState,
     pub eyedropper_active: bool,
     pub picker_hsv: (f32, f32, f32),
     pub toolbar_drag: Option<ToolbarDrag>,
@@ -394,7 +530,12 @@ impl CanvasEditor {
     /// - `allow_none_tool = true`: used in `CaptureOverlay` screenshot mode (`None` = selection adjust).
     /// - `allow_none_tool = false`: used in `PinWindow` annotation mode and standalone `scene annotate`.
     pub fn new(allow_none_tool: bool, initial_tool: Option<AnnotationTool>) -> Self {
-        Self::new_with_style(allow_none_tool, initial_tool, AnnotationStyle::default())
+        Self::new_with_style_and_recent(
+            allow_none_tool,
+            initial_tool,
+            AnnotationStyle::default(),
+            Vec::new(),
+        )
     }
 
     /// Create a fresh editor pre-seeded with a remembered [`AnnotationStyle`].
@@ -403,17 +544,29 @@ impl CanvasEditor {
         initial_tool: Option<AnnotationTool>,
         style: AnnotationStyle,
     ) -> Self {
+        Self::new_with_style_and_recent(allow_none_tool, initial_tool, style, Vec::new())
+    }
+
+    /// Create a fresh editor pre-seeded with a remembered [`AnnotationStyle`] and recent fonts list.
+    pub fn new_with_style_and_recent(
+        allow_none_tool: bool,
+        initial_tool: Option<AnnotationTool>,
+        style: AnnotationStyle,
+        recent_fonts: Vec<String>,
+    ) -> Self {
         let style = style.sanitized();
         let picker_hsv = rgb_to_hsv(style.color[0], style.color[1], style.color[2]);
         Self {
             doc: AnnotationDoc::new(),
             active_tool: initial_tool,
             style,
+            recent_fonts,
             draft: None,
             selected_item: None,
             text_session: None,
             active_color_channel: ColorChannel::Stroke,
             color_picker_open: false,
+            font_picker: FontPickerState::new(),
             eyedropper_active: false,
             picker_hsv,
             toolbar_drag: None,
@@ -431,11 +584,12 @@ impl CanvasEditor {
         allow_none_tool: bool,
         initial_tool: Option<AnnotationTool>,
     ) -> Self {
-        Self::with_doc_and_style(
+        Self::with_doc_style_and_recent(
             doc,
             allow_none_tool,
             initial_tool,
             AnnotationStyle::default(),
+            Vec::new(),
         )
     }
 
@@ -446,7 +600,19 @@ impl CanvasEditor {
         initial_tool: Option<AnnotationTool>,
         style: AnnotationStyle,
     ) -> Self {
-        let mut editor = Self::new_with_style(allow_none_tool, initial_tool, style);
+        Self::with_doc_style_and_recent(doc, allow_none_tool, initial_tool, style, Vec::new())
+    }
+
+    /// Create an editor pre-populated with an existing [`AnnotationDoc`], remembered style, and recent fonts.
+    pub fn with_doc_style_and_recent(
+        doc: AnnotationDoc,
+        allow_none_tool: bool,
+        initial_tool: Option<AnnotationTool>,
+        style: AnnotationStyle,
+        recent_fonts: Vec<String>,
+    ) -> Self {
+        let mut editor =
+            Self::new_with_style_and_recent(allow_none_tool, initial_tool, style, recent_fonts);
         editor.doc = doc;
         editor
     }
@@ -457,8 +623,23 @@ impl CanvasEditor {
         self.sync_picker_hsv_from_current_channel();
     }
 
+    /// Update the editor's default style and MRU recent fonts list together.
+    pub fn set_default_style_and_recent(
+        &mut self,
+        style: AnnotationStyle,
+        recent_fonts: Vec<String>,
+    ) {
+        self.style = style.sanitized();
+        self.recent_fonts = recent_fonts;
+        self.sync_picker_hsv_from_current_channel();
+    }
+
     pub fn is_text_editing(&self) -> bool {
         self.text_session.is_some()
+    }
+
+    pub fn is_font_picker_open(&self) -> bool {
+        self.font_picker.open
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -490,9 +671,9 @@ impl CanvasEditor {
         let selected_item = self.selected_item.and_then(|idx| self.doc.get(idx));
         let selected_item_tool = selected_item.map(|a| annotation_tool_for_kind(&a.kind));
         let style = selected_item
-            .map(|a| a.style)
-            .or_else(|| self.text_session.as_ref().map(|t| t.style))
-            .unwrap_or(self.style);
+            .map(|a| a.style.clone())
+            .or_else(|| self.text_session.as_ref().map(|t| t.style.clone()))
+            .unwrap_or_else(|| self.style.clone());
         ToolbarState {
             active_tool: self.active_tool,
             selected_item_tool,
@@ -501,8 +682,241 @@ impl CanvasEditor {
             can_redo: self.doc.can_redo(),
             active_color_channel: self.active_color_channel,
             color_picker_open: self.color_picker_open,
+            font_picker_open: self.font_picker.open,
+            font_search_view: self.font_picker.search.composed_view(),
+            font_entries: self.font_picker.entries.clone(),
+            font_highlighted: self.font_picker.highlighted,
+            font_scroll_offset: self.font_picker.scroll_offset,
+            font_caret_visible: self.font_picker.caret_visible_now(),
             eyedropper_active: self.eyedropper_active,
             picker_hsv: self.picker_hsv,
+        }
+    }
+
+    /// Open the searchable system font picker popover, closing HSV color picker & eyedropper.
+    pub fn open_font_picker(&mut self, text_engine: &TextEngine) {
+        self.color_picker_open = false;
+        self.eyedropper_active = false;
+        self.font_picker.open = true;
+        self.font_picker.search.clear();
+        self.font_picker.scroll_accum = 0.0;
+        self.font_picker.last_caret_rect = None;
+        self.font_picker.reset_caret_blink();
+        self.rebuild_font_entries(text_engine);
+
+        // Pre-highlight the currently active font family so keyboard navigation starts right on it.
+        let current_font = self.toolbar_state().style.font_family;
+        if let Some(idx) =
+            self.font_picker
+                .entries
+                .iter()
+                .position(|entry| match (&entry.family, &current_font) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => false,
+                })
+        {
+            self.font_picker.highlighted = idx;
+            self.font_picker.ensure_highlighted_visible();
+        }
+    }
+
+    /// Close the font picker popover without discarding an active [`TextEditSession`].
+    pub fn close_font_picker(&mut self) -> bool {
+        if !self.font_picker.open {
+            return false;
+        }
+        self.font_picker.open = false;
+        let _ = self.font_picker.search.on_disable();
+        self.font_picker.search.clear();
+        self.font_picker.last_caret_rect = None;
+        self.font_picker.scroll_accum = 0.0;
+        true
+    }
+
+    /// Rebuild the filtered font entry list from the current search query and `recent_fonts`.
+    pub fn rebuild_font_entries(&mut self, text_engine: &TextEngine) {
+        let query = self.font_picker.search.text();
+        let cfg_default = text_engine.font_config().annotation_family();
+        let mut entries = Vec::new();
+        if matches_default_font_row(query, cfg_default) {
+            entries.push(FontPickerEntry {
+                family: None,
+                is_recent: false,
+            });
+        }
+        for fam in text_engine.filter_font_families(query, &self.recent_fonts) {
+            let is_recent = self
+                .recent_fonts
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(&fam));
+            entries.push(FontPickerEntry {
+                family: Some(fam),
+                is_recent,
+            });
+        }
+        self.font_picker.entries = entries;
+        self.font_picker.highlighted = 0;
+        self.font_picker.scroll_offset = 0;
+        self.font_picker.scroll_accum = 0.0;
+    }
+
+    /// Scroll the open font picker list by signed wheel steps (`> 0.0` = up, `< 0.0` = down).
+    pub fn scroll_font_picker(&mut self, steps: f32) -> bool {
+        if !self.font_picker.open {
+            return false;
+        }
+        self.font_picker.scroll_by_steps(steps)
+    }
+
+    /// Apply a chosen font family (`None` = `"默认字体"`) to default style, active [`TextEditSession`],
+    /// and any selected `AnnotationKind::Text` (pushing an Undo snapshot), updating `recent_fonts`.
+    pub fn set_font_family(&mut self, font_family: Option<String>) {
+        let normalized = font_family.and_then(|s| {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        });
+        if let Some(ref fam) = normalized {
+            record_recent_font(&mut self.recent_fonts, fam);
+        }
+        let _ = self.apply_style_change(false, |st| {
+            st.set_font_family(normalized.clone());
+        });
+        if let Some(ts) = &mut self.text_session {
+            ts.last_caret_rect = None;
+            ts.reset_caret_blink();
+        }
+    }
+
+    /// Handle keyboard typing, arrow/PageUp/PageDown navigation, Enter, and Escape while the font
+    /// picker popover is open.
+    pub fn handle_font_picker_key(
+        &mut self,
+        event: &KeyEvent,
+        mods: &Modifiers,
+        text_engine: &TextEngine,
+    ) -> FontKeyOutcome {
+        if !self.font_picker.open {
+            return FontKeyOutcome::Ignored;
+        }
+        // While Fcitx5 preedit is active, let the IME consume navigation / selection / Esc / Enter.
+        if self.font_picker.search.has_preedit() {
+            return FontKeyOutcome::Ignored;
+        }
+
+        if event.keysym == Keysym::Escape {
+            self.close_font_picker();
+            return FontKeyOutcome::Closed;
+        }
+
+        if matches!(event.keysym, Keysym::Return | Keysym::KP_Enter) {
+            if let Some(entry) = self
+                .font_picker
+                .entries
+                .get(self.font_picker.highlighted)
+                .cloned()
+            {
+                self.set_font_family(entry.family);
+                self.close_font_picker();
+                return FontKeyOutcome::Applied;
+            }
+            self.close_font_picker();
+            return FontKeyOutcome::Closed;
+        }
+
+        match event.keysym {
+            Keysym::Up => {
+                if !self.font_picker.entries.is_empty() && self.font_picker.highlighted > 0 {
+                    self.font_picker.highlighted -= 1;
+                    self.font_picker.ensure_highlighted_visible();
+                    return FontKeyOutcome::Updated {
+                        query_changed: false,
+                    };
+                }
+                return FontKeyOutcome::Ignored;
+            }
+            Keysym::Down => {
+                if !self.font_picker.entries.is_empty()
+                    && self.font_picker.highlighted + 1 < self.font_picker.entries.len()
+                {
+                    self.font_picker.highlighted += 1;
+                    self.font_picker.ensure_highlighted_visible();
+                    return FontKeyOutcome::Updated {
+                        query_changed: false,
+                    };
+                }
+                return FontKeyOutcome::Ignored;
+            }
+            Keysym::Page_Up => {
+                if !self.font_picker.entries.is_empty() && self.font_picker.highlighted > 0 {
+                    self.font_picker.highlighted = self
+                        .font_picker
+                        .highlighted
+                        .saturating_sub(FONT_VISIBLE_ROWS);
+                    self.font_picker.ensure_highlighted_visible();
+                    return FontKeyOutcome::Updated {
+                        query_changed: false,
+                    };
+                }
+                return FontKeyOutcome::Ignored;
+            }
+            Keysym::Page_Down => {
+                if !self.font_picker.entries.is_empty() {
+                    let max_idx = self.font_picker.entries.len() - 1;
+                    if self.font_picker.highlighted < max_idx {
+                        self.font_picker.highlighted =
+                            (self.font_picker.highlighted + FONT_VISIBLE_ROWS).min(max_idx);
+                        self.font_picker.ensure_highlighted_visible();
+                        return FontKeyOutcome::Updated {
+                            query_changed: false,
+                        };
+                    }
+                }
+                return FontKeyOutcome::Ignored;
+            }
+            _ => {}
+        }
+
+        let mut query_changed = false;
+        let mut cursor_moved = false;
+        if mods.ctrl {
+            if matches!(event.keysym, Keysym::a | Keysym::A | Keysym::u | Keysym::U) {
+                query_changed = self.font_picker.search.clear();
+            }
+        } else {
+            match event.keysym {
+                Keysym::BackSpace => query_changed = self.font_picker.search.backspace(),
+                Keysym::Delete => query_changed = self.font_picker.search.delete(),
+                Keysym::Left => cursor_moved = self.font_picker.search.move_left(),
+                Keysym::Right => cursor_moved = self.font_picker.search.move_right(),
+                Keysym::Home => cursor_moved = self.font_picker.search.move_home(),
+                Keysym::End => cursor_moved = self.font_picker.search.move_end(),
+                _ => {
+                    if !mods.alt
+                        && !mods.logo
+                        && let Some(utf8) = &event.utf8
+                        && !utf8.is_empty()
+                        && utf8.chars().all(|c| !c.is_control())
+                    {
+                        query_changed = self.font_picker.search.insert_text(utf8);
+                    }
+                }
+            }
+        }
+
+        if query_changed {
+            self.rebuild_font_entries(text_engine);
+            self.font_picker.reset_caret_blink();
+            FontKeyOutcome::Updated {
+                query_changed: true,
+            }
+        } else if cursor_moved {
+            self.font_picker.reset_caret_blink();
+            FontKeyOutcome::Updated {
+                query_changed: false,
+            }
+        } else {
+            FontKeyOutcome::Ignored
         }
     }
 
@@ -526,6 +940,7 @@ impl CanvasEditor {
     /// when `allow_none_tool` is true and `toggle_off` is true) so users can adjust the selection
     /// or move annotations effortlessly.
     pub fn select_tool(&mut self, tool: AnnotationTool, toggle_off: bool) -> bool {
+        let _ = self.close_font_picker();
         let ended_text = self.commit_text_session();
         self.draft = None;
         self.drag = None;
@@ -621,29 +1036,52 @@ impl CanvasEditor {
         self.toolbar_drag.take().is_some()
     }
 
-    /// Apply a discrete toolbar click hit (tool/undo/redo/color-slot/picker-toggle/preset/loupe-shape).
+    /// Apply a discrete toolbar click hit (tool/undo/redo/color-slot/font-picker/preset/loupe-shape).
     ///
-    /// Returns `(handled, ended_text_session)`. Action buttons are left for the host to execute;
-    /// slider/SV/Hue drags should be routed via [`Self::begin_toolbar_drag`].
-    pub fn apply_toolbar_hit(&mut self, hit: ToolbarHit) -> (bool, bool) {
+    /// Action buttons are left for the host to execute; slider/SV/Hue drags should be routed via
+    /// [`Self::begin_toolbar_drag`].
+    pub fn apply_toolbar_hit(
+        &mut self,
+        hit: ToolbarHit,
+        text_engine: &TextEngine,
+    ) -> ToolbarHitOutcome {
         match hit {
             ToolbarHit::Tool(tool) => {
+                let was_font_open = self.font_picker.open;
                 let ended = self.select_tool(tool, true);
-                (true, ended)
+                ToolbarHitOutcome {
+                    handled: true,
+                    ended_text_session: ended,
+                    ime_retarget: was_font_open,
+                    ..ToolbarHitOutcome::default()
+                }
             }
             ToolbarHit::Undo => {
+                let was_font_open = self.close_font_picker();
                 let ended = self.commit_text_session();
                 self.undo();
                 self.sync_picker_hsv_from_current_channel();
-                (true, ended)
+                ToolbarHitOutcome {
+                    handled: true,
+                    ended_text_session: ended,
+                    ime_retarget: was_font_open,
+                    ..ToolbarHitOutcome::default()
+                }
             }
             ToolbarHit::Redo => {
+                let was_font_open = self.close_font_picker();
                 let ended = self.commit_text_session();
                 self.redo();
                 self.sync_picker_hsv_from_current_channel();
-                (true, ended)
+                ToolbarHitOutcome {
+                    handled: true,
+                    ended_text_session: ended,
+                    ime_retarget: was_font_open,
+                    ..ToolbarHitOutcome::default()
+                }
             }
             ToolbarHit::ColorSlot(channel) => {
+                let was_font_open = self.close_font_picker();
                 self.eyedropper_active = false;
                 if self.effective_color_channel() == channel {
                     self.color_picker_open = !self.color_picker_open;
@@ -652,13 +1090,22 @@ impl CanvasEditor {
                     self.color_picker_open = true;
                 }
                 self.sync_picker_hsv_from_current_channel();
-                (true, false)
+                ToolbarHitOutcome {
+                    handled: true,
+                    ime_retarget: was_font_open,
+                    ..ToolbarHitOutcome::default()
+                }
             }
             ToolbarHit::LinkFillColor => {
                 self.toggle_link_fill_color();
-                (true, false)
+                ToolbarHitOutcome {
+                    handled: true,
+                    style_changed: true,
+                    ..ToolbarHitOutcome::default()
+                }
             }
             ToolbarHit::Eyedropper => {
+                let was_font_open = self.close_font_picker();
                 let ended = if !self.eyedropper_active {
                     self.color_picker_open = false;
                     self.commit_text_session()
@@ -666,26 +1113,99 @@ impl CanvasEditor {
                     false
                 };
                 self.eyedropper_active = !self.eyedropper_active;
-                (true, ended)
+                ToolbarHitOutcome {
+                    handled: true,
+                    ended_text_session: ended,
+                    ime_retarget: was_font_open,
+                    ..ToolbarHitOutcome::default()
+                }
+            }
+            ToolbarHit::FontButton => {
+                if self.font_picker.open {
+                    self.close_font_picker();
+                } else {
+                    self.open_font_picker(text_engine);
+                }
+                ToolbarHitOutcome {
+                    handled: true,
+                    ime_retarget: true,
+                    ..ToolbarHitOutcome::default()
+                }
+            }
+            ToolbarHit::FontPickerPanel => ToolbarHitOutcome {
+                handled: true,
+                ..ToolbarHitOutcome::default()
+            },
+            ToolbarHit::FontSearchInput => {
+                self.font_picker.reset_caret_blink();
+                ToolbarHitOutcome {
+                    handled: true,
+                    ..ToolbarHitOutcome::default()
+                }
+            }
+            ToolbarHit::FontSearchClear => {
+                let cleared = self.font_picker.search.clear();
+                if cleared {
+                    self.rebuild_font_entries(text_engine);
+                    self.font_picker.reset_caret_blink();
+                }
+                ToolbarHitOutcome {
+                    handled: true,
+                    font_search_cleared: cleared,
+                    ..ToolbarHitOutcome::default()
+                }
+            }
+            ToolbarHit::FontListItem(idx) => {
+                let mut changed = false;
+                if let Some(entry) = self.font_picker.entries.get(idx).cloned() {
+                    self.set_font_family(entry.family);
+                    changed = true;
+                }
+                let was_open = self.close_font_picker();
+                ToolbarHitOutcome {
+                    handled: true,
+                    ime_retarget: was_open,
+                    style_changed: changed,
+                    ..ToolbarHitOutcome::default()
+                }
             }
             ToolbarHit::PickerPreset(idx) => {
+                let mut changed = false;
                 if let Some(&preset) = PICKER_PRESETS.get(idx) {
                     let (h, s, v) = rgb_to_hsv(preset[0], preset[1], preset[2]);
                     self.picker_hsv = (h, s, v);
-                    let _ = self.apply_active_channel_rgb([preset[0], preset[1], preset[2]], false);
+                    changed =
+                        self.apply_active_channel_rgb([preset[0], preset[1], preset[2]], false);
                 }
-                (true, false)
+                ToolbarHitOutcome {
+                    handled: true,
+                    style_changed: changed,
+                    ..ToolbarHitOutcome::default()
+                }
             }
             ToolbarHit::LoupeShape(shape) => {
                 self.set_loupe_shape(shape);
-                (true, false)
+                ToolbarHitOutcome {
+                    handled: true,
+                    style_changed: true,
+                    ..ToolbarHitOutcome::default()
+                }
             }
             ToolbarHit::LoupeBadgeToggle => {
                 self.toggle_loupe_show_badge();
-                (true, false)
+                ToolbarHitOutcome {
+                    handled: true,
+                    style_changed: true,
+                    ..ToolbarHitOutcome::default()
+                }
             }
-            ToolbarHit::Slider(_) | ToolbarHit::PickerSv | ToolbarHit::PickerHue => (true, false),
-            ToolbarHit::Action(_) => (false, false),
+            ToolbarHit::Slider(_) | ToolbarHit::PickerSv | ToolbarHit::PickerHue => {
+                ToolbarHitOutcome {
+                    handled: true,
+                    ..ToolbarHitOutcome::default()
+                }
+            }
+            ToolbarHit::Action(_) => ToolbarHitOutcome::default(),
         }
     }
 
@@ -694,7 +1214,7 @@ impl CanvasEditor {
         is_drag: bool,
         mutator: impl Fn(&mut AnnotationStyle),
     ) -> bool {
-        let mut next_default = self.style;
+        let mut next_default = self.style.clone();
         mutator(&mut next_default);
         let default_changed = next_default != self.style;
         self.style = next_default;
@@ -707,7 +1227,7 @@ impl CanvasEditor {
         if let Some(idx) = self.selected_item
             && let Some(item) = self.doc.get(idx)
         {
-            let mut next_item = item.style;
+            let mut next_item = item.style.clone();
             mutator(&mut next_item);
             if next_item != item.style {
                 let push = if is_drag {
@@ -742,7 +1262,7 @@ impl CanvasEditor {
     fn apply_slider_value(&mut self, kind: SliderKind, value: f32, is_drag: bool) -> bool {
         self.apply_style_change(is_drag, |st| match kind {
             SliderKind::StrokeWidth => {
-                *st = st.with_stroke_width(value);
+                *st = st.clone().with_stroke_width(value);
             }
             SliderKind::StrokeOpacity => {
                 let alpha = (value.clamp(0.0, 100.0) * 255.0 / 100.0).round() as u8;
@@ -753,13 +1273,13 @@ impl CanvasEditor {
                 st.set_fill_alpha(alpha);
             }
             SliderKind::FontSize => {
-                *st = st.with_font_size(value);
+                *st = st.clone().with_font_size(value);
             }
             SliderKind::MosaicBlock => {
-                *st = st.with_mosaic_block(value.round().max(4.0) as u32);
+                *st = st.clone().with_mosaic_block(value.round().max(4.0) as u32);
             }
             SliderKind::LoupeZoom => {
-                *st = st.with_loupe_zoom(value);
+                *st = st.clone().with_loupe_zoom(value);
             }
         })
     }
@@ -818,7 +1338,7 @@ impl CanvasEditor {
         if let Some(idx) = self.selected_item
             && let Some(item) = self.doc.get(idx)
         {
-            let mut next = item.style;
+            let mut next = item.style.clone();
             next.apply_preset(preset);
             next.mosaic_block = self.style.mosaic_block;
             self.doc.set_item_style(idx, next);
@@ -826,21 +1346,21 @@ impl CanvasEditor {
     }
 
     pub fn set_loupe_shape(&mut self, shape: LoupeShape) {
-        self.style = self.style.with_loupe_shape(shape);
+        self.style = self.style.clone().with_loupe_shape(shape);
         if let Some(idx) = self.selected_item
             && let Some(item) = self.doc.get(idx)
         {
-            let next = item.style.with_loupe_shape(shape);
+            let next = item.style.clone().with_loupe_shape(shape);
             self.doc.set_item_style(idx, next);
         }
     }
 
     pub fn set_loupe_zoom(&mut self, zoom: f32) {
-        self.style = self.style.with_loupe_zoom(zoom);
+        self.style = self.style.clone().with_loupe_zoom(zoom);
         if let Some(idx) = self.selected_item
             && let Some(item) = self.doc.get(idx)
         {
-            let next = item.style.with_loupe_zoom(zoom);
+            let next = item.style.clone().with_loupe_zoom(zoom);
             self.doc.set_item_style(idx, next);
         }
     }
@@ -853,11 +1373,11 @@ impl CanvasEditor {
                 item.style.loupe_show_badge
             });
         let next_show = !current;
-        self.style = self.style.with_loupe_show_badge(next_show);
+        self.style = self.style.clone().with_loupe_show_badge(next_show);
         if let Some(idx) = self.selected_item
             && let Some(item) = self.doc.get(idx)
         {
-            let next = item.style.with_loupe_show_badge(next_show);
+            let next = item.style.clone().with_loupe_show_badge(next_show);
             self.doc.set_item_style(idx, next);
         }
     }
@@ -912,12 +1432,14 @@ impl CanvasEditor {
                 self.selected_item = Some(idx);
             }
         } else if !content.trim().is_empty() {
+            let font_family = session.style.font_family.clone();
             let idx = self.doc.add(
                 session.style,
                 AnnotationKind::Text {
                     x: session.canvas_x,
                     y: session.canvas_y,
                     content,
+                    font_family,
                 },
             );
             self.selected_item = Some(idx);
@@ -938,8 +1460,9 @@ impl CanvasEditor {
         canvas_w: f32,
         canvas_h: f32,
     ) -> EditorPointerEvent {
-        // Close any open HSV picker popover as soon as the user interacts with the canvas.
+        // Close any open popovers as soon as the user interacts with the canvas.
         self.color_picker_open = false;
+        let _ = self.close_font_picker();
 
         // 1. If currently editing text, clicking elsewhere commits the text first.
         if self.text_session.is_some() {
@@ -948,7 +1471,11 @@ impl CanvasEditor {
             if self.active_tool == Some(AnnotationTool::Text) {
                 let clamped_x = cx.clamp(4.0, (canvas_w - 8.0).max(4.0));
                 let clamped_y = cy.clamp(4.0, (canvas_h - 8.0).max(4.0));
-                self.text_session = Some(TextEditSession::new_at(clamped_x, clamped_y, self.style));
+                self.text_session = Some(TextEditSession::new_at(
+                    clamped_x,
+                    clamped_y,
+                    self.style.clone(),
+                ));
                 return EditorPointerEvent::StartedTextEdit;
             }
             return EditorPointerEvent::EndedTextEdit;
@@ -975,16 +1502,25 @@ impl CanvasEditor {
                     // Double-clicking an existing Text item re-opens it in Fcitx5 TextEditSession!
                     if is_double_click
                         && let Some(item) = self.doc.get(idx)
-                        && let AnnotationKind::Text { x, y, content } = &item.kind
+                        && let AnnotationKind::Text {
+                            x,
+                            y,
+                            content,
+                            font_family,
+                        } = &item.kind
                     {
                         self.selected_item = Some(idx);
                         self.drag = None;
+                        let mut edit_style = item.style.clone();
+                        if edit_style.font_family.is_none() && font_family.is_some() {
+                            edit_style.font_family = font_family.clone();
+                        }
                         self.text_session = Some(TextEditSession::edit_existing(
                             idx,
                             *x,
                             *y,
                             content.clone(),
-                            item.style,
+                            edit_style,
                         ));
                         return EditorPointerEvent::StartedTextEdit;
                     }
@@ -1007,7 +1543,7 @@ impl CanvasEditor {
             AnnotationTool::StepBadge => {
                 let num = self.doc.next_step_number();
                 let idx = self.doc.add(
-                    self.style,
+                    self.style.clone(),
                     AnnotationKind::StepBadge {
                         cx,
                         cy,
@@ -1021,22 +1557,35 @@ impl CanvasEditor {
                 // Clicking an existing Text item with Text tool edits it directly.
                 if let Some((idx, _)) = self.doc.hit_test(cx, cy, 8.0)
                     && let Some(item) = self.doc.get(idx)
-                    && let AnnotationKind::Text { x, y, content } = &item.kind
+                    && let AnnotationKind::Text {
+                        x,
+                        y,
+                        content,
+                        font_family,
+                    } = &item.kind
                 {
                     self.selected_item = Some(idx);
+                    let mut edit_style = item.style.clone();
+                    if edit_style.font_family.is_none() && font_family.is_some() {
+                        edit_style.font_family = font_family.clone();
+                    }
                     self.text_session = Some(TextEditSession::edit_existing(
                         idx,
                         *x,
                         *y,
                         content.clone(),
-                        item.style,
+                        edit_style,
                     ));
                     return EditorPointerEvent::StartedTextEdit;
                 }
                 let clamped_x = cx.clamp(4.0, (canvas_w - 8.0).max(4.0));
                 let clamped_y = cy.clamp(4.0, (canvas_h - 8.0).max(4.0));
                 self.selected_item = None;
-                self.text_session = Some(TextEditSession::new_at(clamped_x, clamped_y, self.style));
+                self.text_session = Some(TextEditSession::new_at(
+                    clamped_x,
+                    clamped_y,
+                    self.style.clone(),
+                ));
                 EditorPointerEvent::StartedTextEdit
             }
             AnnotationTool::Loupe => {
@@ -1115,7 +1664,7 @@ impl CanvasEditor {
                 };
                 self.draft = Some(Annotation {
                     id: 0,
-                    style: self.style,
+                    style: self.style.clone(),
                     kind,
                 });
                 self.drag = Some(EditorDrag::DrawShape {
@@ -1140,7 +1689,7 @@ impl CanvasEditor {
                 };
                 self.draft = Some(Annotation {
                     id: 0,
-                    style: self.style,
+                    style: self.style.clone(),
                     kind,
                 });
                 self.drag = Some(EditorDrag::DrawShape {
@@ -1213,7 +1762,7 @@ impl CanvasEditor {
                     let sry = (dh.abs() * 0.5).clamp(2.0, LOUPE_SRC_MAX_HALF);
                     self.draft = Some(Annotation {
                         id: 0,
-                        style: self.style,
+                        style: self.style.clone(),
                         kind: AnnotationKind::Loupe {
                             shape: self.style.loupe_shape,
                             src_cx: scx,
@@ -1342,7 +1891,7 @@ impl CanvasEditor {
                         self.style.loupe_zoom,
                     )
                 };
-                let idx = self.doc.add(self.style, kind);
+                let idx = self.doc.add(self.style.clone(), kind);
                 // Auto-select freshly placed Loupe so users see the resize handle & attribute bar.
                 self.selected_item = Some(idx);
                 true
@@ -1529,6 +2078,25 @@ fn is_commitable_draft(kind: &AnnotationKind) -> bool {
         | AnnotationKind::StepBadge { .. }
         | AnnotationKind::Text { .. } => true,
     }
+}
+
+fn matches_default_font_row(query: &str, config_default: Option<&str>) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let tokens: Vec<String> = trimmed
+        .split_whitespace()
+        .map(|tok| tok.to_lowercase())
+        .collect();
+    let cfg_lower = config_default.map(str::to_lowercase);
+    tokens.iter().all(|tok| {
+        "默认字体".contains(tok.as_str())
+            || "default".contains(tok.as_str())
+            || cfg_lower
+                .as_deref()
+                .is_some_and(|cfg| cfg.contains(tok.as_str()))
+    })
 }
 
 #[cfg(test)]
@@ -1785,11 +2353,13 @@ mod tests {
         ed.on_release();
         assert_eq!(ed.selected_item, Some(0));
 
+        let text_engine = TextEngine::new();
+
         // Clicking inactive Fill slot immediately switches to Fill AND opens HSV picker!
-        ed.apply_toolbar_hit(ToolbarHit::ColorSlot(ColorChannel::Fill));
+        ed.apply_toolbar_hit(ToolbarHit::ColorSlot(ColorChannel::Fill), &text_engine);
         assert_eq!(ed.active_color_channel, ColorChannel::Fill);
         assert!(ed.color_picker_open);
-        ed.apply_toolbar_hit(ToolbarHit::PickerPreset(4)); // Cyan
+        ed.apply_toolbar_hit(ToolbarHit::PickerPreset(4), &text_engine); // Cyan
         let fill_after = ed.doc.get(0).unwrap().style.effective_fill_color();
         assert_eq!(&fill_after[..3], &[56, 189, 248]);
         assert_eq!(fill_after[3], 0);
@@ -1798,11 +2368,11 @@ mod tests {
         assert!(!ed.doc.get(0).unwrap().style.link_fill_color);
 
         // Clicking active Fill slot again toggles the picker closed.
-        ed.apply_toolbar_hit(ToolbarHit::ColorSlot(ColorChannel::Fill));
+        ed.apply_toolbar_hit(ToolbarHit::ColorSlot(ColorChannel::Fill), &text_engine);
         assert!(!ed.color_picker_open);
 
         // Eyedropper samples into active Fill channel, auto-exits eyedropper, and supports Undo!
-        ed.apply_toolbar_hit(ToolbarHit::Eyedropper);
+        ed.apply_toolbar_hit(ToolbarHit::Eyedropper, &text_engine);
         assert!(ed.eyedropper_active);
         assert!(ed.apply_eyedropper_rgb(0xF5, 0xB8, 0x2E));
         assert!(!ed.eyedropper_active);
@@ -1818,12 +2388,13 @@ mod tests {
         );
 
         // Adjust independent FillOpacity slider to 50% (128).
+        let tb_state = ed.toolbar_state();
         let layout = ToolbarLayout::compute_for_overlay(
             RectI::new(20, 20, 400, 300),
             1280,
             720,
             ToolbarMode::Overlay,
-            ed.toolbar_state(),
+            &tb_state,
         );
         let fop = layout.slider(SliderKind::FillOpacity).unwrap();
         assert!(ed.begin_toolbar_drag(
@@ -1836,13 +2407,13 @@ mod tests {
         assert_eq!(ed.doc.get(0).unwrap().style.color[3], 255);
 
         // Toggling LinkFillColor on syncs fill RGB to stroke RGB; toggling off restores Cyan!
-        ed.apply_toolbar_hit(ToolbarHit::LinkFillColor);
+        ed.apply_toolbar_hit(ToolbarHit::LinkFillColor, &text_engine);
         assert!(ed.doc.get(0).unwrap().style.link_fill_color);
         assert_eq!(
             &ed.doc.get(0).unwrap().style.effective_fill_color()[..3],
             &ed.doc.get(0).unwrap().style.color[..3]
         );
-        ed.apply_toolbar_hit(ToolbarHit::LinkFillColor);
+        ed.apply_toolbar_hit(ToolbarHit::LinkFillColor, &text_engine);
         assert!(!ed.doc.get(0).unwrap().style.link_fill_color);
         assert_eq!(
             &ed.doc.get(0).unwrap().style.effective_fill_color()[..3],
@@ -1934,9 +2505,10 @@ mod tests {
         }
 
         // 4. Toggle loupe magnification badge via toolbar hit and undo.
+        let text_engine = TextEngine::new();
         assert!(ed.doc.get(3).unwrap().style.loupe_show_badge);
-        let (handled, _) = ed.apply_toolbar_hit(ToolbarHit::LoupeBadgeToggle);
-        assert!(handled);
+        let out = ed.apply_toolbar_hit(ToolbarHit::LoupeBadgeToggle, &text_engine);
+        assert!(out.handled);
         assert!(!ed.doc.get(3).unwrap().style.loupe_show_badge);
         assert!(ed.undo());
         assert!(ed.doc.get(3).unwrap().style.loupe_show_badge);
@@ -1956,5 +2528,176 @@ mod tests {
             }
             _ => panic!("expected line"),
         }
+    }
+
+    fn key_evt(keysym: Keysym, utf8: Option<&str>) -> KeyEvent {
+        KeyEvent {
+            time: 0,
+            raw_code: 0,
+            keysym,
+            utf8: utf8.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn font_picker_keyboard_navigation_search_scrolling_mutual_exclusivity_and_undo() {
+        let text_engine = TextEngine::new();
+        let mut ed = CanvasEditor::new(false, Some(AnnotationTool::Text));
+        let mods = Modifiers::default();
+
+        // Start a live TextEditSession so we can verify Escape on font picker does NOT discard it.
+        assert_eq!(
+            ed.on_press(40.0, 50.0, 400.0, 300.0),
+            EditorPointerEvent::StartedTextEdit
+        );
+        ed.text_session
+            .as_mut()
+            .unwrap()
+            .ime
+            .insert_text("示例文字");
+
+        // Open HSV color picker first, then click FontButton -> HSV color picker must close!
+        ed.apply_toolbar_hit(ToolbarHit::ColorSlot(ColorChannel::Stroke), &text_engine);
+        assert!(ed.color_picker_open);
+        assert!(!ed.is_font_picker_open());
+
+        let open_out = ed.apply_toolbar_hit(ToolbarHit::FontButton, &text_engine);
+        assert!(open_out.handled && open_out.ime_retarget);
+        assert!(ed.is_font_picker_open());
+        assert!(!ed.color_picker_open);
+        // Row 0 is always "默认字体" (None) when query is empty.
+        assert_eq!(ed.font_picker.entries[0].family, None);
+
+        // Escape closes font picker WITHOUT discarding the active TextEditSession!
+        assert_eq!(
+            ed.handle_font_picker_key(&key_evt(Keysym::Escape, None), &mods, &text_engine),
+            FontKeyOutcome::Closed
+        );
+        assert!(!ed.is_font_picker_open());
+        assert!(ed.is_text_editing());
+        assert_eq!(ed.text_session.as_ref().unwrap().ime.text(), "示例文字");
+
+        // Re-open font picker; opening HSV ColorSlot closes font picker mutually exclusively.
+        ed.apply_toolbar_hit(ToolbarHit::FontButton, &text_engine);
+        assert!(ed.is_font_picker_open());
+        ed.apply_toolbar_hit(ToolbarHit::ColorSlot(ColorChannel::Stroke), &text_engine);
+        assert!(ed.color_picker_open);
+        assert!(!ed.is_font_picker_open());
+
+        // Re-open font picker and test Down / Up / Enter / Search / Scrolling.
+        ed.apply_toolbar_hit(ToolbarHit::FontButton, &text_engine);
+        assert!(ed.is_font_picker_open());
+
+        // Populate a deterministic list to verify scroll & keyboard navigation independent of host fonts.
+        ed.font_picker.entries = (0..16)
+            .map(|i| FontPickerEntry {
+                family: if i == 0 {
+                    None
+                } else {
+                    Some(format!("MockFont {i:02}"))
+                },
+                is_recent: false,
+            })
+            .collect();
+        ed.font_picker.highlighted = 0;
+        ed.font_picker.scroll_offset = 0;
+
+        // Scroll down with mouse wheel (`steps < 0.0` scrolls down by 2 rows per detent).
+        assert!(ed.scroll_font_picker(-1.0));
+        assert_eq!(ed.font_picker.scroll_offset, 2);
+        assert!(ed.scroll_font_picker(1.0));
+        assert_eq!(ed.font_picker.scroll_offset, 0);
+
+        // PageDown moves highlight by FONT_VISIBLE_ROWS and auto-scrolls into view.
+        assert_eq!(
+            ed.handle_font_picker_key(&key_evt(Keysym::Page_Down, None), &mods, &text_engine),
+            FontKeyOutcome::Updated {
+                query_changed: false
+            }
+        );
+        assert_eq!(ed.font_picker.highlighted, FONT_VISIBLE_ROWS);
+        assert!(ed.font_picker.scroll_offset >= 1);
+
+        // Up moves highlight back by 1, Enter applies it to live TextEditSession + default style + recents.
+        assert_eq!(
+            ed.handle_font_picker_key(&key_evt(Keysym::Up, None), &mods, &text_engine),
+            FontKeyOutcome::Updated {
+                query_changed: false
+            }
+        );
+        let expected_fam = ed.font_picker.entries[ed.font_picker.highlighted]
+            .family
+            .clone();
+        assert_eq!(
+            ed.handle_font_picker_key(&key_evt(Keysym::Return, None), &mods, &text_engine),
+            FontKeyOutcome::Applied
+        );
+        assert!(!ed.is_font_picker_open());
+        assert_eq!(ed.style.font_family, expected_fam);
+        assert_eq!(
+            ed.text_session.as_ref().unwrap().style.font_family,
+            expected_fam
+        );
+        assert_eq!(ed.recent_fonts.first().cloned(), expected_fam);
+
+        // Commit text session -> Text annotation keeps the chosen font_family.
+        assert!(ed.commit_text_session());
+        assert_eq!(ed.selected_item, Some(0));
+        assert_eq!(ed.doc.get(0).unwrap().style.font_family, expected_fam);
+        assert!(matches!(
+            &ed.doc.get(0).unwrap().kind,
+            AnnotationKind::Text { font_family, .. } if *font_family == expected_fam
+        ));
+
+        // Change font on committed selected Text item -> Undo restores previous font!
+        ed.set_font_family(Some("AnotherFont".to_owned()));
+        assert_eq!(
+            ed.doc.get(0).unwrap().style.font_family.as_deref(),
+            Some("AnotherFont")
+        );
+        assert_eq!(ed.recent_fonts[0], "AnotherFont");
+        assert!(ed.undo());
+        assert_eq!(ed.doc.get(0).unwrap().style.font_family, expected_fam);
+        assert!(ed.redo());
+        assert_eq!(
+            ed.doc.get(0).unwrap().style.font_family.as_deref(),
+            Some("AnotherFont")
+        );
+
+        // Search typing & Ctrl+U clear work cleanly and filter "默认" / nonexistent queries.
+        ed.apply_toolbar_hit(ToolbarHit::FontButton, &text_engine);
+        assert_eq!(
+            ed.handle_font_picker_key(
+                &key_evt(Keysym::z, Some("zzz_no_such_font")),
+                &mods,
+                &text_engine
+            ),
+            FontKeyOutcome::Updated {
+                query_changed: true
+            }
+        );
+        assert!(ed.font_picker.entries.is_empty());
+
+        let ctrl_mods = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            ed.handle_font_picker_key(&key_evt(Keysym::u, None), &ctrl_mods, &text_engine),
+            FontKeyOutcome::Updated {
+                query_changed: true
+            }
+        );
+        assert!(ed.font_picker.search.text().is_empty());
+        assert_eq!(ed.font_picker.entries[0].family, None);
+
+        // Searching "默认" retains the "默认字体" row!
+        assert_eq!(
+            ed.handle_font_picker_key(&key_evt(Keysym::d, Some("默认")), &mods, &text_engine),
+            FontKeyOutcome::Updated {
+                query_changed: true
+            }
+        );
+        assert_eq!(ed.font_picker.entries[0].family, None);
     }
 }
