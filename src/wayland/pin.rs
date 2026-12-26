@@ -477,12 +477,32 @@ impl PinWindow {
         }
     }
 
+    /// Sample the physical pixel RGBA under surface-local pointer `pos` on this pin's base image.
+    pub fn sample_pixel_at(&self, pos: (f64, f64)) -> Option<[u8; 4]> {
+        if self.image.width == 0 || self.image.height == 0 {
+            return None;
+        }
+        let (cx, cy) = self.surface_to_canvas(pos);
+        let bw = self.transform.base_w.max(1) as f32;
+        let bh = self.transform.base_h.max(1) as f32;
+        let px = ((cx / bw) * self.image.width as f32)
+            .floor()
+            .clamp(0.0, (self.image.width - 1) as f32) as u32;
+        let py = ((cy / bh) * self.image.height as f32)
+            .floor()
+            .clamp(0.0, (self.image.height - 1) as f32) as u32;
+        self.image.pixel_at(px, py)
+    }
+
     /// Determine the exact Wayland cursor [`Shape`] when the pointer is at `pos` on this pin.
     pub fn cursor_shape_at(&self, pos: (f64, f64)) -> Shape {
         if self.dragging {
             return Shape::Grabbing;
         }
         if self.annotating {
+            if self.editor.eyedropper_active {
+                return Shape::Crosshair;
+            }
             if self.editor.is_dragging() {
                 return if self.editor.is_resizing_loupe() {
                     Shape::NwseResize

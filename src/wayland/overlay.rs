@@ -665,6 +665,7 @@ impl CaptureOverlay {
                 let prev_hover = self.hovered_toolbar;
                 self.update_hover_state(monitor_idx, pos);
                 if prev_hover != self.hovered_toolbar
+                    || self.editor.eyedropper_active
                     || (!self.standalone && self.editor.active_tool.is_none())
                 {
                     self.mark_dirty(monitor_idx);
@@ -719,6 +720,39 @@ impl CaptureOverlay {
                 }
             }
             if layout.contains_any_capsule(pos.0, pos.1) {
+                return OverlayPointerOutcome::None;
+            }
+            if self.editor.eyedropper_active {
+                if let Some(mon) = self.monitors.get(monitor_idx) {
+                    let (px, py) = if self.standalone {
+                        sample_physical_coords(
+                            mon.image.width,
+                            mon.image.height,
+                            rect.w.max(1),
+                            rect.h.max(1),
+                            pos.0 - rect.x as f64,
+                            pos.1 - rect.y as f64,
+                        )
+                    } else {
+                        sample_physical_coords(
+                            mon.image.width,
+                            mon.image.height,
+                            mon.logical_w,
+                            mon.logical_h,
+                            pos.0,
+                            pos.1,
+                        )
+                    };
+                    if let Some([r, g, b, _]) = mon.image.pixel_at(px as u32, py as u32) {
+                        self.editor.apply_eyedropper_rgb(r, g, b);
+                    } else {
+                        let _ = self.editor.cancel_eyedropper();
+                    }
+                } else {
+                    let _ = self.editor.cancel_eyedropper();
+                }
+                self.update_hover_state(monitor_idx, pos);
+                self.mark_dirty(monitor_idx);
                 return OverlayPointerOutcome::None;
             }
             if self.editor.color_picker_open {
@@ -929,6 +963,10 @@ impl CaptureOverlay {
     }
 
     pub fn on_right_press(&mut self) -> OverlayPointerOutcome {
+        if self.editor.cancel_eyedropper() {
+            self.mark_all_dirty();
+            return OverlayPointerOutcome::None;
+        }
         if self.editor.color_picker_open {
             self.editor.color_picker_open = false;
             self.mark_all_dirty();
@@ -1072,6 +1110,10 @@ impl CaptureOverlay {
                 }
                 if layout.contains_any_capsule(pos.0, pos.1) {
                     return Shape::Default;
+                }
+
+                if self.editor.eyedropper_active {
+                    return Shape::Crosshair;
                 }
 
                 if self.editor.is_text_editing() {
@@ -1423,13 +1465,13 @@ impl CaptureOverlay {
             );
         }
 
-        // 4. 8x physical-pixel magnifier card near cursor (hidden during annotation or toolbar hover).
-        let show_magnifier = !standalone
-            && cursor_here
+        // 4. 8x physical-pixel magnifier card near cursor (shown during pre-selection or Eyedropper mode).
+        let eyedropper_active = self.editor.eyedropper_active;
+        let show_magnifier = cursor_here
             && !cursor_on_toolbar
             && hovered_toolbar.is_none()
-            && self.editor.active_tool.is_none()
-            && !self.editor.is_text_editing();
+            && !self.editor.is_text_editing()
+            && (eyedropper_active || (!standalone && self.editor.active_tool.is_none()));
         if show_magnifier {
             let cx = cursor_pos.0.round() as i32;
             let cy = cursor_pos.1.round() as i32;
@@ -1441,14 +1483,29 @@ impl CaptureOverlay {
                 mon.logical_w,
                 mon.logical_h,
             );
-            let (sample_px, sample_py) = sample_physical_coords(
-                mon.image.width,
-                mon.image.height,
-                mon.logical_w,
-                mon.logical_h,
-                cursor_pos.0,
-                cursor_pos.1,
-            );
+            let (sample_px, sample_py) = if standalone {
+                if let OverlayPhase::Selected { rect, .. } = phase {
+                    sample_physical_coords(
+                        mon.image.width,
+                        mon.image.height,
+                        rect.w.max(1),
+                        rect.h.max(1),
+                        cursor_pos.0 - rect.x as f64,
+                        cursor_pos.1 - rect.y as f64,
+                    )
+                } else {
+                    (0, 0)
+                }
+            } else {
+                sample_physical_coords(
+                    mon.image.width,
+                    mon.image.height,
+                    mon.logical_w,
+                    mon.logical_h,
+                    cursor_pos.0,
+                    cursor_pos.1,
+                )
+            };
             theme::draw_magnifier_card(
                 pixmap,
                 text,

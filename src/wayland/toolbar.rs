@@ -4,7 +4,7 @@
 //! Used uniformly by [`super::overlay::CaptureOverlay`] (screen capture & standalone `scene annotate`)
 //! and [`super::pin::PinToolbarSurface`] (in-place second-pass pin annotation).
 
-use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 
 use crate::{
@@ -74,7 +74,7 @@ pub enum ToolbarHit {
     Action(ToolbarAction),
     ColorSlot(ColorChannel),
     LinkFillColor,
-    ColorPickerToggle,
+    Eyedropper,
     Slider(SliderKind),
     LoupeShape(LoupeShape),
     LoupeBadgeToggle,
@@ -93,6 +93,7 @@ pub struct ToolbarState {
     pub can_redo: bool,
     pub active_color_channel: ColorChannel,
     pub color_picker_open: bool,
+    pub eyedropper_active: bool,
     pub picker_hsv: (f32, f32, f32),
 }
 
@@ -970,7 +971,7 @@ impl ToolbarLayout {
                     acx += COLOR_SLOT_GAP;
                 }
                 items.push(HitItem {
-                    hit: ToolbarHit::ColorPickerToggle,
+                    hit: ToolbarHit::Eyedropper,
                     x: acx,
                     y: ay + (ah - PICKER_BTN_SIZE) * 0.5,
                     w: PICKER_BTN_SIZE,
@@ -1427,16 +1428,26 @@ impl ToolbarLayout {
                     let fg = if linked { ACCENT_LIME } else { TEXT_SECONDARY };
                     theme::draw_icon(pixmap, icon, cx, cy, 12.0, fg, scale);
                 }
-                ToolbarHit::ColorPickerToggle => {
-                    draw_color_wheel_button(
-                        pixmap,
-                        item.x + item.w * 0.5,
-                        item.y + item.h * 0.5,
-                        8.5,
-                        state.show_color_picker(),
-                        is_hovered,
-                        scale,
-                    );
+                ToolbarHit::Eyedropper => {
+                    let active = state.eyedropper_active;
+                    let cx = item.x + item.w * 0.5;
+                    let cy = item.y + item.h * 0.5;
+                    if (active || is_hovered)
+                        && let Some(bg) = PathBuilder::from_circle(cx, cy, item.w * 0.5)
+                    {
+                        let mut p = Paint {
+                            anti_alias: true,
+                            ..Paint::default()
+                        };
+                        if active {
+                            p.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 255);
+                        } else {
+                            p.set_color_rgba8(255, 255, 255, 32);
+                        }
+                        pixmap.fill_path(&bg, &p, FillRule::Winding, xf, None);
+                    }
+                    let fg = if active { ON_ACCENT } else { TEXT_PRIMARY };
+                    theme::draw_icon(pixmap, IconKind::Eyedropper, cx, cy, 13.0, fg, scale);
                 }
                 ToolbarHit::LoupeShape(shape) => {
                     let selected = state.style.loupe_shape == shape;
@@ -1582,7 +1593,7 @@ pub fn tooltip_for_hit(
         ToolbarHit::ColorSlot(ColorChannel::Stroke) => Some(("描边".to_owned(), None)),
         ToolbarHit::ColorSlot(ColorChannel::Fill) => Some(("填充".to_owned(), None)),
         ToolbarHit::LinkFillColor => Some(("关联颜色".to_owned(), None)),
-        ToolbarHit::ColorPickerToggle => Some(("拾色器".to_owned(), None)),
+        ToolbarHit::Eyedropper => Some(("吸管".to_owned(), None)),
         ToolbarHit::Slider(kind) => {
             let label = match kind {
                 SliderKind::StrokeWidth => "粗细",
@@ -1816,6 +1827,7 @@ fn draw_color_slot_badge(
     let xf = Transform::from_scale(scale, scale);
 
     // Outer focus ring when this color channel is active or hovered.
+    // Use crisp white for active focus so it never visually collides with Scene lime swatches.
     if (active || hovered)
         && let Some(ring) = PathBuilder::from_circle(cx, cy, radius + 2.6)
     {
@@ -1824,12 +1836,12 @@ fn draw_color_slot_badge(
             ..Paint::default()
         };
         if active {
-            p.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 255);
+            p.set_color_rgba8(255, 255, 255, 245);
         } else {
             p.set_color_rgba8(255, 255, 255, 130);
         }
         let st = Stroke {
-            width: if active { 1.6 } else { 1.1 },
+            width: if active { 1.7 } else { 1.1 },
             ..Stroke::default()
         };
         pixmap.stroke_path(&ring, &p, &st, xf, None);
@@ -1884,71 +1896,6 @@ fn draw_color_slot_badge(
             ..Stroke::default()
         };
         pixmap.stroke_path(&rim, &p, &st, xf, None);
-    }
-}
-
-fn draw_color_wheel_button(
-    pixmap: &mut Pixmap,
-    cx: f32,
-    cy: f32,
-    radius: f32,
-    open: bool,
-    hovered: bool,
-    scale: f32,
-) {
-    let xf = Transform::from_scale(scale, scale);
-    if (open || hovered)
-        && let Some(bg) = PathBuilder::from_circle(cx, cy, radius + 2.4)
-    {
-        let mut p = Paint {
-            anti_alias: true,
-            ..Paint::default()
-        };
-        if open {
-            p.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 46);
-        } else {
-            p.set_color_rgba8(255, 255, 255, 32);
-        }
-        pixmap.fill_path(&bg, &p, FillRule::Winding, xf, None);
-    }
-
-    // Draw a crisp 12-segment rainbow ring icon.
-    let segs = 12usize;
-    let r = radius * 0.78;
-    for i in 0..segs {
-        let a0 = (i as f32 / segs as f32) * std::f32::consts::TAU;
-        let a1 = ((i as f32 + 1.05) / segs as f32) * std::f32::consts::TAU;
-        let hue = (i as f32 / segs as f32) * 360.0;
-        let [cr, cg, cb] = hsv_to_rgb(hue, 0.92, 0.98);
-        let mut pb = PathBuilder::new();
-        pb.move_to(cx + r * a0.cos(), cy + r * a0.sin());
-        pb.line_to(cx + r * a1.cos(), cy + r * a1.sin());
-        if let Some(seg) = pb.finish() {
-            let mut p = Paint {
-                anti_alias: true,
-                ..Paint::default()
-            };
-            p.set_color_rgba8(cr, cg, cb, 255);
-            let st = Stroke {
-                width: 2.6,
-                line_cap: LineCap::Round,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&seg, &p, &st, xf, None);
-        }
-    }
-
-    if open && let Some(ring) = PathBuilder::from_circle(cx, cy, radius + 2.4) {
-        let mut p = Paint {
-            anti_alias: true,
-            ..Paint::default()
-        };
-        p.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 230);
-        let st = Stroke {
-            width: 1.2,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&ring, &p, &st, xf, None);
     }
 }
 
@@ -2169,8 +2116,7 @@ fn draw_hsv_picker_popover(
         {
             let selected = active_rgba[0] == preset[0]
                 && active_rgba[1] == preset[1]
-                && active_rgba[2] == preset[2]
-                && active_rgba[3] > 0;
+                && active_rgba[2] == preset[2];
             let is_hov = hovered == Some(item.hit);
             theme::draw_color_swatch(
                 pixmap,
@@ -2472,7 +2418,8 @@ mod tests {
             can_redo: false,
             active_color_channel: ColorChannel::Stroke,
             color_picker_open: picker_open,
-            picker_hsv: rgb_to_hsv(255, 69, 58),
+            eyedropper_active: false,
+            picker_hsv: rgb_to_hsv(200, 245, 38),
         }
     }
 
@@ -2573,6 +2520,7 @@ mod tests {
         assert!(layout.attr_rect.is_some());
         assert!(layout.picker_rect.is_some());
         assert!(layout.item_rect(ToolbarHit::LinkFillColor).is_some());
+        assert!(layout.item_rect(ToolbarHit::Eyedropper).is_some());
         assert!(layout.slider(SliderKind::StrokeWidth).is_some());
         assert!(layout.slider(SliderKind::StrokeOpacity).is_some());
         assert!(layout.slider(SliderKind::FillOpacity).is_some());
@@ -2668,7 +2616,7 @@ mod tests {
             ToolbarHit::ColorSlot(ColorChannel::Stroke),
             ToolbarHit::ColorSlot(ColorChannel::Fill),
             ToolbarHit::LinkFillColor,
-            ToolbarHit::ColorPickerToggle,
+            ToolbarHit::Eyedropper,
             ToolbarHit::Slider(SliderKind::StrokeWidth),
             ToolbarHit::Slider(SliderKind::StrokeOpacity),
             ToolbarHit::Slider(SliderKind::FillOpacity),
@@ -2722,6 +2670,60 @@ mod tests {
         assert_eq!(
             cursor_shape_for_toolbar_drag(ToolbarDrag::Slider(SliderKind::FillOpacity)),
             Shape::Grabbing
+        );
+    }
+
+    #[test]
+    fn stroke_and_fill_color_slots_render_independent_channel_colors_accurately() {
+        // Stroke stays Scene lime (#c8f526), Fill is explicitly Amber (#f5b82e, 50% alpha).
+        let mut style = AnnotationStyle::default();
+        style.set_fill_rgb(0xF5, 0xB8, 0x2E);
+        style.set_fill_alpha(128);
+        assert_eq!(&style.color[..3], &[200, 245, 38]);
+        assert_eq!(&style.effective_fill_color()[..3], &[0xF5, 0xB8, 0x2E]);
+        assert!(!style.link_fill_color);
+
+        let state = ToolbarState {
+            active_tool: Some(AnnotationTool::Rect),
+            selected_item_tool: None,
+            style,
+            can_undo: false,
+            can_redo: false,
+            active_color_channel: ColorChannel::Fill,
+            color_picker_open: true,
+            eyedropper_active: false,
+            picker_hsv: rgb_to_hsv(0xF5, 0xB8, 0x2E),
+        };
+        assert_eq!(state.active_channel_rgba(), [0xF5, 0xB8, 0x2E, 128]);
+
+        let (sw, sh) = ToolbarLayout::standalone_surface_size(ToolbarMode::Pin, state, 16);
+        let layout = ToolbarLayout::compute_standalone(16.0, ToolbarMode::Pin, state, false);
+        let mut pix = Pixmap::new(sw, sh).unwrap();
+        let mut text = TextEngine::new();
+        layout.draw(&mut pix, state, None, &mut text, 1.0);
+
+        // Inspect actual pixel on Stroke slot's ring (offset +7px from center): must be Scene lime!
+        let sr = layout
+            .item_rect(ToolbarHit::ColorSlot(ColorChannel::Stroke))
+            .unwrap();
+        let sx = (sr.0 + sr.2 * 0.5 + 7.0).round() as u32;
+        let sy = (sr.1 + sr.3 * 0.5).round() as u32;
+        let s_px = pix.pixel(sx, sy).unwrap();
+        assert!(
+            s_px.green() > 210 && s_px.red() > 170 && s_px.blue() < 80,
+            "Stroke slot ring must remain Scene lime, got {s_px:?}"
+        );
+
+        // Inspect actual pixel at Fill slot's center: must be Amber (#F5B82E)!
+        let fr = layout
+            .item_rect(ToolbarHit::ColorSlot(ColorChannel::Fill))
+            .unwrap();
+        let fx = (fr.0 + fr.2 * 0.5).round() as u32;
+        let fy = (fr.1 + fr.3 * 0.5).round() as u32;
+        let f_px = pix.pixel(fx, fy).unwrap();
+        assert!(
+            f_px.red() > 225 && (160..=205).contains(&f_px.green()) && f_px.blue() < 70,
+            "Fill slot disc must render Amber #F5B82E, got {f_px:?}"
         );
     }
 }

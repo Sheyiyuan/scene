@@ -79,6 +79,7 @@ pub enum IconKind {
     Annotate,
     Link,
     Unlink,
+    Eyedropper,
 }
 
 #[inline]
@@ -1027,6 +1028,39 @@ pub fn draw_icon(
                 pixmap.stroke_path(&path, &paint, &stroke, xf, None);
             }
         }
+        IconKind::Eyedropper => {
+            // 45° diagonal pipette: filled rubber bulb at top-right, collar bar, tapered glass tube & tip at bottom-left.
+            let mut bulb = PathBuilder::new();
+            bulb.move_to(cx + r * 0.10, cy - r * 0.46);
+            bulb.line_to(cx + r * 0.36, cy - r * 0.72);
+            bulb.cubic_to(
+                cx + r * 0.56,
+                cy - r * 0.90,
+                cx + r * 0.90,
+                cy - r * 0.56,
+                cx + r * 0.72,
+                cy - r * 0.36,
+            );
+            bulb.line_to(cx + r * 0.46, cy - r * 0.10);
+            bulb.close();
+            if let Some(path) = bulb.finish() {
+                pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
+            }
+
+            let mut pb = PathBuilder::new();
+            // Collar bar separating bulb and barrel.
+            pb.move_to(cx - r * 0.02, cy - r * 0.48);
+            pb.line_to(cx + r * 0.48, cy + r * 0.02);
+            // Tapered glass tube down to fine tip.
+            pb.move_to(cx + r * 0.08, cy - r * 0.36);
+            pb.line_to(cx - r * 0.50, cy + r * 0.22);
+            pb.line_to(cx - r * 0.68, cy + r * 0.68);
+            pb.line_to(cx - r * 0.22, cy + r * 0.50);
+            pb.line_to(cx + r * 0.36, cy - r * 0.08);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+            }
+        }
     }
 }
 
@@ -1850,6 +1884,7 @@ mod tests {
             IconKind::Annotate,
             IconKind::Link,
             IconKind::Unlink,
+            IconKind::Eyedropper,
         ];
         for (i, icon) in all_icons.into_iter().enumerate() {
             draw_icon(

@@ -378,6 +378,7 @@ pub struct CanvasEditor {
     pub text_session: Option<TextEditSession>,
     pub active_color_channel: ColorChannel,
     pub color_picker_open: bool,
+    pub eyedropper_active: bool,
     pub picker_hsv: (f32, f32, f32),
     pub toolbar_drag: Option<ToolbarDrag>,
     toolbar_drag_snapshot_pushed: bool,
@@ -413,6 +414,7 @@ impl CanvasEditor {
             text_session: None,
             active_color_channel: ColorChannel::Stroke,
             color_picker_open: false,
+            eyedropper_active: false,
             picker_hsv,
             toolbar_drag: None,
             toolbar_drag_snapshot_pushed: false,
@@ -499,6 +501,7 @@ impl CanvasEditor {
             can_redo: self.doc.can_redo(),
             active_color_channel: self.active_color_channel,
             color_picker_open: self.color_picker_open,
+            eyedropper_active: self.eyedropper_active,
             picker_hsv: self.picker_hsv,
         }
     }
@@ -529,6 +532,7 @@ impl CanvasEditor {
         self.toolbar_drag = None;
         self.toolbar_drag_snapshot_pushed = false;
         self.color_picker_open = false;
+        self.eyedropper_active = false;
 
         if toggle_off && self.active_tool == Some(tool) {
             if self.allow_none_tool {
@@ -640,10 +644,12 @@ impl CanvasEditor {
                 (true, ended)
             }
             ToolbarHit::ColorSlot(channel) => {
+                self.eyedropper_active = false;
                 if self.effective_color_channel() == channel {
                     self.color_picker_open = !self.color_picker_open;
                 } else {
                     self.active_color_channel = channel;
+                    self.color_picker_open = true;
                 }
                 self.sync_picker_hsv_from_current_channel();
                 (true, false)
@@ -652,12 +658,15 @@ impl CanvasEditor {
                 self.toggle_link_fill_color();
                 (true, false)
             }
-            ToolbarHit::ColorPickerToggle => {
-                self.color_picker_open = !self.color_picker_open;
-                if self.color_picker_open {
-                    self.sync_picker_hsv_from_current_channel();
-                }
-                (true, false)
+            ToolbarHit::Eyedropper => {
+                let ended = if !self.eyedropper_active {
+                    self.color_picker_open = false;
+                    self.commit_text_session()
+                } else {
+                    false
+                };
+                self.eyedropper_active = !self.eyedropper_active;
+                (true, ended)
             }
             ToolbarHit::PickerPreset(idx) => {
                 if let Some(&preset) = PICKER_PRESETS.get(idx) {
@@ -760,31 +769,40 @@ impl CanvasEditor {
         self.sync_picker_hsv_from_current_channel();
     }
 
-    pub fn set_color(&mut self, color: [u8; 4]) {
-        self.style.color = color;
-        let (h, s, v) = rgb_to_hsv(color[0], color[1], color[2]);
+    /// Apply a sampled pixel RGB from the Eyedropper tool into the active color channel,
+    /// recording a single Undo step if an item is selected, and exit Eyedropper mode cleanly.
+    pub fn apply_eyedropper_rgb(&mut self, r: u8, g: u8, b: u8) -> bool {
+        let (h, s, v) = rgb_to_hsv(r, g, b);
         self.picker_hsv = (h, s, v);
-        if let Some(ts) = &mut self.text_session {
-            ts.style.color = color;
-        }
-        if let Some(idx) = self.selected_item
-            && let Some(item) = self.doc.get(idx)
-        {
-            let mut next = item.style;
-            next.color = color;
-            self.doc.set_item_style(idx, next);
+        let _ = self.apply_active_channel_rgb([r, g, b], false);
+        self.eyedropper_active = false;
+        true
+    }
+
+    /// Exit Eyedropper mode without altering colors. Returns `true` if Eyedropper was active.
+    pub fn cancel_eyedropper(&mut self) -> bool {
+        if self.eyedropper_active {
+            self.eyedropper_active = false;
+            true
+        } else {
+            false
         }
     }
 
+    pub fn set_color(&mut self, color: [u8; 4]) {
+        let (h, s, v) = rgb_to_hsv(color[0], color[1], color[2]);
+        self.picker_hsv = (h, s, v);
+        let _ = self.apply_style_change(false, |st| {
+            st.set_stroke_rgb(color[0], color[1], color[2]);
+            st.set_stroke_alpha(color[3]);
+        });
+    }
+
     pub fn set_fill_color(&mut self, fill_color: [u8; 4]) {
-        self.style.fill_color = fill_color;
-        if let Some(idx) = self.selected_item
-            && let Some(item) = self.doc.get(idx)
-        {
-            let mut next = item.style;
-            next.fill_color = fill_color;
-            self.doc.set_item_style(idx, next);
-        }
+        let _ = self.apply_style_change(false, |st| {
+            st.set_fill_rgb(fill_color[0], fill_color[1], fill_color[2]);
+            st.set_fill_alpha(fill_color[3]);
+        });
     }
 
     pub fn set_stroke_preset(&mut self, preset: StrokePreset) {
@@ -851,6 +869,9 @@ impl CanvasEditor {
         if self.selected_item.is_some_and(|i| i >= self.doc.len()) {
             self.selected_item = None;
         }
+        if ok {
+            self.sync_picker_hsv_from_current_channel();
+        }
         ok
     }
 
@@ -860,6 +881,9 @@ impl CanvasEditor {
         let ok = self.doc.redo();
         if self.selected_item.is_some_and(|i| i >= self.doc.len()) {
             self.selected_item = None;
+        }
+        if ok {
+            self.sync_picker_hsv_from_current_channel();
         }
         ok
     }
@@ -1761,17 +1785,37 @@ mod tests {
         ed.on_release();
         assert_eq!(ed.selected_item, Some(0));
 
-        // Switch to Fill channel, open HSV picker, and pick a preset color -> unlinks fill RGB
-        // while keeping fill alpha strictly controlled by the FillOpacity slider!
+        // Clicking inactive Fill slot immediately switches to Fill AND opens HSV picker!
         ed.apply_toolbar_hit(ToolbarHit::ColorSlot(ColorChannel::Fill));
         assert_eq!(ed.active_color_channel, ColorChannel::Fill);
-        ed.apply_toolbar_hit(ToolbarHit::ColorSlot(ColorChannel::Fill));
         assert!(ed.color_picker_open);
         ed.apply_toolbar_hit(ToolbarHit::PickerPreset(4)); // Cyan
         let fill_after = ed.doc.get(0).unwrap().style.effective_fill_color();
         assert_eq!(&fill_after[..3], &[56, 189, 248]);
         assert_eq!(fill_after[3], 0);
+        // Stroke color must remain untouched (Scene lime) when editing Fill!
+        assert_eq!(&ed.doc.get(0).unwrap().style.color[..3], &[200, 245, 38]);
         assert!(!ed.doc.get(0).unwrap().style.link_fill_color);
+
+        // Clicking active Fill slot again toggles the picker closed.
+        ed.apply_toolbar_hit(ToolbarHit::ColorSlot(ColorChannel::Fill));
+        assert!(!ed.color_picker_open);
+
+        // Eyedropper samples into active Fill channel, auto-exits eyedropper, and supports Undo!
+        ed.apply_toolbar_hit(ToolbarHit::Eyedropper);
+        assert!(ed.eyedropper_active);
+        assert!(ed.apply_eyedropper_rgb(0xF5, 0xB8, 0x2E));
+        assert!(!ed.eyedropper_active);
+        assert_eq!(
+            &ed.doc.get(0).unwrap().style.effective_fill_color()[..3],
+            &[0xF5, 0xB8, 0x2E]
+        );
+        assert_eq!(&ed.doc.get(0).unwrap().style.color[..3], &[200, 245, 38]);
+        assert!(ed.undo());
+        assert_eq!(
+            &ed.doc.get(0).unwrap().style.effective_fill_color()[..3],
+            &[56, 189, 248]
+        );
 
         // Adjust independent FillOpacity slider to 50% (128).
         let layout = ToolbarLayout::compute_for_overlay(

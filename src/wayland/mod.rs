@@ -1030,6 +1030,13 @@ impl DaemonState {
                 }
             }
             Action::OverlayCancel => {
+                if let Some(ov) = &mut self.overlay
+                    && ov.editor.cancel_eyedropper()
+                {
+                    ov.mark_all_dirty();
+                    self.refresh_cursor_at_last_pointer();
+                    return;
+                }
                 self.close_overlay();
             }
             Action::OverlayNudgeUp => {
@@ -1176,6 +1183,22 @@ impl DaemonState {
             }
             Action::PinClose => {
                 if let Some(pin_id) = self.target_pin_id() {
+                    let cancelled_eyedropper = self
+                        .pins
+                        .iter_mut()
+                        .find(|p| p.id == pin_id && p.annotating)
+                        .is_some_and(|p| {
+                            let c = p.editor.cancel_eyedropper();
+                            if c {
+                                p.mark_dirty();
+                            }
+                            c
+                        });
+                    if cancelled_eyedropper {
+                        self.sync_pin_toolbar_if_active(pin_id);
+                        self.refresh_cursor_at_last_pointer();
+                        return;
+                    }
                     self.remove_pin(pin_id);
                 }
             }
@@ -3287,24 +3310,37 @@ impl PointerHandler for DaemonState {
                         PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
                             self.close_context_menu();
                             self.focused_pin_id = Some(pin_id);
-                            let (cx, cy) = self.pins[pin_idx].surface_to_canvas(event.position);
-                            let bw = self.pins[pin_idx].transform.base_w as f32;
-                            let bh = self.pins[pin_idx].transform.base_h as f32;
-                            let evt = self.pins[pin_idx].editor.on_press(cx, cy, bw, bh);
-                            self.pins[pin_idx].mark_dirty();
-                            match evt {
-                                EditorPointerEvent::StartedTextEdit => {
-                                    self.redraw_active_text_surface_now(ActiveTextTarget::Pin(
-                                        pin_id,
-                                    ));
-                                    self.enable_ime_for_active_editor();
+                            if self.pins[pin_idx].editor.eyedropper_active {
+                                let sampled = self.pins[pin_idx].sample_pixel_at(event.position);
+                                if let Some([r, g, b, _]) = sampled {
+                                    self.pins[pin_idx].editor.apply_eyedropper_rgb(r, g, b);
+                                } else {
+                                    let _ = self.pins[pin_idx].editor.cancel_eyedropper();
                                 }
-                                EditorPointerEvent::EndedTextEdit => {
-                                    self.disable_ime();
+                                let style = self.pins[pin_idx].editor.style;
+                                self.pins[pin_idx].mark_dirty();
+                                self.persist_style_if_changed(style);
+                                self.sync_pin_toolbar_if_active(pin_id);
+                            } else {
+                                let (cx, cy) = self.pins[pin_idx].surface_to_canvas(event.position);
+                                let bw = self.pins[pin_idx].transform.base_w as f32;
+                                let bh = self.pins[pin_idx].transform.base_h as f32;
+                                let evt = self.pins[pin_idx].editor.on_press(cx, cy, bw, bh);
+                                self.pins[pin_idx].mark_dirty();
+                                match evt {
+                                    EditorPointerEvent::StartedTextEdit => {
+                                        self.redraw_active_text_surface_now(ActiveTextTarget::Pin(
+                                            pin_id,
+                                        ));
+                                        self.enable_ime_for_active_editor();
+                                    }
+                                    EditorPointerEvent::EndedTextEdit => {
+                                        self.disable_ime();
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
+                                self.sync_pin_toolbar_if_active(pin_id);
                             }
-                            self.sync_pin_toolbar_if_active(pin_id);
                         }
                         PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                             if self.pins[pin_idx].editor.is_dragging()
@@ -3316,7 +3352,10 @@ impl PointerHandler for DaemonState {
                         }
                         PointerEventKind::Press { button, .. } if button == BTN_RIGHT => {
                             self.focused_pin_id = Some(pin_id);
-                            if self.pins[pin_idx].editor.cancel_text_session() {
+                            if self.pins[pin_idx].editor.cancel_eyedropper() {
+                                self.pins[pin_idx].mark_dirty();
+                                self.sync_pin_toolbar_if_active(pin_id);
+                            } else if self.pins[pin_idx].editor.cancel_text_session() {
                                 self.disable_ime();
                                 self.pins[pin_idx].mark_dirty();
                             } else {
