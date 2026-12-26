@@ -637,6 +637,10 @@ impl CanvasEditor {
                 self.set_loupe_shape(shape);
                 (true, false)
             }
+            ToolbarHit::LoupeBadgeToggle => {
+                self.toggle_loupe_show_badge();
+                (true, false)
+            }
             ToolbarHit::Slider(_) | ToolbarHit::PickerSv | ToolbarHit::PickerHue => (true, false),
             ToolbarHit::Action(_) => (false, false),
         }
@@ -788,6 +792,23 @@ impl CanvasEditor {
             && let Some(item) = self.doc.get(idx)
         {
             let next = item.style.with_loupe_zoom(zoom);
+            self.doc.set_item_style(idx, next);
+        }
+    }
+
+    pub fn toggle_loupe_show_badge(&mut self) {
+        let current = self
+            .selected_item
+            .and_then(|idx| self.doc.get(idx))
+            .map_or(self.style.loupe_show_badge, |item| {
+                item.style.loupe_show_badge
+            });
+        let next_show = !current;
+        self.style = self.style.with_loupe_show_badge(next_show);
+        if let Some(idx) = self.selected_item
+            && let Some(item) = self.doc.get(idx)
+        {
+            let next = item.style.with_loupe_show_badge(next_show);
             self.doc.set_item_style(idx, next);
         }
     }
@@ -999,6 +1020,7 @@ impl CanvasEditor {
             }
             AnnotationTool::Rect
             | AnnotationTool::Ellipse
+            | AnnotationTool::Line
             | AnnotationTool::Arrow
             | AnnotationTool::Mosaic => {
                 self.selected_item = None;
@@ -1014,6 +1036,12 @@ impl CanvasEditor {
                         y: cy,
                         w: 0.0,
                         h: 0.0,
+                    },
+                    AnnotationTool::Line => AnnotationKind::Line {
+                        x0: cx,
+                        y0: cy,
+                        x1: cx,
+                        y1: cy,
                     },
                     AnnotationTool::Arrow => AnnotationKind::Arrow {
                         x0: cx,
@@ -1158,7 +1186,8 @@ impl CanvasEditor {
                         *w = dw;
                         *h = dh;
                     }
-                    (AnnotationKind::Arrow { x0, y0, x1, y1 }, _) => {
+                    (AnnotationKind::Line { x0, y0, x1, y1 }, _)
+                    | (AnnotationKind::Arrow { x0, y0, x1, y1 }, _) => {
                         let (ex, ey) = constrain_arrow_end(sx, sy, cx, cy, shift);
                         *x0 = sx;
                         *y0 = sy;
@@ -1419,6 +1448,7 @@ fn annotation_tool_for_kind(kind: &AnnotationKind) -> AnnotationTool {
     match kind {
         AnnotationKind::Rect { .. } => AnnotationTool::Rect,
         AnnotationKind::Ellipse { .. } => AnnotationTool::Ellipse,
+        AnnotationKind::Line { .. } => AnnotationTool::Line,
         AnnotationKind::Arrow { .. } => AnnotationTool::Arrow,
         AnnotationKind::Freehand { .. } => AnnotationTool::Freehand,
         AnnotationKind::Highlighter { .. } => AnnotationTool::Highlighter,
@@ -1434,7 +1464,9 @@ fn is_commitable_draft(kind: &AnnotationKind) -> bool {
         AnnotationKind::Rect { w, h, .. }
         | AnnotationKind::Ellipse { w, h, .. }
         | AnnotationKind::Mosaic { w, h, .. } => w.abs() >= 3.0 && h.abs() >= 3.0,
-        AnnotationKind::Arrow { x0, y0, x1, y1 } => (x1 - x0).hypot(y1 - y0) >= 4.0,
+        AnnotationKind::Line { x0, y0, x1, y1 } | AnnotationKind::Arrow { x0, y0, x1, y1 } => {
+            (x1 - x0).hypot(y1 - y0) >= 4.0
+        }
         AnnotationKind::Freehand { points } | AnnotationKind::Highlighter { points } => {
             !points.is_empty()
         }
@@ -1797,6 +1829,30 @@ mod tests {
                 assert!((src_ry - 60.0).abs() < 0.1);
             }
             _ => panic!("expected circle loupe"),
+        }
+
+        // 4. Toggle loupe magnification badge via toolbar hit and undo.
+        assert!(ed.doc.get(3).unwrap().style.loupe_show_badge);
+        let (handled, _) = ed.apply_toolbar_hit(ToolbarHit::LoupeBadgeToggle);
+        assert!(handled);
+        assert!(!ed.doc.get(3).unwrap().style.loupe_show_badge);
+        assert!(ed.undo());
+        assert!(ed.doc.get(3).unwrap().style.loupe_show_badge);
+
+        // 5. Line tool draws straight segment with Shift 45° snap and hit-tests cleanly.
+        ed.select_tool(AnnotationTool::Line, false);
+        ed.on_press(20.0, 20.0, 500.0, 500.0);
+        ed.on_motion(120.0, 112.0, true); // ~42.6° -> snaps cleanly to 45° diagonal
+        ed.on_release();
+        match ed.doc.get(4).unwrap().kind {
+            AnnotationKind::Line { x0, y0, x1, y1 } => {
+                assert!(((x1 - x0) - (y1 - y0)).abs() < 0.2);
+                assert_eq!(
+                    ed.doc.hit_test((x0 + x1) * 0.5, (y0 + y1) * 0.5, 4.0),
+                    Some((4, None))
+                );
+            }
+            _ => panic!("expected line"),
         }
     }
 }

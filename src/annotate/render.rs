@@ -192,6 +192,9 @@ fn render_annotation(
         AnnotationKind::Ellipse { x, y, w, h } => {
             draw_ellipse(pixmap, xf, *x, *y, *w, *h, item.style);
         }
+        AnnotationKind::Line { x0, y0, x1, y1 } => {
+            draw_line(pixmap, xf, *x0, *y0, *x1, *y1, item.style);
+        }
         AnnotationKind::Arrow { x0, y0, x1, y1 } => {
             draw_arrow(pixmap, xf, *x0, *y0, *x1, *y1, item.style);
         }
@@ -237,6 +240,7 @@ fn render_annotation(
                     view_cy: *view_cy,
                     zoom: *zoom,
                     accent_color: item.style.color,
+                    show_badge: item.style.loupe_show_badge,
                     is_draft,
                 },
                 text,
@@ -334,6 +338,48 @@ fn draw_ellipse(
         let paint = aa_paint(style.color);
         let stroke = Stroke {
             width: sw,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn draw_line(
+    pixmap: &mut Pixmap,
+    xf: &CanvasTransform,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    style: AnnotationStyle,
+) {
+    if style.color[3] == 0 {
+        return;
+    }
+    let (p0x, p0y) = xf.to_phys(x0, y0);
+    let (p1x, p1y) = xf.to_phys(x1, y1);
+    if !p0x.is_finite() || !p0y.is_finite() || !p1x.is_finite() || !p1y.is_finite() {
+        return;
+    }
+
+    let sw = (style.stroke_width.max(1.0) * xf.stroke_scale).max(1.0);
+    let paint = aa_paint(style.color);
+    let len = (p1x - p0x).hypot(p1y - p0y);
+    if len < 0.5 {
+        if let Some(dot) = PathBuilder::from_circle(p0x, p0y, sw * 0.5) {
+            pixmap.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+        return;
+    }
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(p0x, p0y);
+    pb.line_to(p1x, p1y);
+    if let Some(path) = pb.finish() {
+        let stroke = Stroke {
+            width: sw,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
             ..Stroke::default()
         };
         pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
@@ -679,6 +725,7 @@ struct LoupeSpec {
     view_cy: f32,
     zoom: f32,
     accent_color: [u8; 4],
+    show_badge: bool,
     is_draft: bool,
 }
 
@@ -752,6 +799,7 @@ fn draw_loupe(
         view_cy,
         zoom,
         accent_color,
+        show_badge,
         is_draft,
     } = spec;
     let (spx, spy) = xf.to_phys(src_cx, src_cy);
@@ -845,7 +893,7 @@ fn draw_loupe(
             pixmap.stroke_path(&src_path, &src_paint, &src_st, Transform::identity(), None);
         }
 
-        if vx_log >= 22.0 && vy_log >= 16.0 {
+        if show_badge && vx_log >= 22.0 && vy_log >= 16.0 {
             draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, accent, text);
         }
         return;
@@ -1044,7 +1092,7 @@ fn draw_loupe(
     }
 
     // 5. Compact charcoal magnification pill centered at the bottom rim of the loupe.
-    if vx_log >= 22.0 && vy_log >= 16.0 {
+    if show_badge && vx_log >= 22.0 && vy_log >= 16.0 {
         draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, accent, text);
     }
 }
@@ -1885,5 +1933,53 @@ mod tests {
         let c = committed.pixel_at(120, 80).unwrap();
         assert!(c[1] > 200, "expected magnified green at center, got {c:?}");
         assert_eq!(committed.pixel_at(120, 135), Some([18, 30, 80, 255]));
+    }
+
+    #[test]
+    fn line_renders_cleanly_and_loupe_badge_can_be_hidden() {
+        let base = RgbaImage::new(200, 160, [20, 24, 30, 255].repeat(200 * 160)).unwrap();
+        let mut text = TextEngine::new();
+
+        // 1. Line primitive draws red pixels along its segment and leaves off-segment untouched.
+        let mut line_doc = AnnotationDoc::new();
+        line_doc.add(
+            AnnotationStyle::default()
+                .with_color(COLOR_RED)
+                .with_stroke_width(4.0),
+            AnnotationKind::Line {
+                x0: 20.0,
+                y0: 40.0,
+                x1: 120.0,
+                y1: 40.0,
+            },
+        );
+        let line_out = render_onto_rgba(&base, 200.0, 160.0, &line_doc, &mut text);
+        assert_eq!(line_out.pixel_at(70, 40), Some(COLOR_RED));
+        assert_eq!(line_out.pixel_at(70, 80), Some([20, 24, 30, 255]));
+
+        // 2. Loupe with loupe_show_badge = false omits the bottom magnification pill.
+        let mut make_loupe = |show_badge: bool| {
+            let mut d = AnnotationDoc::new();
+            d.add(
+                AnnotationStyle::default()
+                    .with_loupe_shape(LoupeShape::RoundedRect)
+                    .with_loupe_show_badge(show_badge),
+                AnnotationKind::loupe_in_place_shaped(
+                    LoupeShape::RoundedRect,
+                    100.0,
+                    70.0,
+                    30.0,
+                    20.0,
+                    2.0,
+                ),
+            );
+            render_onto_rgba(&base, 200.0, 160.0, &d, &mut text)
+        };
+        let with_badge = make_loupe(true);
+        let without_badge = make_loupe(false);
+        assert_ne!(with_badge.pixels, without_badge.pixels);
+        let p_with = with_badge.pixel_at(100, 116).unwrap();
+        let p_without = without_badge.pixel_at(100, 116).unwrap();
+        assert_ne!(p_with, p_without);
     }
 }

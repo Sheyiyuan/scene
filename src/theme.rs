@@ -66,6 +66,7 @@ pub enum IconKind {
     Select,
     Rect,
     Ellipse,
+    Line,
     Arrow,
     Pen,
     Highlighter,
@@ -764,6 +765,15 @@ pub fn draw_icon(
         IconKind::Ellipse => {
             if let Some(circle) = PathBuilder::from_circle(cx, cy, r * 0.66) {
                 pixmap.stroke_path(&circle, &paint, &stroke, xf, None);
+            }
+        }
+        IconKind::Line => {
+            // Clean 45° diagonal line with rounded caps (distinct from Arrow).
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.64, cy + r * 0.64);
+            pb.line_to(cx + r * 0.64, cy - r * 0.64);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
             }
         }
         IconKind::Arrow => {
@@ -1762,6 +1772,7 @@ mod tests {
             IconKind::Select,
             IconKind::Rect,
             IconKind::Ellipse,
+            IconKind::Line,
             IconKind::Arrow,
             IconKind::Pen,
             IconKind::Highlighter,

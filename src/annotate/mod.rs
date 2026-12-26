@@ -67,6 +67,11 @@ const fn default_fill_color() -> [u8; 4] {
     DEFAULT_FILL_COLOR
 }
 
+#[inline]
+const fn default_loupe_show_badge() -> bool {
+    true
+}
+
 /// Lens geometry variant for [`AnnotationKind::Loupe`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum LoupeShape {
@@ -84,6 +89,7 @@ pub enum AnnotationTool {
     Select,
     Rect,
     Ellipse,
+    Line,
     Arrow,
     Freehand,
     Highlighter,
@@ -154,6 +160,9 @@ pub struct AnnotationStyle {
     /// Lens shape for [`AnnotationKind::Loupe`].
     #[serde(default)]
     pub loupe_shape: LoupeShape,
+    /// Whether to display the magnification pill badge at the bottom rim of [`AnnotationKind::Loupe`].
+    #[serde(default = "default_loupe_show_badge")]
+    pub loupe_show_badge: bool,
 }
 
 impl Default for AnnotationStyle {
@@ -166,6 +175,7 @@ impl Default for AnnotationStyle {
             mosaic_block: 12,
             loupe_zoom: 2.5,
             loupe_shape: LoupeShape::Ellipse,
+            loupe_show_badge: true,
         }
     }
 }
@@ -233,6 +243,12 @@ impl AnnotationStyle {
         self
     }
 
+    /// Return a copy with [`Self::loupe_show_badge`] set to `show`.
+    pub const fn with_loupe_show_badge(mut self, show: bool) -> Self {
+        self.loupe_show_badge = show;
+        self
+    }
+
     /// Cycle through preset zoom levels and return the new zoom.
     pub fn cycle_loupe_zoom(&mut self) -> f32 {
         let next = if self.loupe_zoom < 1.8 {
@@ -280,6 +296,12 @@ pub enum AnnotationKind {
         y: f32,
         w: f32,
         h: f32,
+    },
+    Line {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
     },
     Arrow {
         x0: f32,
@@ -570,7 +592,7 @@ impl AnnotationDoc {
                 *x += dx;
                 *y += dy;
             }
-            AnnotationKind::Arrow { x0, y0, x1, y1 } => {
+            AnnotationKind::Line { x0, y0, x1, y1 } | AnnotationKind::Arrow { x0, y0, x1, y1 } => {
                 *x0 += dx;
                 *y0 += dy;
                 *x1 += dx;
@@ -848,7 +870,7 @@ pub(crate) fn annotation_bounding_box(item: &Annotation) -> Option<(f32, f32, f3
             let (nx, ny, nw, nh) = normalize_rect(*x, *y, *w, *h);
             Some((nx, ny, nw.max(1.0), nh.max(1.0)))
         }
-        AnnotationKind::Arrow { x0, y0, x1, y1 } => {
+        AnnotationKind::Line { x0, y0, x1, y1 } | AnnotationKind::Arrow { x0, y0, x1, y1 } => {
             let min_x = x0.min(*x1);
             let min_y = y0.min(*y1);
             let max_x = x0.max(*x1);
@@ -964,6 +986,10 @@ fn hit_test_annotation(item: &Annotation, px: f32, py: f32, tol: f32) -> Option<
             } else {
                 Some(None)
             }
+        }
+        AnnotationKind::Line { x0, y0, x1, y1 } => {
+            let d = dist_point_to_segment(px, py, *x0, *y0, *x1, *y1);
+            (d <= tol + half_stroke).then_some(None)
         }
         AnnotationKind::Arrow { x0, y0, x1, y1 } => {
             let d = dist_point_to_segment(px, py, *x0, *y0, *x1, *y1);

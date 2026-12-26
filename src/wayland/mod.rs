@@ -1170,6 +1170,7 @@ impl DaemonState {
             Action::AnnotateToolSelect => self.dispatch_annotate_tool(AnnotationTool::Select),
             Action::AnnotateToolRect => self.dispatch_annotate_tool(AnnotationTool::Rect),
             Action::AnnotateToolEllipse => self.dispatch_annotate_tool(AnnotationTool::Ellipse),
+            Action::AnnotateToolLine => self.dispatch_annotate_tool(AnnotationTool::Line),
             Action::AnnotateToolArrow => self.dispatch_annotate_tool(AnnotationTool::Arrow),
             Action::AnnotateToolPen => self.dispatch_annotate_tool(AnnotationTool::Freehand),
             Action::AnnotateToolHighlighter => {

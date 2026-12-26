@@ -66,6 +66,7 @@ pub enum Action {
     AnnotateToolSelect,
     AnnotateToolRect,
     AnnotateToolEllipse,
+    AnnotateToolLine,
     AnnotateToolArrow,
     AnnotateToolPen,
     AnnotateToolHighlighter,
@@ -118,6 +119,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::AnnotateToolSelect,
     Action::AnnotateToolRect,
     Action::AnnotateToolEllipse,
+    Action::AnnotateToolLine,
     Action::AnnotateToolArrow,
     Action::AnnotateToolPen,
     Action::AnnotateToolHighlighter,
@@ -171,6 +173,7 @@ impl Action {
             Self::AnnotateToolSelect => "annotate.tool_select",
             Self::AnnotateToolRect => "annotate.tool_rect",
             Self::AnnotateToolEllipse => "annotate.tool_ellipse",
+            Self::AnnotateToolLine => "annotate.tool_line",
             Self::AnnotateToolArrow => "annotate.tool_arrow",
             Self::AnnotateToolPen => "annotate.tool_pen",
             Self::AnnotateToolHighlighter => "annotate.tool_highlighter",
@@ -233,6 +236,7 @@ impl Action {
             Self::AnnotateToolSelect
             | Self::AnnotateToolRect
             | Self::AnnotateToolEllipse
+            | Self::AnnotateToolLine
             | Self::AnnotateToolArrow
             | Self::AnnotateToolPen
             | Self::AnnotateToolHighlighter
@@ -286,6 +290,7 @@ impl Action {
             Self::AnnotateToolSelect => "选择与移动批注",
             Self::AnnotateToolRect => "矩形批注",
             Self::AnnotateToolEllipse => "椭圆批注",
+            Self::AnnotateToolLine => "直线",
             Self::AnnotateToolArrow => "箭头批注",
             Self::AnnotateToolPen => "自由画笔",
             Self::AnnotateToolHighlighter => "荧光笔",
@@ -565,6 +570,7 @@ impl Keymap {
         bind(Action::AnnotateToolSelect, &["V"]);
         bind(Action::AnnotateToolRect, &["1"]);
         bind(Action::AnnotateToolEllipse, &["2"]);
+        bind(Action::AnnotateToolLine, &["L"]);
         bind(Action::AnnotateToolArrow, &["3"]);
         bind(Action::AnnotateToolPen, &["4"]);
         bind(Action::AnnotateToolHighlighter, &["5"]);
@@ -960,6 +966,10 @@ mod tests {
             Some(Action::AnnotateToolRect)
         );
         assert_eq!(
+            km.resolve(ActionScope::Annotate, &KeyStroke::new("L"), false),
+            Some(Action::AnnotateToolLine)
+        );
+        assert_eq!(
             km.resolve(ActionScope::Annotate, &KeyStroke::new("8"), false),
             Some(Action::AnnotateToolLoupe)
         );
@@ -1015,6 +1025,7 @@ mod tests {
             "7",
             "8",
             "9",
+            "L",
             "V",
             "Delete",
             "BackSpace",

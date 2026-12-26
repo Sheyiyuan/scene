@@ -75,6 +75,7 @@ pub enum ToolbarHit {
     ColorPickerToggle,
     Slider(SliderKind),
     LoupeShape(LoupeShape),
+    LoupeBadgeToggle,
     PickerSv,
     PickerHue,
     PickerPreset(usize),
@@ -334,6 +335,7 @@ const COLOR_SLOT_SIZE: f32 = 24.0;
 const COLOR_SLOT_GAP: f32 = 5.0;
 const PICKER_BTN_SIZE: f32 = 22.0;
 const LOUPE_SHAPE_W: f32 = 40.0;
+const LOUPE_BADGE_W: f32 = 48.0;
 const PILL_H: f32 = 22.0;
 
 const SLIDER_TRACK_STD: f32 = 84.0;
@@ -351,11 +353,12 @@ const PICKER_HUE_H: f32 = 14.0;
 const PICKER_PRESET_SIZE: f32 = 18.0;
 const PICKER_PRESET_GAP: f32 = 3.75; // 9 * 18 + 8 * 3.75 = 192.0
 
-/// Ordered list of the 10 tool buttons in the main capsule.
-pub const TOOLBAR_TOOLS: [(AnnotationTool, IconKind); 10] = [
+/// Ordered list of the 11 tool buttons in the main capsule.
+pub const TOOLBAR_TOOLS: [(AnnotationTool, IconKind); 11] = [
     (AnnotationTool::Select, IconKind::Select),
     (AnnotationTool::Rect, IconKind::Rect),
     (AnnotationTool::Ellipse, IconKind::Ellipse),
+    (AnnotationTool::Line, IconKind::Line),
     (AnnotationTool::Arrow, IconKind::Arrow),
     (AnnotationTool::Freehand, IconKind::Pen),
     (AnnotationTool::Highlighter, IconKind::Highlighter),
@@ -385,6 +388,7 @@ struct AttrBlueprint {
     has_fill_slot: bool,
     has_picker_btn: bool,
     has_loupe_shapes: bool,
+    has_loupe_badge_toggle: bool,
     sliders: Vec<SliderBlueprint>,
 }
 
@@ -406,6 +410,7 @@ impl AttrBlueprint {
                 has_fill_slot: true,
                 has_picker_btn: true,
                 has_loupe_shapes: false,
+                has_loupe_badge_toggle: false,
                 sliders: vec![
                     SliderBlueprint {
                         kind: SliderKind::StrokeWidth,
@@ -428,12 +433,16 @@ impl AttrBlueprint {
                 ],
             },
             Some(
-                AnnotationTool::Arrow | AnnotationTool::Freehand | AnnotationTool::Highlighter,
+                AnnotationTool::Line
+                | AnnotationTool::Arrow
+                | AnnotationTool::Freehand
+                | AnnotationTool::Highlighter,
             ) => Self {
                 has_stroke_slot: true,
                 has_fill_slot: false,
                 has_picker_btn: true,
                 has_loupe_shapes: false,
+                has_loupe_badge_toggle: false,
                 sliders: vec![
                     SliderBlueprint {
                         kind: SliderKind::StrokeWidth,
@@ -460,6 +469,7 @@ impl AttrBlueprint {
                 has_fill_slot: false,
                 has_picker_btn: true,
                 has_loupe_shapes: false,
+                has_loupe_badge_toggle: false,
                 sliders: vec![
                     SliderBlueprint {
                         kind: SliderKind::FontSize,
@@ -486,6 +496,7 @@ impl AttrBlueprint {
                 has_fill_slot: false,
                 has_picker_btn: false,
                 has_loupe_shapes: false,
+                has_loupe_badge_toggle: false,
                 sliders: vec![SliderBlueprint {
                     kind: SliderKind::MosaicBlock,
                     label: "块度",
@@ -501,6 +512,7 @@ impl AttrBlueprint {
                 has_fill_slot: false,
                 has_picker_btn: true,
                 has_loupe_shapes: true,
+                has_loupe_badge_toggle: true,
                 sliders: vec![SliderBlueprint {
                     kind: SliderKind::LoupeZoom,
                     label: "倍率",
@@ -516,6 +528,7 @@ impl AttrBlueprint {
                 has_fill_slot: false,
                 has_picker_btn: false,
                 has_loupe_shapes: false,
+                has_loupe_badge_toggle: false,
                 sliders: Vec::new(),
             },
         }
@@ -561,6 +574,12 @@ impl AttrBlueprint {
             w += sl.label_w + 6.0 + sl.track_w + 6.0 + SLIDER_VAL_W;
             need_sep = true;
         }
+        if self.has_loupe_badge_toggle {
+            if need_sep {
+                w += SEP_W;
+            }
+            w += LOUPE_BADGE_W;
+        }
         w
     }
 }
@@ -582,7 +601,8 @@ pub struct ToolbarLayout {
 impl ToolbarLayout {
     /// Main capsule logical dimensions `(width, height)` for `mode`.
     pub fn main_size(mode: ToolbarMode) -> (f32, f32) {
-        let tools_w = 10.0 * TOOL_SIZE + 9.0 * TOOL_GAP;
+        let count = TOOLBAR_TOOLS.len() as f32;
+        let tools_w = count * TOOL_SIZE + (count - 1.0).max(0.0) * TOOL_GAP;
         let undo_redo_w = 2.0 * TOOL_SIZE + TOOL_GAP;
         let actions_w = match mode {
             ToolbarMode::Overlay => {
@@ -999,6 +1019,20 @@ impl ToolbarLayout {
                 acx = val_x + SLIDER_VAL_W;
                 need_sep = true;
             }
+
+            if bp.has_loupe_badge_toggle {
+                if need_sep {
+                    attr_seps.push(acx + SEP_W * 0.5);
+                    acx += SEP_W;
+                }
+                items.push(HitItem {
+                    hit: ToolbarHit::LoupeBadgeToggle,
+                    x: acx,
+                    y: ay + (ah - PILL_H) * 0.5,
+                    w: LOUPE_BADGE_W,
+                    h: PILL_H,
+                });
+            }
         }
 
         let mut picker_rect = None;
@@ -1366,6 +1400,25 @@ impl ToolbarLayout {
                         pixmap, label, item.x, item.y, item.w, item.h, 10.5, false, fg, scale,
                     );
                 }
+                ToolbarHit::LoupeBadgeToggle => {
+                    let selected = state.style.loupe_show_badge;
+                    draw_compact_pill(
+                        pixmap, item.x, item.y, item.w, item.h, selected, is_hovered, scale,
+                    );
+                    let fg = if selected { ON_ACCENT } else { TEXT_SECONDARY };
+                    text.draw_label_centered(
+                        pixmap,
+                        "倍率标",
+                        item.x,
+                        item.y,
+                        item.w,
+                        item.h,
+                        10.5,
+                        false,
+                        fg,
+                        scale,
+                    );
+                }
                 ToolbarHit::Slider(_)
                 | ToolbarHit::PickerSv
                 | ToolbarHit::PickerHue
@@ -1427,6 +1480,7 @@ pub fn tooltip_for_hit(
                 AnnotationTool::Select => ("选择", Action::AnnotateToolSelect),
                 AnnotationTool::Rect => ("矩形", Action::AnnotateToolRect),
                 AnnotationTool::Ellipse => ("椭圆", Action::AnnotateToolEllipse),
+                AnnotationTool::Line => ("直线", Action::AnnotateToolLine),
                 AnnotationTool::Arrow => ("箭头", Action::AnnotateToolArrow),
                 AnnotationTool::Freehand => ("画笔", Action::AnnotateToolPen),
                 AnnotationTool::Highlighter => ("荧光笔", Action::AnnotateToolHighlighter),
@@ -1493,6 +1547,7 @@ pub fn tooltip_for_hit(
             };
             Some((label.to_owned(), None))
         }
+        ToolbarHit::LoupeBadgeToggle => Some(("倍率标".to_owned(), None)),
         ToolbarHit::PickerSv => Some(("色域".to_owned(), None)),
         ToolbarHit::PickerHue => Some(("色相".to_owned(), None)),
         ToolbarHit::PickerPreset(idx) => {
@@ -2513,6 +2568,11 @@ mod tests {
                 .item_rect(ToolbarHit::LoupeShape(LoupeShape::RoundedRect))
                 .is_some()
         );
+        assert!(
+            loupe_layout
+                .item_rect(ToolbarHit::LoupeBadgeToggle)
+                .is_some()
+        );
         assert!(loupe_layout.slider(SliderKind::LoupeZoom).is_some());
 
         // Standalone pin toolbar with picker open renders cleanly at fractional scale 1.25x.
@@ -2553,6 +2613,7 @@ mod tests {
             ToolbarHit::Tool(AnnotationTool::Select),
             ToolbarHit::Tool(AnnotationTool::Rect),
             ToolbarHit::Tool(AnnotationTool::Ellipse),
+            ToolbarHit::Tool(AnnotationTool::Line),
             ToolbarHit::Tool(AnnotationTool::Arrow),
             ToolbarHit::Tool(AnnotationTool::Freehand),
             ToolbarHit::Tool(AnnotationTool::Highlighter),
@@ -2577,6 +2638,7 @@ mod tests {
             ToolbarHit::Slider(SliderKind::LoupeZoom),
             ToolbarHit::LoupeShape(LoupeShape::Ellipse),
             ToolbarHit::LoupeShape(LoupeShape::RoundedRect),
+            ToolbarHit::LoupeBadgeToggle,
             ToolbarHit::PickerSv,
             ToolbarHit::PickerHue,
             ToolbarHit::PickerPreset(0),
