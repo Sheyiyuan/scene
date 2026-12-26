@@ -3,9 +3,11 @@
 //! Used uniformly by [`super::overlay::CaptureOverlay`] (screen capture & standalone `scene annotate`)
 //! and [`super::pin::PinToolbarSurface`] (in-place second-pass pin annotation).
 
-use tiny_skia::{FillRule, Paint, Pixmap, Rect, Transform};
+use tiny_skia::{FillRule, Paint, Pixmap, Rect, Stroke, Transform};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 
 use crate::{
+    action::{Action, Keymap},
     annotate::{AnnotationStyle, AnnotationTool, LOUPE_ZOOM_PRESETS, PALETTE, StrokePreset},
     geometry::RectI,
     text::TextEngine,
@@ -169,6 +171,17 @@ impl ToolbarLayout {
         state: ToolbarState,
         shadow_pad: u32,
     ) -> (u32, u32) {
+        Self::standalone_surface_size_with_top_pad(mode, state, shadow_pad, 0)
+    }
+
+    /// Total logical bounding size `(width, height)` needed for a standalone floating surface
+    /// with `shadow_pad` on all sides plus `extra_top_pad` transparent headroom for hover tooltips.
+    pub fn standalone_surface_size_with_top_pad(
+        mode: ToolbarMode,
+        state: ToolbarState,
+        shadow_pad: u32,
+        extra_top_pad: u32,
+    ) -> (u32, u32) {
         let (mw, mh) = Self::main_size(mode);
         let (aw, ah) = if state.show_attributes() {
             let (w, h) = Self::attr_size(state.show_loupe_zoom());
@@ -177,7 +190,7 @@ impl ToolbarLayout {
             (0.0, 0.0)
         };
         let total_w = mw.max(aw).ceil() as u32 + shadow_pad * 2;
-        let total_h = (mh + ah).ceil() as u32 + shadow_pad * 2;
+        let total_h = (mh + ah).ceil() as u32 + shadow_pad * 2 + extra_top_pad;
         (total_w, total_h)
     }
 
@@ -248,6 +261,17 @@ impl ToolbarLayout {
         state: ToolbarState,
         attr_above: bool,
     ) -> Self {
+        Self::compute_standalone_with_top_pad(pad, pad, mode, state, attr_above)
+    }
+
+    /// Compute layout inside a standalone floating surface starting at `(pad_x, pad_top)`.
+    pub fn compute_standalone_with_top_pad(
+        pad_x: f32,
+        pad_top: f32,
+        mode: ToolbarMode,
+        state: ToolbarState,
+        attr_above: bool,
+    ) -> Self {
         let (mw, mh) = Self::main_size(mode);
         let show_attr = state.show_attributes();
         let (aw, ah) = if show_attr {
@@ -256,16 +280,16 @@ impl ToolbarLayout {
             (0.0, 0.0)
         };
         let outer_w = mw.max(aw);
-        let main_x = pad + (outer_w - mw) * 0.5;
+        let main_x = pad_x + (outer_w - mw) * 0.5;
         let (main_y, attr_origin) = if show_attr {
-            let ax = pad + (outer_w - aw) * 0.5;
+            let ax = pad_x + (outer_w - aw) * 0.5;
             if attr_above {
-                (pad + ah + ATTR_GAP_Y, Some((ax, pad)))
+                (pad_top + ah + ATTR_GAP_Y, Some((ax, pad_top)))
             } else {
-                (pad, Some((ax, pad + mh + ATTR_GAP_Y)))
+                (pad_top, Some((ax, pad_top + mh + ATTR_GAP_Y)))
             }
         } else {
-            (pad, None)
+            (pad_top, None)
         };
         Self::build(main_x, main_y, attr_origin, mode, state)
     }
@@ -468,6 +492,48 @@ impl ToolbarLayout {
             }
         }
         None
+    }
+
+    /// Return the logical bounding rectangle `(x, y, w, h)` of a specific [`ToolbarHit`] item.
+    pub fn item_rect(&self, hit: ToolbarHit) -> Option<(f32, f32, f32, f32)> {
+        self.items
+            .iter()
+            .find(|item| item.hit == hit)
+            .map(|item| (item.x, item.y, item.w, item.h))
+    }
+
+    /// Draw a floating hover tooltip bubble for `hovered` clamped within `(bounds_w, bounds_h)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_hover_tooltip(
+        &self,
+        pixmap: &mut Pixmap,
+        hovered: Option<ToolbarHit>,
+        mode: ToolbarMode,
+        keymap: &Keymap,
+        bounds_w: f32,
+        bounds_h: f32,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
+        let Some(hit) = hovered else {
+            return;
+        };
+        let Some(anchor) = self.item_rect(hit) else {
+            return;
+        };
+        let Some((label, shortcut)) = tooltip_for_hit(hit, mode, keymap) else {
+            return;
+        };
+        draw_tooltip(
+            pixmap,
+            anchor,
+            bounds_w,
+            bounds_h,
+            &label,
+            shortcut.as_deref(),
+            text,
+            scale,
+        );
     }
 
     /// Return `true` when `(px, py)` lies inside either the main or secondary capsule background.
@@ -709,6 +775,257 @@ impl ToolbarLayout {
     }
 }
 
+/// Return the appropriate Wayland cursor [`Shape`] when hovering `hit`.
+pub fn cursor_shape_for_toolbar_hit(hit: ToolbarHit, can_undo: bool, can_redo: bool) -> Shape {
+    match hit {
+        ToolbarHit::Undo if !can_undo => Shape::Default,
+        ToolbarHit::Redo if !can_redo => Shape::Default,
+        _ => Shape::Pointer,
+    }
+}
+
+/// Return `(Chinese description, optional live shortcut label)` for any [`ToolbarHit`].
+pub fn tooltip_for_hit(
+    hit: ToolbarHit,
+    mode: ToolbarMode,
+    keymap: &Keymap,
+) -> Option<(String, Option<String>)> {
+    match hit {
+        ToolbarHit::Tool(tool) => {
+            let (label, action) = match tool {
+                AnnotationTool::Select => ("选择与移动", Action::AnnotateToolSelect),
+                AnnotationTool::Rect => ("矩形框", Action::AnnotateToolRect),
+                AnnotationTool::Ellipse => ("椭圆", Action::AnnotateToolEllipse),
+                AnnotationTool::Arrow => ("箭头", Action::AnnotateToolArrow),
+                AnnotationTool::Freehand => ("自由画笔", Action::AnnotateToolPen),
+                AnnotationTool::Highlighter => ("荧光笔", Action::AnnotateToolHighlighter),
+                AnnotationTool::StepBadge => ("序号气泡", Action::AnnotateToolStep),
+                AnnotationTool::Mosaic => ("马赛克打码", Action::AnnotateToolMosaic),
+                AnnotationTool::Loupe => ("局部放大镜（拖镜面可引出）", Action::AnnotateToolLoupe),
+                AnnotationTool::Text => ("文字批注（支持中文输入法）", Action::AnnotateToolText),
+            };
+            Some((label.to_owned(), keymap.display_shortcut(action)))
+        }
+        ToolbarHit::Undo => Some((
+            "撤销".to_owned(),
+            keymap.display_shortcut(Action::AnnotateUndo),
+        )),
+        ToolbarHit::Redo => Some((
+            "重做".to_owned(),
+            keymap.display_shortcut(Action::AnnotateRedo),
+        )),
+        ToolbarHit::Action(act) => match act {
+            ToolbarAction::Pin => Some((
+                "原地贴图".to_owned(),
+                keymap.display_shortcut(Action::OverlayPin),
+            )),
+            ToolbarAction::Save => {
+                let action = match mode {
+                    ToolbarMode::Overlay => Action::OverlaySave,
+                    ToolbarMode::Pin => Action::PinSave,
+                };
+                Some(("静默保存 PNG".to_owned(), keymap.display_shortcut(action)))
+            }
+            ToolbarAction::Copy => {
+                let action = match mode {
+                    ToolbarMode::Overlay => Action::OverlayCopy,
+                    ToolbarMode::Pin => Action::PinCopy,
+                };
+                Some(("复制到剪贴板".to_owned(), keymap.display_shortcut(action)))
+            }
+            ToolbarAction::Cancel => Some((
+                "取消".to_owned(),
+                keymap.display_shortcut(Action::OverlayCancel),
+            )),
+            ToolbarAction::Done => Some((
+                "完成批注".to_owned(),
+                keymap.display_shortcut(Action::PinAnnotateToggle),
+            )),
+        },
+        ToolbarHit::Color(idx) => {
+            let name = match idx {
+                0 => "红",
+                1 => "琥珀",
+                2 => "稀音绿",
+                3 => "青",
+                4 => "象牙白",
+                _ => "自定义",
+            };
+            Some((format!("切换颜色 · {name}"), None))
+        }
+        ToolbarHit::Stroke(preset) => {
+            let label = match preset {
+                StrokePreset::Small => "细线 / 小字",
+                StrokePreset::Medium => "中线 / 中字",
+                StrokePreset::Large => "粗线 / 大字",
+            };
+            Some((label.to_owned(), None))
+        }
+        ToolbarHit::LoupeZoom(zoom) => {
+            let label = if (zoom - zoom.round()).abs() < 0.05 {
+                format!("放大倍率 {}×", zoom.round() as u32)
+            } else {
+                format!("放大倍率 {zoom:.1}×")
+            };
+            Some((label, None))
+        }
+    }
+}
+
+/// Compute clamped `(x, y)` origin for a tooltip of size `(tip_w, tip_h)` anchored to `anchor`.
+///
+/// Prefers placing the bubble 8px above `anchor` centered horizontally; flips 8px below `anchor`
+/// if top headroom is insufficient, and clamps cleanly inside `[6, bounds - tip - 6]`.
+pub fn place_tooltip_rect(
+    anchor: (f32, f32, f32, f32),
+    tip_w: f32,
+    tip_h: f32,
+    bounds_w: f32,
+    bounds_h: f32,
+) -> (f32, f32) {
+    const MARGIN: f32 = 6.0;
+    const GAP: f32 = 8.0;
+
+    let (ax, ay, aw, ah) = anchor;
+    let max_x = (bounds_w - tip_w - MARGIN).max(MARGIN);
+    let max_y = (bounds_h - tip_h - MARGIN).max(MARGIN);
+
+    let x = (ax + aw * 0.5 - tip_w * 0.5).clamp(MARGIN, max_x);
+    let above_y = ay - GAP - tip_h;
+    let y = if above_y >= MARGIN {
+        above_y
+    } else {
+        (ay + ah + GAP).clamp(MARGIN, max_y)
+    };
+    (x, y)
+}
+
+/// Render a SkyPath Apple Modern Dark + Scene fluorescent-lime tooltip bubble anchored to `anchor`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tooltip(
+    pixmap: &mut Pixmap,
+    anchor: (f32, f32, f32, f32),
+    bounds_w: f32,
+    bounds_h: f32,
+    label: &str,
+    shortcut: Option<&str>,
+    text: &mut TextEngine,
+    scale: f32,
+) {
+    let label_font = 11.5_f32;
+    let sc_font = 10.0_f32;
+    let pad_x = 9.0_f32;
+    let tip_h = 26.0_f32;
+    let gap_sc = 7.0_f32;
+    let sc_pad_x = 5.5_f32;
+    let sc_h = 16.5_f32;
+
+    let (lw, _) = text.measure_label(label, label_font, false);
+    let sc_badge_w = shortcut.map(|sc| {
+        let (sw, _) = text.measure_label(sc, sc_font, true);
+        (sw + sc_pad_x * 2.0).max(18.0)
+    });
+
+    let tip_w = match sc_badge_w {
+        Some(bw) => pad_x * 2.0 + lw + gap_sc + bw,
+        None => pad_x * 2.0 + lw,
+    };
+
+    let (tx, ty) = place_tooltip_rect(anchor, tip_w, tip_h, bounds_w, bounds_h);
+    let xf = Transform::from_scale(scale, scale);
+    let r = 8.0_f32;
+
+    // 1. Subtle drop shadow.
+    for (spread, dy, alpha) in [(5.0_f32, 2.5_f32, 26u8), (2.2_f32, 1.2_f32, 46u8)] {
+        if let Some(sh) = theme::rounded_rect_path(
+            tx - spread,
+            ty - spread + dy,
+            tip_w + spread * 2.0,
+            tip_h + spread * 2.0,
+            r + spread * 0.5,
+        ) {
+            let mut p = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            p.set_color_rgba8(0, 0, 0, alpha);
+            pixmap.fill_path(&sh, &p, FillRule::Winding, xf, None);
+        }
+    }
+
+    // 2. Dark translucent tooltip capsule + crisp 1px hairline border.
+    if let Some(bg) = theme::rounded_rect_path(tx, ty, tip_w, tip_h, r) {
+        let mut fill = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        fill.set_color_rgba8(18, 20, 24, 245);
+        pixmap.fill_path(&bg, &fill, FillRule::Winding, xf, None);
+
+        let px = 1.0 / scale.max(0.5);
+        let mut border = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        border.set_color_rgba8(255, 255, 255, 46);
+        let st = Stroke {
+            width: px.max(0.85),
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&bg, &border, &st, xf, None);
+    }
+
+    // 3. Ivory label text on the left.
+    text.draw_label(
+        pixmap,
+        label,
+        tx + pad_x,
+        ty + (tip_h - label_font * 1.35) * 0.5,
+        lw + 4.0,
+        label_font,
+        false,
+        (244, 243, 236, 255),
+        scale,
+    );
+
+    // 4. Optional soft Scene-lime monospace shortcut badge on the right.
+    if let (Some(sc), Some(bw)) = (shortcut, sc_badge_w) {
+        let bx = tx + pad_x + lw + gap_sc;
+        let by = ty + (tip_h - sc_h) * 0.5;
+        if let Some(badge) = theme::rounded_rect_path(bx, by, bw, sc_h, 4.5) {
+            let mut fill = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            fill.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 36);
+            pixmap.fill_path(&badge, &fill, FillRule::Winding, xf, None);
+
+            let mut border = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            border.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 108);
+            let st = Stroke {
+                width: (1.0 / scale.max(0.5)).max(0.75),
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&badge, &border, &st, xf, None);
+        }
+        text.draw_label_centered(
+            pixmap,
+            sc,
+            bx,
+            by,
+            bw,
+            sc_h,
+            sc_font,
+            true,
+            ACCENT_LIME,
+            scale,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_compact_pill(
     pixmap: &mut Pixmap,
@@ -807,5 +1124,121 @@ mod tests {
             state,
         );
         assert!(layout.attr_rect.is_none());
+    }
+
+    #[test]
+    fn tooltip_covers_all_hits_and_clamps_within_bounds() {
+        let km = Keymap::default_map();
+        let all_hits = [
+            ToolbarHit::Tool(AnnotationTool::Select),
+            ToolbarHit::Tool(AnnotationTool::Rect),
+            ToolbarHit::Tool(AnnotationTool::Ellipse),
+            ToolbarHit::Tool(AnnotationTool::Arrow),
+            ToolbarHit::Tool(AnnotationTool::Freehand),
+            ToolbarHit::Tool(AnnotationTool::Highlighter),
+            ToolbarHit::Tool(AnnotationTool::StepBadge),
+            ToolbarHit::Tool(AnnotationTool::Mosaic),
+            ToolbarHit::Tool(AnnotationTool::Loupe),
+            ToolbarHit::Tool(AnnotationTool::Text),
+            ToolbarHit::Undo,
+            ToolbarHit::Redo,
+            ToolbarHit::Action(ToolbarAction::Pin),
+            ToolbarHit::Action(ToolbarAction::Save),
+            ToolbarHit::Action(ToolbarAction::Copy),
+            ToolbarHit::Action(ToolbarAction::Cancel),
+            ToolbarHit::Action(ToolbarAction::Done),
+            ToolbarHit::Color(0),
+            ToolbarHit::Color(2),
+            ToolbarHit::Color(4),
+            ToolbarHit::Stroke(StrokePreset::Small),
+            ToolbarHit::Stroke(StrokePreset::Medium),
+            ToolbarHit::Stroke(StrokePreset::Large),
+            ToolbarHit::LoupeZoom(1.5),
+            ToolbarHit::LoupeZoom(2.5),
+            ToolbarHit::LoupeZoom(4.0),
+        ];
+
+        for hit in all_hits {
+            let (label, _) = tooltip_for_hit(hit, ToolbarMode::Overlay, &km)
+                .expect("every toolbar hit must have a tooltip");
+            assert!(!label.is_empty());
+        }
+        // Shortcut dynamically reflects Keymap for both Overlay and Pin modes.
+        assert_eq!(
+            tooltip_for_hit(
+                ToolbarHit::Tool(AnnotationTool::Loupe),
+                ToolbarMode::Overlay,
+                &km
+            )
+            .unwrap()
+            .1
+            .as_deref(),
+            Some("8")
+        );
+        assert_eq!(
+            tooltip_for_hit(
+                ToolbarHit::Action(ToolbarAction::Done),
+                ToolbarMode::Pin,
+                &km
+            )
+            .unwrap()
+            .1
+            .as_deref(),
+            Some("E")
+        );
+
+        // Placement prefers above anchor when headroom exists.
+        let (x_above, y_above) =
+            place_tooltip_rect((200.0, 120.0, 28.0, 28.0), 120.0, 26.0, 800.0, 600.0);
+        assert!(y_above < 120.0);
+        assert!(x_above >= 6.0 && x_above + 120.0 <= 794.0);
+
+        // Near top edge flips below anchor cleanly.
+        let (_, y_below) = place_tooltip_rect((200.0, 10.0, 28.0, 28.0), 120.0, 26.0, 800.0, 600.0);
+        assert!(y_below >= 38.0);
+
+        // Near left & right edges clamps horizontally without overflow.
+        let (x_left, _) = place_tooltip_rect((2.0, 120.0, 20.0, 28.0), 140.0, 26.0, 400.0, 300.0);
+        assert_eq!(x_left, 6.0);
+        let (x_right, _) =
+            place_tooltip_rect((380.0, 120.0, 20.0, 28.0), 140.0, 26.0, 400.0, 300.0);
+        assert_eq!(x_right, 400.0 - 140.0 - 6.0);
+
+        // Disabled undo/redo use Default cursor; active controls use Pointer.
+        assert_eq!(
+            cursor_shape_for_toolbar_hit(ToolbarHit::Undo, false, true),
+            Shape::Default
+        );
+        assert_eq!(
+            cursor_shape_for_toolbar_hit(ToolbarHit::Undo, true, false),
+            Shape::Pointer
+        );
+        assert_eq!(
+            cursor_shape_for_toolbar_hit(ToolbarHit::Redo, true, false),
+            Shape::Default
+        );
+        assert_eq!(
+            cursor_shape_for_toolbar_hit(ToolbarHit::Redo, false, true),
+            Shape::Pointer
+        );
+        assert_eq!(
+            cursor_shape_for_toolbar_hit(ToolbarHit::Color(2), false, false),
+            Shape::Pointer
+        );
+
+        // Smoke-render a tooltip bubble onto a pixmap.
+        let mut pix = Pixmap::new(320, 120).unwrap();
+        let mut text = TextEngine::new();
+        draw_tooltip(
+            &mut pix,
+            (100.0, 60.0, 28.0, 28.0),
+            320.0,
+            120.0,
+            "局部放大镜（拖镜面可引出）",
+            Some("8"),
+            &mut text,
+            1.0,
+        );
+        assert!(pix.data().iter().any(|&b| b != 0));
     }
 }

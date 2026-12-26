@@ -54,6 +54,10 @@ use wayland_client::{
     },
 };
 use wayland_protocols::wp::{
+    cursor_shape::v1::client::{
+        wp_cursor_shape_device_v1::{self, Shape, WpCursorShapeDeviceV1},
+        wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+    },
     fractional_scale::v1::client::{
         wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
         wp_fractional_scale_v1::{self, WpFractionalScaleV1},
@@ -139,7 +143,16 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         SimpleGlobal::<WpFractionalScaleManagerV1, 1>::bind(&globals, &qh).ok();
     let relative_pointer_mgr =
         SimpleGlobal::<ZwpRelativePointerManagerV1, 1>::bind(&globals, &qh).ok();
+    let cursor_shape_mgr = SimpleGlobal::<WpCursorShapeManagerV1, 1>::bind(&globals, &qh).ok();
     let text_input_mgr = SimpleGlobal::<ZwpTextInputManagerV3, 2>::bind(&globals, &qh).ok();
+
+    eprintln!(
+        "scene: daemon started (wp_cursor_shape_v1={}, zwp_text_input_v3={}, zwp_relative_pointer_v1={}, wp_fractional_scale_v1={})",
+        cursor_shape_mgr.is_some(),
+        text_input_mgr.is_some(),
+        relative_pointer_mgr.is_some(),
+        fractional_scale_mgr.is_some(),
+    );
 
     let mut event_loop: EventLoop<DaemonState> = EventLoop::try_new()?;
     let loop_handle = event_loop.handle();
@@ -179,6 +192,11 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         fractional_scale_mgr,
         relative_pointer_mgr,
         relative_pointer: None,
+        cursor_shape_mgr,
+        cursor_shape_device: None,
+        pointer_enter_serial: None,
+        current_cursor_shape: None,
+        last_pointer_surface: None,
         text_input_mgr,
         text_input: None,
         ime_entered_surface: None,
@@ -272,6 +290,11 @@ pub struct DaemonState {
     fractional_scale_mgr: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
     relative_pointer_mgr: Option<SimpleGlobal<ZwpRelativePointerManagerV1, 1>>,
     relative_pointer: Option<ZwpRelativePointerV1>,
+    cursor_shape_mgr: Option<SimpleGlobal<WpCursorShapeManagerV1, 1>>,
+    cursor_shape_device: Option<WpCursorShapeDeviceV1>,
+    pointer_enter_serial: Option<u32>,
+    current_cursor_shape: Option<(wl_surface::WlSurface, Shape)>,
+    last_pointer_surface: Option<(wl_surface::WlSurface, (f64, f64))>,
     text_input_mgr: Option<SimpleGlobal<ZwpTextInputManagerV3, 2>>,
     text_input: Option<ZwpTextInputV3>,
     ime_entered_surface: Option<wl_surface::WlSurface>,
@@ -332,6 +355,9 @@ impl DaemonState {
         self.pins.clear();
         if let Some(ti) = self.text_input.take() {
             ti.destroy();
+        }
+        if let Some(csd) = self.cursor_shape_device.take() {
+            csd.destroy();
         }
         if let Some(rp) = self.relative_pointer.take() {
             rp.destroy();
@@ -418,6 +444,66 @@ impl DaemonState {
         if let Some(mut tb) = self.pin_toolbar.take() {
             tb.destroy();
             let _ = self.conn.flush();
+        }
+    }
+
+    // ── Cursor shape (`wp_cursor_shape_v1`) ──────────────────────────────────
+
+    fn set_cursor_shape(&mut self, surface: &wl_surface::WlSurface, shape: Shape) {
+        if self
+            .current_cursor_shape
+            .as_ref()
+            .is_some_and(|(s, sh)| s == surface && *sh == shape)
+        {
+            return;
+        }
+        let (Some(serial), Some(dev)) =
+            (self.pointer_enter_serial, self.cursor_shape_device.as_ref())
+        else {
+            return;
+        };
+        dev.set_shape(serial, shape);
+        self.current_cursor_shape = Some((surface.clone(), shape));
+        let _ = self.conn.flush();
+    }
+
+    fn compute_cursor_shape(&self, surface: &wl_surface::WlSurface, pos: (f64, f64)) -> Shape {
+        if let Some(ov) = &self.overlay
+            && let Some(mon_idx) = ov.monitor_index_for_surface(surface)
+        {
+            return ov.cursor_shape_at(mon_idx, pos);
+        }
+        if let Some(tb) = &self.pin_toolbar
+            && tb.wl_surface() == surface
+        {
+            if let Some(pin) = self.pins.iter().find(|p| p.id == tb.pin_id) {
+                return tb.cursor_shape_at(pin.editor.toolbar_state(), pos);
+            }
+            return Shape::Default;
+        }
+        if let Some(menu) = &self.context_menu
+            && menu.wl_surface() == surface
+        {
+            return if menu.hit_test(pos).is_some() {
+                Shape::Pointer
+            } else {
+                Shape::Default
+            };
+        }
+        if let Some(pin) = self.pins.iter().find(|p| p.matches_surface(surface)) {
+            return pin.cursor_shape_at(pos);
+        }
+        Shape::Default
+    }
+
+    fn refresh_cursor_shape_for(&mut self, surface: &wl_surface::WlSurface, pos: (f64, f64)) {
+        let shape = self.compute_cursor_shape(surface, pos);
+        self.set_cursor_shape(surface, shape);
+    }
+
+    fn refresh_cursor_at_last_pointer(&mut self) {
+        if let Some((surface, pos)) = self.last_pointer_surface.clone() {
+            self.refresh_cursor_shape_for(&surface, pos);
         }
     }
 
@@ -665,7 +751,7 @@ impl DaemonState {
                 {
                     mon.needs_redraw = true;
                     if mon.configured && !mon.frame_pending {
-                        ov.draw_monitor(idx, &mut self.text_engine, &self.qh);
+                        ov.draw_monitor(idx, &self.keymap, &mut self.text_engine, &self.qh);
                     }
                 }
             }
@@ -677,7 +763,7 @@ impl DaemonState {
                         .as_ref()
                         .is_some_and(|s| s.configured && !s.frame_pending);
                     if can_draw {
-                        pin.draw(&mut self.text_engine, &self.qh);
+                        pin.draw(&self.keymap, &mut self.text_engine, &self.qh);
                     }
                 }
             }
@@ -1103,6 +1189,7 @@ impl DaemonState {
             if ov.select_tool(tool) {
                 self.disable_ime();
             }
+            self.refresh_cursor_at_last_pointer();
             return;
         }
         if let Some(pin_id) = self.annotating_pin_id() {
@@ -1115,6 +1202,7 @@ impl DaemonState {
                 self.disable_ime();
             }
             self.sync_pin_toolbar_if_active(pin_id);
+            self.refresh_cursor_at_last_pointer();
         }
     }
 
@@ -1262,6 +1350,7 @@ impl DaemonState {
             Err(err) => eprintln!("scene: failed to open pin annotation toolbar: {err}"),
         }
         self.sync_tray();
+        self.refresh_cursor_at_last_pointer();
     }
 
     fn exit_pin_annotate(&mut self, pin_id: u64) {
@@ -1283,6 +1372,7 @@ impl DaemonState {
         {
             self.close_pin_toolbar();
         }
+        self.refresh_cursor_at_last_pointer();
     }
 
     fn sync_pin_toolbar_if_active(&mut self, pin_id: u64) {
@@ -1299,7 +1389,7 @@ impl DaemonState {
         };
         let mon_bounds = self.monitor_for_output(self.pins[pin_idx].output.as_ref());
         if let Some(tb) = &mut self.pin_toolbar {
-            tb.sync_geometry(&self.pins[pin_idx], mon_bounds);
+            tb.sync_geometry(&self.pins[pin_idx], mon_bounds, &self.compositor_state);
             let _ = self.conn.flush();
         }
     }
@@ -2196,7 +2286,7 @@ impl DaemonState {
                     && ov.monitors[idx].needs_redraw
                     && !ov.monitors[idx].frame_pending
                 {
-                    ov.draw_monitor(idx, &mut self.text_engine, &self.qh);
+                    ov.draw_monitor(idx, &self.keymap, &mut self.text_engine, &self.qh);
                     if active_text == Some(ActiveTextTarget::Overlay(idx)) {
                         drew_active_text = true;
                     }
@@ -2210,7 +2300,7 @@ impl DaemonState {
                 .as_ref()
                 .is_some_and(|s| s.configured && s.needs_redraw && !s.frame_pending);
             if should_draw {
-                pin.draw(&mut self.text_engine, &self.qh);
+                pin.draw(&self.keymap, &mut self.text_engine, &self.qh);
                 if active_text == Some(ActiveTextTarget::Pin(pin.id)) {
                     drew_active_text = true;
                 }
@@ -2224,7 +2314,7 @@ impl DaemonState {
             && let Some(pin) = self.pins.iter().find(|p| p.id == tb.pin_id)
         {
             let tb_state = pin.editor.toolbar_state();
-            tb.draw(tb_state, &mut self.text_engine, &self.qh);
+            tb.draw(tb_state, &self.keymap, &mut self.text_engine, &self.qh);
         }
 
         if let Some(menu) = &mut self.context_menu
@@ -2455,7 +2545,7 @@ impl CompositorHandler for DaemonState {
         {
             ov.monitors[idx].frame_pending = false;
             if ov.monitors[idx].configured && ov.monitors[idx].needs_redraw {
-                ov.draw_monitor(idx, &mut self.text_engine, &self.qh);
+                ov.draw_monitor(idx, &self.keymap, &mut self.text_engine, &self.qh);
             }
             return;
         }
@@ -2464,7 +2554,7 @@ impl CompositorHandler for DaemonState {
                 if let Some(surf) = &mut pin.surface {
                     surf.frame_pending = false;
                     if surf.configured && surf.needs_redraw {
-                        pin.draw(&mut self.text_engine, &self.qh);
+                        pin.draw(&self.keymap, &mut self.text_engine, &self.qh);
                     }
                 }
                 return;
@@ -2479,7 +2569,7 @@ impl CompositorHandler for DaemonState {
                 && let Some(pin) = self.pins.iter().find(|p| p.id == tb.pin_id)
             {
                 let st = pin.editor.toolbar_state();
-                tb.draw(st, &mut self.text_engine, &self.qh);
+                tb.draw(st, &self.keymap, &mut self.text_engine, &self.qh);
             }
             return;
         }
@@ -2616,7 +2706,7 @@ impl LayerShellHandler for DaemonState {
             mon.configured = true;
             mon.needs_redraw = true;
             if !mon.frame_pending {
-                ov.draw_monitor(idx, &mut self.text_engine, &self.qh);
+                ov.draw_monitor(idx, &self.keymap, &mut self.text_engine, &self.qh);
             }
             return;
         }
@@ -2625,13 +2715,17 @@ impl LayerShellHandler for DaemonState {
         if let Some(tb) = &mut self.pin_toolbar
             && tb.wl_surface() == surface
         {
+            let first_configure = !tb.configured;
             tb.configured = true;
             tb.needs_redraw = true;
-            if !tb.frame_pending
-                && let Some(pin) = self.pins.iter().find(|p| p.id == tb.pin_id)
-            {
+            if let Some(pin) = self.pins.iter().find(|p| p.id == tb.pin_id) {
                 let st = pin.editor.toolbar_state();
-                tb.draw(st, &mut self.text_engine, &self.qh);
+                if first_configure {
+                    tb.apply_input_region(st, &self.compositor_state);
+                }
+                if !tb.frame_pending {
+                    tb.draw(st, &self.keymap, &mut self.text_engine, &self.qh);
+                }
             }
             return;
         }
@@ -2662,7 +2756,7 @@ impl LayerShellHandler for DaemonState {
                 }
                 let can_draw = pin.surface.as_ref().is_some_and(|s| !s.frame_pending);
                 if can_draw {
-                    pin.draw(&mut self.text_engine, &self.qh);
+                    pin.draw(&self.keymap, &mut self.text_engine, &self.qh);
                 }
                 if self.pending_close_overlay_on_pin == Some(pin.id) {
                     handoff_done = true;
@@ -2728,6 +2822,9 @@ impl SeatHandler for DaemonState {
                     {
                         self.relative_pointer = Some(mgr.get_relative_pointer(&pointer, qh, ()));
                     }
+                    if let Some(mgr) = self.cursor_shape_mgr.as_ref().and_then(|g| g.get().ok()) {
+                        self.cursor_shape_device = Some(mgr.get_pointer(&pointer, qh, ()));
+                    }
                     self.pointer = Some(pointer);
                 }
                 Err(err) => eprintln!("scene: failed to create wl_pointer: {err}"),
@@ -2754,6 +2851,12 @@ impl SeatHandler for DaemonState {
             kbd.release();
         }
         if capability == Capability::Pointer {
+            if let Some(csd) = self.cursor_shape_device.take() {
+                csd.destroy();
+            }
+            self.pointer_enter_serial = None;
+            self.current_cursor_shape = None;
+            self.last_pointer_surface = None;
             if let Some(rp) = self.relative_pointer.take() {
                 rp.destroy();
             }
@@ -2880,6 +2983,36 @@ impl PointerHandler for DaemonState {
 
         for event in events {
             let surface = &event.surface;
+            let is_leave = matches!(event.kind, PointerEventKind::Leave { .. });
+
+            match event.kind {
+                PointerEventKind::Enter { serial, .. } => {
+                    self.pointer_enter_serial = Some(serial);
+                    // Force a fresh `set_shape` so we never inherit the previous client's cursor.
+                    self.current_cursor_shape = None;
+                    self.last_pointer_surface = Some((surface.clone(), event.position));
+                }
+                PointerEventKind::Motion { .. } => {
+                    self.last_pointer_surface = Some((surface.clone(), event.position));
+                }
+                PointerEventKind::Leave { .. } => {
+                    if self
+                        .current_cursor_shape
+                        .as_ref()
+                        .is_some_and(|(s, _)| s == surface)
+                    {
+                        self.current_cursor_shape = None;
+                    }
+                    if self
+                        .last_pointer_surface
+                        .as_ref()
+                        .is_some_and(|(s, _)| s == surface)
+                    {
+                        self.last_pointer_surface = None;
+                    }
+                }
+                _ => {}
+            }
 
             // 1. Capture overlay / standalone annotate pointer handling.
             if let Some(mon_idx) = self
@@ -2930,6 +3063,9 @@ impl PointerHandler for DaemonState {
                     }
                     _ => {}
                 }
+                if !is_leave {
+                    self.refresh_cursor_shape_for(surface, event.position);
+                }
                 continue;
             }
 
@@ -2976,6 +3112,9 @@ impl PointerHandler for DaemonState {
                     }
                     _ => {}
                 }
+                if !is_leave {
+                    self.refresh_cursor_shape_for(surface, event.position);
+                }
                 continue;
             }
 
@@ -3019,6 +3158,9 @@ impl PointerHandler for DaemonState {
                         self.close_context_menu();
                     }
                     _ => {}
+                }
+                if !is_leave {
+                    self.refresh_cursor_shape_for(surface, event.position);
                 }
                 continue;
             }
@@ -3114,6 +3256,9 @@ impl PointerHandler for DaemonState {
                         }
                         _ => {}
                     }
+                    if !is_leave {
+                        self.refresh_cursor_shape_for(surface, event.position);
+                    }
                     continue;
                 }
 
@@ -3162,6 +3307,7 @@ impl PointerHandler for DaemonState {
                         }
                         if self.pins[pin_idx].register_left_click(event.position) {
                             self.pins[pin_idx].toggle_collapse(&self.compositor_state);
+                            self.refresh_cursor_shape_for(surface, event.position);
                             continue;
                         }
                         self.pins[pin_idx].start_drag(event.position);
@@ -3177,6 +3323,7 @@ impl PointerHandler for DaemonState {
                     PointerEventKind::Press { button, .. } if button == BTN_MIDDLE => {
                         self.close_context_menu();
                         self.remove_pin(pin_id);
+                        continue;
                     }
                     PointerEventKind::Press { button, .. } if button == BTN_RIGHT => {
                         self.focused_pin_id = Some(pin_id);
@@ -3196,6 +3343,9 @@ impl PointerHandler for DaemonState {
                         }
                     }
                     _ => {}
+                }
+                if !is_leave {
+                    self.refresh_cursor_shape_for(surface, event.position);
                 }
             }
         }
@@ -3561,6 +3711,18 @@ impl Dispatch<wl_callback::WlCallback, DragSyncCallback> for DaemonState {
     }
 }
 
+impl Dispatch<WpCursorShapeDeviceV1, ()> for DaemonState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpCursorShapeDeviceV1,
+        _event: wp_cursor_shape_device_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 impl Dispatch<WpViewport, ()> for DaemonState {
     fn event(
         _state: &mut Self,
@@ -3655,6 +3817,7 @@ delegate_registry!(DaemonState);
 delegate_simple!(DaemonState, WpViewporter, 1);
 delegate_simple!(DaemonState, WpFractionalScaleManagerV1, 1);
 delegate_simple!(DaemonState, ZwpRelativePointerManagerV1, 1);
+delegate_simple!(DaemonState, WpCursorShapeManagerV1, 1);
 delegate_simple!(DaemonState, ZwpTextInputManagerV3, 2);
 
 impl ProvidesRegistryState for DaemonState {

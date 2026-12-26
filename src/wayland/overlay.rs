@@ -18,6 +18,7 @@ use wayland_client::{
     protocol::{wl_output, wl_shm, wl_surface},
 };
 use wayland_protocols::wp::{
+    cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape,
     fractional_scale::v1::client::{
         wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
         wp_fractional_scale_v1::WpFractionalScaleV1,
@@ -26,7 +27,7 @@ use wayland_protocols::wp::{
 };
 
 use crate::{
-    action::Action,
+    action::{Action, Keymap},
     annotate::{AnnotationDoc, AnnotationTool, PreviewViewport},
     geometry::{
         RectI, SelectionHandle, apply_selection_handle, hit_test_selection, normalize_rect,
@@ -41,7 +42,9 @@ use crate::{
 use super::{
     DaemonState, ScaleTarget,
     editor::{CanvasEditor, EditorPointerEvent},
-    toolbar::{ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode},
+    toolbar::{
+        ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode, cursor_shape_for_toolbar_hit,
+    },
 };
 
 const HANDLE_HIT_RADIUS: f64 = 9.0;
@@ -979,9 +982,109 @@ impl CaptureOverlay {
         self.cached_crop.as_ref().map(|(_, _, img)| img.clone())
     }
 
+    /// Determine the exact Wayland cursor [`Shape`] for `(monitor_idx, pos)`.
+    pub fn cursor_shape_at(&self, monitor_idx: usize, pos: (f64, f64)) -> Shape {
+        match self.phase {
+            OverlayPhase::HoverSnap { .. } | OverlayPhase::DraggingNew { .. } => Shape::Crosshair,
+            OverlayPhase::Adjusting { handle, .. } => handle_cursor_shape(handle, true),
+            OverlayPhase::Selected {
+                monitor_idx: sel_mon,
+                rect,
+            } => {
+                if sel_mon != monitor_idx {
+                    return Shape::Default;
+                }
+                if self.editor.is_dragging() {
+                    return if self.editor.is_moving_item() {
+                        Shape::Grabbing
+                    } else {
+                        Shape::Crosshair
+                    };
+                }
+
+                let layout = self.toolbar_layout(monitor_idx, rect);
+                if let Some(hit) = layout.hit_test(pos.0, pos.1) {
+                    return cursor_shape_for_toolbar_hit(
+                        hit,
+                        self.editor.doc.can_undo(),
+                        self.editor.doc.can_redo(),
+                    );
+                }
+                if layout.contains_any_capsule(pos.0, pos.1) {
+                    return Shape::Default;
+                }
+
+                if self.editor.is_text_editing() {
+                    return Shape::Text;
+                }
+
+                let ix = pos.0.round() as i32;
+                let iy = pos.1.round() as i32;
+                let inside = rect.contains(ix, iy);
+                let cx = pos.0 as f32 - rect.x as f32;
+                let cy = pos.1 as f32 - rect.y as f32;
+
+                match self.editor.active_tool {
+                    None => {
+                        if let Some(handle) =
+                            hit_test_selection(rect, pos.0, pos.1, HANDLE_HIT_RADIUS)
+                        {
+                            handle_cursor_shape(handle, false)
+                        } else {
+                            Shape::Default
+                        }
+                    }
+                    Some(AnnotationTool::Text) => {
+                        if inside || self.standalone {
+                            Shape::Text
+                        } else {
+                            Shape::Default
+                        }
+                    }
+                    Some(AnnotationTool::Select) => {
+                        if self.editor.doc.hit_test(cx, cy, 8.0).is_some() {
+                            return Shape::Grab;
+                        }
+                        if !self.standalone
+                            && let Some(handle) =
+                                hit_test_selection(rect, pos.0, pos.1, HANDLE_HIT_RADIUS)
+                            && handle != SelectionHandle::Move
+                        {
+                            return handle_cursor_shape(handle, false);
+                        }
+                        Shape::Default
+                    }
+                    Some(AnnotationTool::Loupe) => {
+                        if let Some((idx, Some(_))) = self.editor.doc.hit_test(cx, cy, 8.0)
+                            && matches!(
+                                self.editor.doc.get(idx).map(|a| &a.kind),
+                                Some(crate::annotate::AnnotationKind::Loupe { .. })
+                            )
+                        {
+                            return Shape::Grab;
+                        }
+                        if inside || self.standalone {
+                            Shape::Crosshair
+                        } else {
+                            Shape::Default
+                        }
+                    }
+                    Some(_) => {
+                        if inside || self.standalone {
+                            Shape::Crosshair
+                        } else {
+                            Shape::Default
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn draw_monitor(
         &mut self,
         monitor_idx: usize,
+        keymap: &Keymap,
         text: &mut TextEngine,
         qh: &QueueHandle<DaemonState>,
     ) {
@@ -1234,12 +1337,22 @@ impl CaptureOverlay {
             );
         }
 
-        // 3. Shared dual-capsule annotation & action toolbar in Selected state.
+        // 3. Shared dual-capsule annotation & action toolbar in Selected state + hover tooltip.
         let cursor_on_toolbar = toolbar_layout
             .as_ref()
             .is_some_and(|l| l.contains_any_capsule(cursor_pos.0, cursor_pos.1));
         if let Some(toolbar) = toolbar_layout.as_ref() {
             toolbar.draw(pixmap, toolbar_state, hovered_toolbar, text, scale_f);
+            toolbar.draw_hover_tooltip(
+                pixmap,
+                hovered_toolbar,
+                ToolbarMode::Overlay,
+                keymap,
+                mon.logical_w as f32,
+                mon.logical_h as f32,
+                text,
+                scale_f,
+            );
         }
 
         // 4. 8x physical-pixel magnifier card near cursor (hidden during annotation or toolbar hover).
@@ -1370,6 +1483,23 @@ fn copy_rect_from_base(
     }
 }
 
+/// Map a selection resize/move handle to its exact Wayland [`Shape`].
+pub fn handle_cursor_shape(handle: SelectionHandle, dragging: bool) -> Shape {
+    match handle {
+        SelectionHandle::TopLeft | SelectionHandle::BottomRight => Shape::NwseResize,
+        SelectionHandle::TopRight | SelectionHandle::BottomLeft => Shape::NeswResize,
+        SelectionHandle::Top | SelectionHandle::Bottom => Shape::NsResize,
+        SelectionHandle::Left | SelectionHandle::Right => Shape::EwResize,
+        SelectionHandle::Move => {
+            if dragging {
+                Shape::Grabbing
+            } else {
+                Shape::Move
+            }
+        }
+    }
+}
+
 fn draw_cursor_crosshair(pixmap: &mut Pixmap, cx: f32, cy: f32, scale: f32) {
     let xf = Transform::from_scale(scale, scale);
     let mut pb = PathBuilder::new();
@@ -1403,5 +1533,54 @@ fn draw_cursor_crosshair(pixmap: &mut Pixmap, cx: f32, cy: f32, scale: f32) {
             ..Stroke::default()
         };
         pixmap.stroke_path(&path, &light, &st_light, xf, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_handle_cursor_shapes_map_all_directions() {
+        assert_eq!(
+            handle_cursor_shape(SelectionHandle::TopLeft, false),
+            Shape::NwseResize
+        );
+        assert_eq!(
+            handle_cursor_shape(SelectionHandle::BottomRight, true),
+            Shape::NwseResize
+        );
+        assert_eq!(
+            handle_cursor_shape(SelectionHandle::TopRight, false),
+            Shape::NeswResize
+        );
+        assert_eq!(
+            handle_cursor_shape(SelectionHandle::BottomLeft, true),
+            Shape::NeswResize
+        );
+        assert_eq!(
+            handle_cursor_shape(SelectionHandle::Top, false),
+            Shape::NsResize
+        );
+        assert_eq!(
+            handle_cursor_shape(SelectionHandle::Bottom, true),
+            Shape::NsResize
+        );
+        assert_eq!(
+            handle_cursor_shape(SelectionHandle::Left, false),
+            Shape::EwResize
+        );
+        assert_eq!(
+            handle_cursor_shape(SelectionHandle::Right, true),
+            Shape::EwResize
+        );
+        assert_eq!(
+            handle_cursor_shape(SelectionHandle::Move, false),
+            Shape::Move
+        );
+        assert_eq!(
+            handle_cursor_shape(SelectionHandle::Move, true),
+            Shape::Grabbing
+        );
     }
 }

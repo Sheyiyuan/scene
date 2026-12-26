@@ -410,6 +410,11 @@ impl CanvasEditor {
         self.drag.is_some()
     }
 
+    /// Return `true` when actively translating an existing annotation or Loupe handle.
+    pub fn is_moving_item(&self) -> bool {
+        matches!(self.drag, Some(EditorDrag::MoveItem { .. }))
+    }
+
     pub fn toolbar_state(&self) -> ToolbarState {
         let selected_item = self.selected_item.and_then(|idx| self.doc.get(idx));
         let selected_item_is_loupe = matches!(

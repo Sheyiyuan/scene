@@ -17,6 +17,7 @@ use wayland_client::{
     protocol::{wl_output, wl_shm, wl_surface},
 };
 use wayland_protocols::wp::{
+    cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape,
     fractional_scale::v1::client::{
         wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
         wp_fractional_scale_v1::WpFractionalScaleV1,
@@ -40,7 +41,10 @@ use crate::{
 use super::{
     DaemonState, ScaleTarget,
     editor::CanvasEditor,
-    toolbar::{ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState},
+    toolbar::{
+        ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState, cursor_shape_for_toolbar_hit,
+        draw_tooltip,
+    },
 };
 
 /// Logical shadow padding on each side of a [`PinWindow`] surface.
@@ -58,6 +62,9 @@ const MENU_PAD_X: f32 = 6.0;
 const MENU_SEP_H: f32 = 9.0;
 
 const PIN_TOOLBAR_PAD: u32 = 16;
+/// Extra transparent headroom above the detached pin toolbar so hover tooltips never clip
+/// (excluded from `wl_region` so pointer events pass straight through to the pin above).
+const PIN_TOOLBAR_TOP_EXTRA: u32 = 36;
 
 /// Live Wayland surface state attached to a visible [`PinWindow`].
 pub struct PinSurface {
@@ -464,7 +471,57 @@ impl PinWindow {
         }
     }
 
-    pub fn draw(&mut self, text: &mut TextEngine, qh: &QueueHandle<DaemonState>) {
+    /// Determine the exact Wayland cursor [`Shape`] when the pointer is at `pos` on this pin.
+    pub fn cursor_shape_at(&self, pos: (f64, f64)) -> Shape {
+        if self.dragging {
+            return Shape::Grabbing;
+        }
+        if self.annotating {
+            if self.editor.is_dragging() {
+                return if self.editor.is_moving_item() {
+                    Shape::Grabbing
+                } else {
+                    Shape::Crosshair
+                };
+            }
+            if self.editor.is_text_editing() {
+                return Shape::Text;
+            }
+            let (cx, cy) = self.surface_to_canvas(pos);
+            return match self.editor.active_tool {
+                Some(AnnotationTool::Text) => Shape::Text,
+                Some(AnnotationTool::Select) => {
+                    if self.editor.doc.hit_test(cx, cy, 8.0).is_some() {
+                        Shape::Grab
+                    } else {
+                        Shape::Default
+                    }
+                }
+                Some(AnnotationTool::Loupe) => {
+                    if let Some((idx, Some(_))) = self.editor.doc.hit_test(cx, cy, 8.0)
+                        && matches!(
+                            self.editor.doc.get(idx).map(|a| &a.kind),
+                            Some(crate::annotate::AnnotationKind::Loupe { .. })
+                        )
+                    {
+                        Shape::Grab
+                    } else {
+                        Shape::Crosshair
+                    }
+                }
+                Some(_) => Shape::Crosshair,
+                None => Shape::Default,
+            };
+        }
+
+        if self.hit_close_badge(pos) {
+            Shape::Pointer
+        } else {
+            Shape::Grab
+        }
+    }
+
+    pub fn draw(&mut self, keymap: &Keymap, text: &mut TextEngine, qh: &QueueHandle<DaemonState>) {
         let Some(surf) = self.surface.as_mut() else {
             return;
         };
@@ -701,14 +758,25 @@ impl PinWindow {
 
         // 4. Hover controls: top-left close badge + top-right zoom badge pill (hidden while annotating).
         if self.hovered && !self.transform.ghost && !self.annotating {
-            theme::draw_close_badge(
-                pixmap,
-                pad + CLOSE_BADGE_OFFSET as f32,
-                pad + CLOSE_BADGE_OFFSET as f32,
-                9.5,
-                self.close_hovered,
-                scale_f,
-            );
+            let badge_cx = pad + CLOSE_BADGE_OFFSET as f32;
+            let badge_cy = pad + CLOSE_BADGE_OFFSET as f32;
+            theme::draw_close_badge(pixmap, badge_cx, badge_cy, 9.5, self.close_hovered, scale_f);
+
+            if self.close_hovered && cw >= 110 && ch >= 44 {
+                let sc = keymap.display_shortcut(Action::PinClose);
+                // Place cleanly beside the close badge inside the pin card.
+                let tip_anchor = (badge_cx + 16.0, badge_cy + 21.0, 56.0, 1.0);
+                draw_tooltip(
+                    pixmap,
+                    tip_anchor,
+                    sw as f32,
+                    sh as f32,
+                    "关闭",
+                    sc.as_deref(),
+                    text,
+                    scale_f,
+                );
+            }
 
             if cw >= 92 && ch >= 40 {
                 let badge = if self.transform.collapsed {
@@ -821,8 +889,12 @@ impl PinToolbarSurface {
         qh: &QueueHandle<DaemonState>,
     ) -> Result<Self, String> {
         let state = pin.editor.toolbar_state();
-        let (surface_w, surface_h) =
-            ToolbarLayout::standalone_surface_size(ToolbarMode::Pin, state, PIN_TOOLBAR_PAD);
+        let (surface_w, surface_h) = ToolbarLayout::standalone_surface_size_with_top_pad(
+            ToolbarMode::Pin,
+            state,
+            PIN_TOOLBAR_PAD,
+            PIN_TOOLBAR_TOP_EXTRA,
+        );
         let (margin_x, margin_y, attr_above) =
             compute_pin_toolbar_position(pin, surface_w, surface_h, monitor_bounds);
 
@@ -845,7 +917,6 @@ impl PinToolbarSurface {
         layer.set_size(surface_w, surface_h);
         // Never steal keyboard or IME focus from the PinWindow.
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        layer.commit();
 
         let init_bytes = ((surface_w as usize) * (surface_h as usize) * 4 * 4).max(256 * 1024);
         let pool = SlotPool::new(init_bytes, shm)
@@ -853,7 +924,7 @@ impl PinToolbarSurface {
 
         let initial_scale = pin.surface.as_ref().and_then(|s| s.fractional_scale);
 
-        Ok(Self {
+        let toolbar = Self {
             id: toolbar_id,
             pin_id: pin.id,
             layer,
@@ -870,7 +941,10 @@ impl PinToolbarSurface {
             configured: false,
             needs_redraw: true,
             frame_pending: false,
-        })
+        };
+        toolbar.apply_input_region(state, compositor);
+        toolbar.layer.commit();
+        Ok(toolbar)
     }
 
     pub fn wl_surface(&self) -> &wl_surface::WlSurface {
@@ -895,11 +969,47 @@ impl PinToolbarSurface {
         f64::from(self.integer_scale.max(1))
     }
 
+    /// Restrict pointer input strictly to the visible main/attribute capsules so the transparent
+    /// 36px top tooltip headroom and outer shadow margins stay completely click-through.
+    pub fn apply_input_region(&self, state: ToolbarState, compositor: &CompositorState) {
+        let Ok(region) = Region::new(compositor) else {
+            return;
+        };
+        let layout = self.layout(state);
+        let (mx, my, mw, mh) = layout.main_rect;
+        region.add(
+            mx.floor() as i32,
+            my.floor() as i32,
+            mw.ceil() as i32,
+            mh.ceil() as i32,
+        );
+        if let Some((ax, ay, aw, ah)) = layout.attr_rect {
+            region.add(
+                ax.floor() as i32,
+                ay.floor() as i32,
+                aw.ceil() as i32,
+                ah.ceil() as i32,
+            );
+        }
+        self.layer
+            .wl_surface()
+            .set_input_region(Some(region.wl_region()));
+    }
+
     /// Update floating toolbar size & screen position when pin moves/zooms or attribute bar toggles.
-    pub fn sync_geometry(&mut self, pin: &PinWindow, monitor_bounds: Option<MonitorRect>) {
+    pub fn sync_geometry(
+        &mut self,
+        pin: &PinWindow,
+        monitor_bounds: Option<MonitorRect>,
+        compositor: &CompositorState,
+    ) {
         let state = pin.editor.toolbar_state();
-        let (new_w, new_h) =
-            ToolbarLayout::standalone_surface_size(ToolbarMode::Pin, state, PIN_TOOLBAR_PAD);
+        let (new_w, new_h) = ToolbarLayout::standalone_surface_size_with_top_pad(
+            ToolbarMode::Pin,
+            state,
+            PIN_TOOLBAR_PAD,
+            PIN_TOOLBAR_TOP_EXTRA,
+        );
         let (mx, my, attr_above) = compute_pin_toolbar_position(pin, new_w, new_h, monitor_bounds);
 
         let size_changed = new_w != self.surface_w || new_h != self.surface_h;
@@ -910,13 +1020,15 @@ impl PinToolbarSurface {
         if size_changed {
             self.layer.set_size(new_w, new_h);
         }
+        self.apply_input_region(state, compositor);
         self.needs_redraw = true;
         self.layer.commit();
     }
 
     pub fn layout(&self, state: ToolbarState) -> ToolbarLayout {
-        ToolbarLayout::compute_standalone(
+        ToolbarLayout::compute_standalone_with_top_pad(
             PIN_TOOLBAR_PAD as f32,
+            (PIN_TOOLBAR_PAD + PIN_TOOLBAR_TOP_EXTRA) as f32,
             ToolbarMode::Pin,
             state,
             self.attr_above,
@@ -927,9 +1039,18 @@ impl PinToolbarSurface {
         self.layout(state).hit_test(pos.0, pos.1)
     }
 
+    pub fn cursor_shape_at(&self, state: ToolbarState, pos: (f64, f64)) -> Shape {
+        if let Some(hit) = self.hit_test(state, pos) {
+            cursor_shape_for_toolbar_hit(hit, state.can_undo, state.can_redo)
+        } else {
+            Shape::Default
+        }
+    }
+
     pub fn draw(
         &mut self,
         state: ToolbarState,
+        keymap: &Keymap,
         text: &mut TextEngine,
         qh: &QueueHandle<DaemonState>,
     ) {
@@ -959,6 +1080,16 @@ impl PinToolbarSurface {
         pixmap.fill(Color::TRANSPARENT);
 
         layout.draw(pixmap, state, hovered, text, scale_f);
+        layout.draw_hover_tooltip(
+            pixmap,
+            hovered,
+            ToolbarMode::Pin,
+            keymap,
+            self.surface_w as f32,
+            self.surface_h as f32,
+            text,
+            scale_f,
+        );
 
         let stride = (phys_w * 4) as i32;
         let Ok((buffer, canvas)) = self.pool.create_buffer(
@@ -997,8 +1128,9 @@ fn compute_pin_toolbar_position(
     monitor_bounds: Option<MonitorRect>,
 ) -> (i32, i32, bool) {
     let pad = PIN_TOOLBAR_PAD as i32;
+    let top_pad = (PIN_TOOLBAR_PAD + PIN_TOOLBAR_TOP_EXTRA) as i32;
     let bar_w = surface_w as i32 - pad * 2;
-    let bar_h = surface_h as i32 - pad * 2;
+    let bar_h = surface_h as i32 - pad - top_pad;
 
     let (cw, ch) = pin.transform.content_size();
     let pin_left = pin.transform.margin_x.round() as i32 + pin.transform.shadow_pad;
@@ -1025,7 +1157,7 @@ fn compute_pin_toolbar_position(
         }
     }
 
-    (bar_x - pad, bar_y - pad, attr_above)
+    (bar_x - pad, bar_y - top_pad, attr_above)
 }
 
 /// Single entry in the pin right-click [`ContextMenu`].
