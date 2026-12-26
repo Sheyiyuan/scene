@@ -381,6 +381,7 @@ pub struct CanvasEditor {
     pub picker_hsv: (f32, f32, f32),
     pub toolbar_drag: Option<ToolbarDrag>,
     toolbar_drag_snapshot_pushed: bool,
+    last_shift: bool,
     allow_none_tool: bool,
     drag: Option<EditorDrag>,
     last_click: Option<(Instant, f32, f32)>,
@@ -406,6 +407,7 @@ impl CanvasEditor {
             picker_hsv,
             toolbar_drag: None,
             toolbar_drag_snapshot_pushed: false,
+            last_shift: false,
             allow_none_tool,
             drag: None,
             last_click: None,
@@ -1070,8 +1072,35 @@ impl CanvasEditor {
         }
     }
 
+    /// React immediately when the user presses or releases `Shift` mid-drag, snapping/unsnapping
+    /// squares, circles, 45° arrows, and Loupe resize handles without waiting for pointer movement.
+    pub fn update_shift_modifier(&mut self, shift: bool) -> bool {
+        if self.last_shift == shift {
+            return false;
+        }
+        self.last_shift = shift;
+        let Some(drag) = self.drag.clone() else {
+            return false;
+        };
+        match drag {
+            EditorDrag::DrawShape { cur_x, cur_y, .. } => self.on_motion(cur_x, cur_y, shift),
+            EditorDrag::MoveItem {
+                idx,
+                loupe_part: Some(LoupePart::ResizeHandle),
+                last_x,
+                last_y,
+                ..
+            } => {
+                self.doc.resize_loupe(idx, last_x, last_y, shift);
+                true
+            }
+            EditorDrag::MoveItem { .. } => false,
+        }
+    }
+
     /// Update an active shape drag or item translation. Returns `true` if visuals changed.
-    pub fn on_motion(&mut self, cx: f32, cy: f32) -> bool {
+    pub fn on_motion(&mut self, cx: f32, cy: f32, shift: bool) -> bool {
+        self.last_shift = shift;
         let Some(drag) = &mut self.drag else {
             return false;
         };
@@ -1091,23 +1120,14 @@ impl CanvasEditor {
                 *cur_y = cy;
 
                 if tool == AnnotationTool::Loupe {
-                    let dx = (cx - sx).abs();
-                    let dy = (cy - sy).abs();
-                    if dx.max(dy) < 1.0 {
+                    let (dw, dh) = constrain_box_delta(cx - sx, cy - sy, shift);
+                    if dw.abs().max(dh.abs()) < 1.0 {
                         return false;
                     }
-                    let scx = (sx + cx) * 0.5;
-                    let scy = (sy + cy) * 0.5;
-                    let (srx, sry) = match self.style.loupe_shape {
-                        LoupeShape::Circle => {
-                            let r = (dx.max(dy) * 0.5).clamp(2.0, LOUPE_SRC_MAX_HALF);
-                            (r, r)
-                        }
-                        LoupeShape::RoundedRect => (
-                            (dx * 0.5).clamp(2.0, LOUPE_SRC_MAX_HALF),
-                            (dy * 0.5).clamp(2.0, LOUPE_SRC_MAX_HALF),
-                        ),
-                    };
+                    let scx = sx + dw * 0.5;
+                    let scy = sy + dh * 0.5;
+                    let srx = (dw.abs() * 0.5).clamp(2.0, LOUPE_SRC_MAX_HALF);
+                    let sry = (dh.abs() * 0.5).clamp(2.0, LOUPE_SRC_MAX_HALF);
                     self.draft = Some(Annotation {
                         id: 0,
                         style: self.style,
@@ -1132,16 +1152,18 @@ impl CanvasEditor {
                     (AnnotationKind::Rect { x, y, w, h }, _)
                     | (AnnotationKind::Ellipse { x, y, w, h }, _)
                     | (AnnotationKind::Mosaic { x, y, w, h, .. }, _) => {
+                        let (dw, dh) = constrain_box_delta(cx - sx, cy - sy, shift);
                         *x = sx;
                         *y = sy;
-                        *w = cx - sx;
-                        *h = cy - sy;
+                        *w = dw;
+                        *h = dh;
                     }
                     (AnnotationKind::Arrow { x0, y0, x1, y1 }, _) => {
+                        let (ex, ey) = constrain_arrow_end(sx, sy, cx, cy, shift);
                         *x0 = sx;
                         *y0 = sy;
-                        *x1 = cx;
-                        *y1 = cy;
+                        *x1 = ex;
+                        *y1 = ey;
                     }
                     (AnnotationKind::Freehand { points }, _)
                     | (AnnotationKind::Highlighter { points }, _) => {
@@ -1177,7 +1199,7 @@ impl CanvasEditor {
                 *last_x = cx;
                 *last_y = cy;
                 if part_copy == Some(LoupePart::ResizeHandle) {
-                    self.doc.resize_loupe(idx_copy, cx, cy);
+                    self.doc.resize_loupe(idx_copy, cx, cy, shift);
                 } else {
                     self.doc.translate(idx_copy, dx, dy, part_copy);
                 }
@@ -1205,7 +1227,7 @@ impl CanvasEditor {
                 let shape = self.style.loupe_shape;
                 let kind = if diag < LOUPE_CLICK_DRAG_THRESHOLD {
                     let (srx, sry) = match shape {
-                        LoupeShape::Circle => {
+                        LoupeShape::Ellipse => {
                             (DEFAULT_LOUPE_CIRCLE_SRC_R, DEFAULT_LOUPE_CIRCLE_SRC_R)
                         }
                         LoupeShape::RoundedRect => {
@@ -1221,21 +1243,12 @@ impl CanvasEditor {
                         self.style.loupe_zoom,
                     )
                 } else {
-                    let scx = (start_x + cur_x) * 0.5;
-                    let scy = (start_y + cur_y) * 0.5;
-                    let dx = (cur_x - start_x).abs();
-                    let dy = (cur_y - start_y).abs();
-                    let (srx, sry) = match shape {
-                        LoupeShape::Circle => {
-                            let r =
-                                (dx.max(dy) * 0.5).clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
-                            (r, r)
-                        }
-                        LoupeShape::RoundedRect => (
-                            (dx * 0.5).clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF),
-                            (dy * 0.5).clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF),
-                        ),
-                    };
+                    let (dw, dh) =
+                        constrain_box_delta(cur_x - start_x, cur_y - start_y, self.last_shift);
+                    let scx = start_x + dw * 0.5;
+                    let scy = start_y + dh * 0.5;
+                    let srx = (dw.abs() * 0.5).clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
+                    let sry = (dh.abs() * 0.5).clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
                     AnnotationKind::loupe_in_place_shaped(
                         shape,
                         scx,
@@ -1374,6 +1387,34 @@ impl CanvasEditor {
     }
 }
 
+#[inline]
+fn constrain_box_delta(dx: f32, dy: f32, shift: bool) -> (f32, f32) {
+    if !shift {
+        return (dx, dy);
+    }
+    let side = dx.abs().max(dy.abs());
+    (
+        if dx < 0.0 { -side } else { side },
+        if dy < 0.0 { -side } else { side },
+    )
+}
+
+#[inline]
+fn constrain_arrow_end(sx: f32, sy: f32, cx: f32, cy: f32, shift: bool) -> (f32, f32) {
+    if !shift {
+        return (cx, cy);
+    }
+    let dx = cx - sx;
+    let dy = cy - sy;
+    let len = dx.hypot(dy);
+    if len < 1e-3 {
+        return (cx, cy);
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let angle = (dy.atan2(dx) / step).round() * step;
+    (sx + len * angle.cos(), sy + len * angle.sin())
+}
+
 fn annotation_tool_for_kind(kind: &AnnotationKind) -> AnnotationTool {
     match kind {
         AnnotationKind::Rect { .. } => AnnotationTool::Rect,
@@ -1426,7 +1467,7 @@ mod tests {
             ed.on_press(100.0, 100.0, 400.0, 300.0),
             EditorPointerEvent::Handled
         );
-        assert!(ed.on_motion(220.0, 140.0));
+        assert!(ed.on_motion(220.0, 140.0, false));
         assert!(ed.on_release());
 
         let AnnotationKind::Loupe {
@@ -1546,7 +1587,7 @@ mod tests {
 
         // 2. Dragging across (100,80)..(180,140) defines the exact SOURCE region:
         //    src_cx=140, src_cy=110, src_rx=40, src_ry=30 -> at 2.5x, view=(100, 75)!
-        assert!(ed.on_motion(180.0, 140.0));
+        assert!(ed.on_motion(180.0, 140.0, false));
         assert!(matches!(
             ed.draft.as_ref().map(|a| &a.kind),
             Some(AnnotationKind::Loupe {
@@ -1606,7 +1647,7 @@ mod tests {
             EditorPointerEvent::Handled
         );
         assert!(ed.is_resizing_loupe());
-        assert!(ed.on_motion(740.0, 510.0));
+        assert!(ed.on_motion(740.0, 510.0, false));
         assert!(ed.on_release());
         assert!(!ed.is_resizing_loupe());
 
@@ -1647,7 +1688,7 @@ mod tests {
 
         let mut ed = CanvasEditor::new(false, Some(AnnotationTool::Rect));
         ed.on_press(20.0, 20.0, 400.0, 300.0);
-        ed.on_motion(120.0, 90.0);
+        ed.on_motion(120.0, 90.0, false);
         ed.on_release();
         assert_eq!(ed.doc.len(), 1);
         assert_eq!(ed.doc.get(0).unwrap().style.fill_color[3], 0);
@@ -1689,5 +1730,73 @@ mod tests {
         // Single undo restores stroke_width from before the entire slider drag.
         assert!(ed.undo());
         assert!((ed.doc.get(0).unwrap().style.stroke_width - 3.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn shift_constrains_square_circle_45deg_arrow_and_loupe_resize() {
+        // 1. Shift constrains Rect to exact square (even when toggling Shift mid-drag!).
+        let mut ed = CanvasEditor::new(false, Some(AnnotationTool::Rect));
+        ed.on_press(10.0, 20.0, 500.0, 500.0);
+        ed.on_motion(110.0, 60.0, false);
+        assert!(ed.update_shift_modifier(true));
+        ed.on_release();
+        match ed.doc.get(0).unwrap().kind {
+            AnnotationKind::Rect { w, h, .. } => {
+                assert!((w - 100.0).abs() < 0.1);
+                assert!((h - 100.0).abs() < 0.1);
+            }
+            _ => panic!("expected rect"),
+        }
+
+        // 2. Shift snaps Arrow to 45° multiples while preserving length.
+        ed.select_tool(AnnotationTool::Arrow, false);
+        ed.on_press(100.0, 100.0, 500.0, 500.0);
+        ed.on_motion(200.0, 110.0, true);
+        ed.on_release();
+        match ed.doc.get(1).unwrap().kind {
+            AnnotationKind::Arrow { x0, y0, x1, y1 } => {
+                assert!((y1 - y0).abs() < 0.1);
+                assert!((x1 - x0 - 100.0_f32.hypot(10.0)).abs() < 0.2);
+            }
+            _ => panic!("expected arrow"),
+        }
+
+        // 3. Free-aspect Ellipse Loupe without Shift vs Circle with Shift.
+        ed.select_tool(AnnotationTool::Loupe, false);
+        ed.set_loupe_shape(LoupeShape::Ellipse);
+        ed.on_press(50.0, 50.0, 800.0, 600.0);
+        ed.on_motion(170.0, 110.0, false);
+        ed.on_release();
+        match ed.doc.get(2).unwrap().kind {
+            AnnotationKind::Loupe {
+                shape,
+                src_rx,
+                src_ry,
+                ..
+            } => {
+                assert_eq!(shape, LoupeShape::Ellipse);
+                assert!((src_rx - 60.0).abs() < 0.1);
+                assert!((src_ry - 30.0).abs() < 0.1);
+            }
+            _ => panic!("expected ellipse loupe"),
+        }
+
+        // Constrain to circle with Shift while dragging new Ellipse Loupe.
+        ed.on_press(200.0, 200.0, 800.0, 600.0);
+        ed.on_motion(320.0, 240.0, true);
+        ed.on_release();
+        match ed.doc.get(3).unwrap().kind {
+            AnnotationKind::Loupe {
+                shape,
+                src_rx,
+                src_ry,
+                ..
+            } => {
+                assert_eq!(shape, LoupeShape::Ellipse);
+                assert!((src_rx - 60.0).abs() < 0.1);
+                assert!((src_ry - 60.0).abs() < 0.1);
+            }
+            _ => panic!("expected circle loupe"),
+        }
     }
 }

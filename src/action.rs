@@ -291,7 +291,7 @@ impl Action {
             Self::AnnotateToolHighlighter => "荧光笔",
             Self::AnnotateToolStep => "序号气泡",
             Self::AnnotateToolMosaic => "马赛克打码",
-            Self::AnnotateToolLoupe => "放大镜（支持引出）",
+            Self::AnnotateToolLoupe => "放大镜",
             Self::AnnotateToolText => "文字批注",
             Self::AnnotateUndo => "撤销批注",
             Self::AnnotateRedo => "重做批注",

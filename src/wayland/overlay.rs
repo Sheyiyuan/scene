@@ -565,7 +565,15 @@ impl CaptureOverlay {
         }
     }
 
-    pub fn on_pointer_motion(&mut self, monitor_idx: usize, pos: (f64, f64)) {
+    pub fn on_shift_changed(&mut self, shift: bool) {
+        if let OverlayPhase::Selected { monitor_idx, .. } = self.phase
+            && self.editor.update_shift_modifier(shift)
+        {
+            self.mark_dirty(monitor_idx);
+        }
+    }
+
+    pub fn on_pointer_motion(&mut self, monitor_idx: usize, pos: (f64, f64), shift: bool) {
         self.cursor_monitor = Some(monitor_idx);
         self.cursor_pos = pos;
 
@@ -595,7 +603,7 @@ impl CaptureOverlay {
         {
             let cx = pos.0 as f32 - rect.x as f32;
             let cy = pos.1 as f32 - rect.y as f32;
-            if self.editor.on_motion(cx, cy) {
+            if self.editor.on_motion(cx, cy, shift) {
                 self.mark_dirty(monitor_idx);
             }
             return;

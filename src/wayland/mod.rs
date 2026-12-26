@@ -2972,6 +2972,15 @@ impl KeyboardHandler for DaemonState {
         _layout: u32,
     ) {
         self.modifiers = modifiers;
+        let shift = modifiers.shift;
+        if let Some(ov) = &mut self.overlay {
+            ov.on_shift_changed(shift);
+        } else if let Some(pin_id) = self.annotating_pin_id()
+            && let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id)
+            && pin.editor.update_shift_modifier(shift)
+        {
+            pin.mark_dirty();
+        }
     }
 }
 
@@ -3036,8 +3045,9 @@ impl PointerHandler for DaemonState {
                         }
                     }
                     PointerEventKind::Motion { .. } => {
+                        let shift = self.modifiers.shift;
                         if let Some(ov) = &mut self.overlay {
-                            ov.on_pointer_motion(mon_idx, event.position);
+                            ov.on_pointer_motion(mon_idx, event.position, shift);
                         }
                     }
                     PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
@@ -3233,11 +3243,12 @@ impl PointerHandler for DaemonState {
                             }
                         }
                         PointerEventKind::Motion { .. } => {
+                            let shift = self.modifiers.shift;
                             let pin = &mut self.pins[pin_idx];
                             pin.latest_pointer_pos = event.position;
                             if pin.editor.is_dragging() {
                                 let (cx, cy) = pin.surface_to_canvas(event.position);
-                                if pin.editor.on_motion(cx, cy) {
+                                if pin.editor.on_motion(cx, cy, shift) {
                                     pin.mark_dirty();
                                 }
                             }

@@ -940,7 +940,7 @@ impl ToolbarLayout {
                     acx += SEP_W;
                 }
                 let py = ay + (ah - PILL_H) * 0.5;
-                for (i, shape) in [LoupeShape::Circle, LoupeShape::RoundedRect]
+                for (i, shape) in [LoupeShape::Ellipse, LoupeShape::RoundedRect]
                     .into_iter()
                     .enumerate()
                 {
@@ -1358,7 +1358,7 @@ impl ToolbarLayout {
                         pixmap, item.x, item.y, item.w, item.h, selected, is_hovered, scale,
                     );
                     let label = match shape {
-                        LoupeShape::Circle => "圆形",
+                        LoupeShape::Ellipse => "椭圆",
                         LoupeShape::RoundedRect => "矩形",
                     };
                     let fg = if selected { ON_ACCENT } else { TEXT_PRIMARY };
@@ -1415,7 +1415,7 @@ pub fn cursor_shape_for_toolbar_drag(drag: ToolbarDrag) -> Shape {
     }
 }
 
-/// Return `(Chinese description, optional live shortcut label)` for any [`ToolbarHit`].
+/// Return `(concise Chinese label, optional live shortcut label)` for any [`ToolbarHit`].
 pub fn tooltip_for_hit(
     hit: ToolbarHit,
     mode: ToolbarMode,
@@ -1424,19 +1424,16 @@ pub fn tooltip_for_hit(
     match hit {
         ToolbarHit::Tool(tool) => {
             let (label, action) = match tool {
-                AnnotationTool::Select => ("选择与移动", Action::AnnotateToolSelect),
-                AnnotationTool::Rect => ("矩形框", Action::AnnotateToolRect),
+                AnnotationTool::Select => ("选择", Action::AnnotateToolSelect),
+                AnnotationTool::Rect => ("矩形", Action::AnnotateToolRect),
                 AnnotationTool::Ellipse => ("椭圆", Action::AnnotateToolEllipse),
                 AnnotationTool::Arrow => ("箭头", Action::AnnotateToolArrow),
-                AnnotationTool::Freehand => ("自由画笔", Action::AnnotateToolPen),
+                AnnotationTool::Freehand => ("画笔", Action::AnnotateToolPen),
                 AnnotationTool::Highlighter => ("荧光笔", Action::AnnotateToolHighlighter),
-                AnnotationTool::StepBadge => ("序号气泡", Action::AnnotateToolStep),
-                AnnotationTool::Mosaic => ("马赛克打码", Action::AnnotateToolMosaic),
-                AnnotationTool::Loupe => (
-                    "局部放大镜（框选源区·拖镜面可引出）",
-                    Action::AnnotateToolLoupe,
-                ),
-                AnnotationTool::Text => ("文字批注（支持中文输入法）", Action::AnnotateToolText),
+                AnnotationTool::StepBadge => ("序号", Action::AnnotateToolStep),
+                AnnotationTool::Mosaic => ("马赛克", Action::AnnotateToolMosaic),
+                AnnotationTool::Loupe => ("放大镜", Action::AnnotateToolLoupe),
+                AnnotationTool::Text => ("文字", Action::AnnotateToolText),
             };
             Some((label.to_owned(), keymap.display_shortcut(action)))
         }
@@ -1450,7 +1447,7 @@ pub fn tooltip_for_hit(
         )),
         ToolbarHit::Action(act) => match act {
             ToolbarAction::Pin => Some((
-                "原地贴图".to_owned(),
+                "贴图".to_owned(),
                 keymap.display_shortcut(Action::OverlayPin),
             )),
             ToolbarAction::Save => {
@@ -1458,50 +1455,46 @@ pub fn tooltip_for_hit(
                     ToolbarMode::Overlay => Action::OverlaySave,
                     ToolbarMode::Pin => Action::PinSave,
                 };
-                Some(("静默保存 PNG".to_owned(), keymap.display_shortcut(action)))
+                Some(("保存".to_owned(), keymap.display_shortcut(action)))
             }
             ToolbarAction::Copy => {
                 let action = match mode {
                     ToolbarMode::Overlay => Action::OverlayCopy,
                     ToolbarMode::Pin => Action::PinCopy,
                 };
-                Some(("复制到剪贴板".to_owned(), keymap.display_shortcut(action)))
+                Some(("复制".to_owned(), keymap.display_shortcut(action)))
             }
             ToolbarAction::Cancel => Some((
                 "取消".to_owned(),
                 keymap.display_shortcut(Action::OverlayCancel),
             )),
             ToolbarAction::Done => Some((
-                "完成批注".to_owned(),
+                "完成".to_owned(),
                 keymap.display_shortcut(Action::PinAnnotateToggle),
             )),
         },
-        ToolbarHit::ColorSlot(ColorChannel::Stroke) => {
-            Some(("描边 / 主色（再点展开拾色器）".to_owned(), None))
-        }
-        ToolbarHit::ColorSlot(ColorChannel::Fill) => {
-            Some(("独立填充色（再点展开拾色器）".to_owned(), None))
-        }
-        ToolbarHit::ColorPickerToggle => Some(("展开 / 收起全色域拾色器".to_owned(), None)),
+        ToolbarHit::ColorSlot(ColorChannel::Stroke) => Some(("描边".to_owned(), None)),
+        ToolbarHit::ColorSlot(ColorChannel::Fill) => Some(("填充".to_owned(), None)),
+        ToolbarHit::ColorPickerToggle => Some(("拾色器".to_owned(), None)),
         ToolbarHit::Slider(kind) => {
             let label = match kind {
-                SliderKind::StrokeWidth => "拖动调节边框粗细（靠近刻度自动磁吸）",
-                SliderKind::Opacity => "拖动调节当前色槽透明度（0%–100%）",
-                SliderKind::FontSize => "拖动调节字号大小（靠近刻度自动磁吸）",
-                SliderKind::MosaicBlock => "拖动调节马赛克像素块大小",
-                SliderKind::LoupeZoom => "拖动调节放大倍率（固定源区·1.2×–6×）",
+                SliderKind::StrokeWidth => "粗细",
+                SliderKind::Opacity => "透明度",
+                SliderKind::FontSize => "字号",
+                SliderKind::MosaicBlock => "块度",
+                SliderKind::LoupeZoom => "倍率",
             };
             Some((label.to_owned(), None))
         }
         ToolbarHit::LoupeShape(shape) => {
             let label = match shape {
-                LoupeShape::Circle => "圆形放大镜",
-                LoupeShape::RoundedRect => "矩形放大镜（自由宽高）",
+                LoupeShape::Ellipse => "椭圆",
+                LoupeShape::RoundedRect => "矩形",
             };
             Some((label.to_owned(), None))
         }
-        ToolbarHit::PickerSv => Some(("拖动自由选择饱和度与明度".to_owned(), None)),
-        ToolbarHit::PickerHue => Some(("拖动调节色相（0°–360°）".to_owned(), None)),
+        ToolbarHit::PickerSv => Some(("色域".to_owned(), None)),
+        ToolbarHit::PickerHue => Some(("色相".to_owned(), None)),
         ToolbarHit::PickerPreset(idx) => {
             let name = match idx {
                 0 => "红",
@@ -1512,10 +1505,10 @@ pub fn tooltip_for_hit(
                 5 => "蓝",
                 6 => "紫",
                 7 => "象牙白",
-                8 => "深炭黑",
-                _ => "预设色",
+                8 => "炭黑",
+                _ => "配色",
             };
-            Some((format!("快捷配色 · {name}"), None))
+            Some((name.to_owned(), None))
         }
     }
 }
@@ -2501,7 +2494,7 @@ mod tests {
             assert!(layout.contains_any_capsule(cx, cy));
         }
 
-        // Loupe exposes Circle/RoundedRect pills + LoupeZoom slider.
+        // Loupe exposes Ellipse/RoundedRect pills + LoupeZoom slider.
         let loupe_state = sample_state(Some(AnnotationTool::Loupe), false);
         let loupe_layout = ToolbarLayout::compute_for_overlay(
             RectI::new(200, 150, 600, 400),
@@ -2512,7 +2505,7 @@ mod tests {
         );
         assert!(
             loupe_layout
-                .item_rect(ToolbarHit::LoupeShape(LoupeShape::Circle))
+                .item_rect(ToolbarHit::LoupeShape(LoupeShape::Ellipse))
                 .is_some()
         );
         assert!(
@@ -2582,7 +2575,7 @@ mod tests {
             ToolbarHit::Slider(SliderKind::FontSize),
             ToolbarHit::Slider(SliderKind::MosaicBlock),
             ToolbarHit::Slider(SliderKind::LoupeZoom),
-            ToolbarHit::LoupeShape(LoupeShape::Circle),
+            ToolbarHit::LoupeShape(LoupeShape::Ellipse),
             ToolbarHit::LoupeShape(LoupeShape::RoundedRect),
             ToolbarHit::PickerSv,
             ToolbarHit::PickerHue,
@@ -2595,6 +2588,10 @@ mod tests {
             let (label, _) = tooltip_for_hit(hit, ToolbarMode::Overlay, &km)
                 .expect("every toolbar hit must have a tooltip");
             assert!(!label.is_empty());
+            assert!(
+                !label.contains('（') && !label.contains('('),
+                "tooltip must stay concise without parentheses: {label}"
+            );
         }
 
         // Placement prefers above anchor and clamps cleanly near all edges.

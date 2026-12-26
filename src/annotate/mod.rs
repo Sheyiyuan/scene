@@ -70,8 +70,11 @@ const fn default_fill_color() -> [u8; 4] {
 /// Lens geometry variant for [`AnnotationKind::Loupe`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum LoupeShape {
+    /// Free-aspect ellipse (or circle when constrained with `Shift`).
     #[default]
-    Circle,
+    #[serde(alias = "Circle")]
+    Ellipse,
+    /// Free-aspect rounded rectangle (or square when constrained with `Shift`).
     RoundedRect,
 }
 
@@ -162,7 +165,7 @@ impl Default for AnnotationStyle {
             font_size: StrokePreset::Medium.font_size(),
             mosaic_block: 12,
             loupe_zoom: 2.5,
-            loupe_shape: LoupeShape::Circle,
+            loupe_shape: LoupeShape::Ellipse,
         }
     }
 }
@@ -323,9 +326,9 @@ pub enum AnnotationKind {
 }
 
 impl AnnotationKind {
-    /// Construct an in-place circular [`AnnotationKind::Loupe`] centered at `(cx, cy)` with source radius `src_radius`.
+    /// Construct an in-place elliptical [`AnnotationKind::Loupe`] centered at `(cx, cy)` with source radius `src_radius`.
     pub fn loupe_in_place(cx: f32, cy: f32, src_radius: f32, zoom: f32) -> Self {
-        Self::loupe_in_place_shaped(LoupeShape::Circle, cx, cy, src_radius, src_radius, zoom)
+        Self::loupe_in_place_shaped(LoupeShape::Ellipse, cx, cy, src_radius, src_radius, zoom)
     }
 
     /// Construct an in-place [`AnnotationKind::Loupe`] with explicit shape and sampled source half-extents.
@@ -338,10 +341,7 @@ impl AnnotationKind {
         zoom: f32,
     ) -> Self {
         let rx = src_rx.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
-        let ry = match shape {
-            LoupeShape::Circle => rx,
-            LoupeShape::RoundedRect => src_ry.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF),
-        };
+        let ry = src_ry.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
         let z = sanitize_loupe_zoom(zoom);
         Self::Loupe {
             shape,
@@ -380,11 +380,10 @@ pub fn loupe_resize_handle_pos(
     let rx = view_rx.clamp(4.0, LOUPE_VIEW_MAX_HALF);
     let ry = view_ry.clamp(4.0, LOUPE_VIEW_MAX_HALF);
     match shape {
-        LoupeShape::Circle => {
-            let r = rx.max(ry);
-            let d = r * std::f32::consts::FRAC_1_SQRT_2;
-            (view_cx + d, view_cy + d)
-        }
+        LoupeShape::Ellipse => (
+            view_cx + rx * std::f32::consts::FRAC_1_SQRT_2,
+            view_cy + ry * std::f32::consts::FRAC_1_SQRT_2,
+        ),
         LoupeShape::RoundedRect => (view_cx + rx, view_cy + ry),
     }
 }
@@ -616,11 +615,18 @@ impl AnnotationDoc {
     /// Resize a [`AnnotationKind::Loupe`] at `idx` interactively from its bottom-right handle.
     ///
     /// Maps the cursor offset from the lens center divided by `zoom` directly into `(src_rx, src_ry)`
-    /// so the lens corner tracks the pointer 1:1 while cleanly scaling the sampled source region.
+    /// so the handle tracks the pointer 1:1. Both [`LoupeShape::Ellipse`] and [`LoupeShape::RoundedRect`]
+    /// support independent aspect ratios by default and lock to a circle/square when `constrain_square` is `true`.
     ///
     /// Does **not** push an undo snapshot automatically; callers should call [`Self::push_snapshot`]
     /// once when the resize drag begins.
-    pub fn resize_loupe(&mut self, idx: usize, cursor_x: f32, cursor_y: f32) {
+    pub fn resize_loupe(
+        &mut self,
+        idx: usize,
+        cursor_x: f32,
+        cursor_y: f32,
+        constrain_square: bool,
+    ) {
         if !cursor_x.is_finite() || !cursor_y.is_finite() {
             return;
         }
@@ -642,16 +648,32 @@ impl AnnotationDoc {
         };
         let z = sanitize_loupe_zoom(*zoom);
         let max_src = (LOUPE_VIEW_MAX_HALF / z).min(LOUPE_SRC_MAX_HALF);
+        let dx = (cursor_x - *view_cx).abs();
+        let dy = (cursor_y - *view_cy).abs();
         match *shape {
-            LoupeShape::Circle => {
-                let view_r = (cursor_x - *view_cx).hypot(cursor_y - *view_cy);
-                let sr = (view_r / z).clamp(LOUPE_SRC_MIN_HALF, max_src);
-                *src_rx = sr;
-                *src_ry = sr;
+            LoupeShape::Ellipse => {
+                if constrain_square {
+                    let r = (dx.hypot(dy) / z).clamp(LOUPE_SRC_MIN_HALF, max_src);
+                    *src_rx = r;
+                    *src_ry = r;
+                } else {
+                    *src_rx =
+                        (dx * std::f32::consts::SQRT_2 / z).clamp(LOUPE_SRC_MIN_HALF, max_src);
+                    *src_ry =
+                        (dy * std::f32::consts::SQRT_2 / z).clamp(LOUPE_SRC_MIN_HALF, max_src);
+                }
             }
             LoupeShape::RoundedRect => {
-                *src_rx = ((cursor_x - *view_cx).abs() / z).clamp(LOUPE_SRC_MIN_HALF, max_src);
-                *src_ry = ((cursor_y - *view_cy).abs() / z).clamp(LOUPE_SRC_MIN_HALF, max_src);
+                let sx = (dx / z).clamp(LOUPE_SRC_MIN_HALF, max_src);
+                let sy = (dy / z).clamp(LOUPE_SRC_MIN_HALF, max_src);
+                if constrain_square {
+                    let s = sx.max(sy);
+                    *src_rx = s;
+                    *src_ry = s;
+                } else {
+                    *src_rx = sx;
+                    *src_ry = sy;
+                }
             }
         }
     }
@@ -710,22 +732,9 @@ impl AnnotationDoc {
                 AnnotationKind::Mosaic { block_size, .. } => {
                     *block_size = style.mosaic_block.clamp(4, 32);
                 }
-                AnnotationKind::Loupe {
-                    shape,
-                    src_rx,
-                    src_ry,
-                    zoom,
-                    ..
-                } => {
+                AnnotationKind::Loupe { shape, zoom, .. } => {
                     *zoom = sanitize_loupe_zoom(style.loupe_zoom);
                     *shape = style.loupe_shape;
-                    if *shape == LoupeShape::Circle {
-                        let r = src_rx
-                            .max(*src_ry)
-                            .clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
-                        *src_rx = r;
-                        *src_ry = r;
-                    }
                 }
                 _ => {}
             }
@@ -875,7 +884,6 @@ pub(crate) fn annotation_bounding_box(item: &Annotation) -> Option<(f32, f32, f3
             Some((cx - r, cy - r, r * 2.0, r * 2.0))
         }
         AnnotationKind::Loupe {
-            shape,
             src_cx,
             src_cy,
             src_rx,
@@ -883,12 +891,10 @@ pub(crate) fn annotation_bounding_box(item: &Annotation) -> Option<(f32, f32, f3
             view_cx,
             view_cy,
             zoom,
+            ..
         } => {
             let sx = src_rx.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
-            let sy = match shape {
-                LoupeShape::Circle => sx,
-                LoupeShape::RoundedRect => src_ry.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF),
-            };
+            let sy = src_ry.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
             let (vx, vy) = loupe_view_radii(sx, sy, *zoom);
             let mut min_x = view_cx - vx;
             let mut max_x = view_cx + vx;
@@ -991,10 +997,7 @@ fn hit_test_annotation(item: &Annotation, px: f32, py: f32, tol: f32) -> Option<
             zoom,
         } => {
             let sx = src_rx.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
-            let sy = match shape {
-                LoupeShape::Circle => sx,
-                LoupeShape::RoundedRect => src_ry.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF),
-            };
+            let sy = src_ry.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
             let (vx, vy) = loupe_view_radii(sx, sy, *zoom);
             // 1. Prioritize the bottom-right resize handle so users can always grab it cleanly.
             let (hx, hy) = loupe_resize_handle_pos(*view_cx, *view_cy, vx, vy, *shape);
@@ -1003,7 +1006,11 @@ fn hit_test_annotation(item: &Annotation, px: f32, py: f32, tol: f32) -> Option<
             }
 
             let hit_shape = |cx: f32, cy: f32, rx: f32, ry: f32, extra: f32| match shape {
-                LoupeShape::Circle => (px - cx).hypot(py - cy) <= rx.max(ry) + extra,
+                LoupeShape::Ellipse => {
+                    let nx = (px - cx) / (rx + extra).max(1.0);
+                    let ny = (py - cy) / (ry + extra).max(1.0);
+                    nx * nx + ny * ny <= 1.0
+                }
                 LoupeShape::RoundedRect => {
                     (px - cx).abs() <= rx + extra && (py - cy).abs() <= ry + extra
                 }
@@ -1126,7 +1133,7 @@ mod tests {
         doc.add(
             style,
             AnnotationKind::Loupe {
-                shape: LoupeShape::Circle,
+                shape: LoupeShape::Ellipse,
                 src_cx: 130.0,
                 src_cy: 190.0,
                 src_rx: 16.0,
@@ -1209,7 +1216,7 @@ mod tests {
         }
 
         // Resize RoundedRect Loupe via cursor at (650, 450) -> view=(600, 400), src=(150, 100) at 4x.
-        doc.resize_loupe(i_loupe, 650.0, 450.0);
+        doc.resize_loupe(i_loupe, 650.0, 450.0, false);
         match doc.get(i_loupe).unwrap().kind {
             AnnotationKind::Loupe {
                 src_rx,
@@ -1222,6 +1229,31 @@ mod tests {
                 let (vx, vy) = loupe_view_radii(src_rx, src_ry, zoom);
                 assert!((vx - 600.0).abs() < 1e-3);
                 assert!((vy - 400.0).abs() < 1e-3);
+            }
+            _ => panic!("expected loupe"),
+        }
+
+        // Switching back to Ellipse preserves non-square (150, 100) aspect ratio!
+        doc.set_item_style(i_loupe, updated_style.with_loupe_shape(LoupeShape::Ellipse));
+        match doc.get(i_loupe).unwrap().kind {
+            AnnotationKind::Loupe {
+                shape,
+                src_rx,
+                src_ry,
+                ..
+            } => {
+                assert_eq!(shape, LoupeShape::Ellipse);
+                assert!((src_rx - 150.0).abs() < 1e-3);
+                assert!((src_ry - 100.0).abs() < 1e-3);
+            }
+            _ => panic!("expected loupe"),
+        }
+
+        // Resizing Ellipse with Shift constrained locks src_rx == src_ry.
+        doc.resize_loupe(i_loupe, 450.0, 250.0, true);
+        match doc.get(i_loupe).unwrap().kind {
+            AnnotationKind::Loupe { src_rx, src_ry, .. } => {
+                assert!((src_rx - src_ry).abs() < 1e-3);
             }
             _ => panic!("expected loupe"),
         }

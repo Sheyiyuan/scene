@@ -698,7 +698,7 @@ fn loupe_shape_path(
     corner_r: f32,
 ) -> Option<Path> {
     match shape {
-        LoupeShape::Circle => PathBuilder::from_circle(cx, cy, rx.max(ry)),
+        LoupeShape::Ellipse => ellipse_path(cx, cy, rx, ry),
         LoupeShape::RoundedRect => {
             rounded_rect_path(cx - rx, cy - ry, rx * 2.0, ry * 2.0, corner_r)
         }
@@ -708,7 +708,14 @@ fn loupe_shape_path(
 #[inline]
 fn ray_boundary_dist(shape: LoupeShape, rx: f32, ry: f32, ux: f32, uy: f32) -> f32 {
     match shape {
-        LoupeShape::Circle => rx.max(ry),
+        LoupeShape::Ellipse => {
+            let denom = (ux / rx.max(1e-4)).hypot(uy / ry.max(1e-4));
+            if denom > 1e-5 {
+                1.0 / denom
+            } else {
+                rx.min(ry)
+            }
+        }
         LoupeShape::RoundedRect => {
             let tx = if ux.abs() > 1e-5 {
                 rx / ux.abs()
@@ -761,10 +768,7 @@ fn draw_loupe(
     };
     let min_src = if is_draft { 2.0 } else { LOUPE_SRC_MIN_HALF };
     let srx_log = src_rx.clamp(min_src, LOUPE_SRC_MAX_HALF);
-    let sry_log = match shape {
-        LoupeShape::Circle => srx_log,
-        LoupeShape::RoundedRect => src_ry.clamp(min_src, LOUPE_SRC_MAX_HALF),
-    };
+    let sry_log = src_ry.clamp(min_src, LOUPE_SRC_MAX_HALF);
     let vx_log = (srx_log * z).min(LOUPE_VIEW_MAX_HALF);
     let vy_log = (sry_log * z).min(LOUPE_VIEW_MAX_HALF);
 
@@ -774,6 +778,72 @@ fn draw_loupe(
     let sry_phys = sry_log * s;
     let view_corner_phys = loupe_corner_radius_log(vx_log, vy_log) * s;
     let src_corner_phys = (loupe_corner_radius_log(srx_log, sry_log) * 0.65).clamp(3.0, 10.0) * s;
+
+    // Live drag-creation draft mode: keep the underlying original text/pixels 100% unobstructed,
+    // showing only the crisp solid lime source box + soft dashed outer magnified-size preview!
+    if is_draft {
+        // Outer dashed preview of the magnified boundary (view_rx, view_ry).
+        if let Some(view_path) =
+            loupe_shape_path(shape, vpx, vpy, vx_phys, vy_phys, view_corner_phys)
+        {
+            let dash = StrokeDash::new(vec![(6.0 * s).max(2.5), (4.5 * s).max(2.0)], 0.0);
+            let outer_halo = aa_paint([10, 12, 16, 85]);
+            let halo_st = Stroke {
+                width: (2.8 * s).max(1.6),
+                line_cap: LineCap::Round,
+                dash: dash.clone(),
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(
+                &view_path,
+                &outer_halo,
+                &halo_st,
+                Transform::identity(),
+                None,
+            );
+
+            let preview_paint = aa_paint([COLOR_IVORY[0], COLOR_IVORY[1], COLOR_IVORY[2], 190]);
+            let preview_st = Stroke {
+                width: (1.3 * s).max(1.0),
+                line_cap: LineCap::Round,
+                dash,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(
+                &view_path,
+                &preview_paint,
+                &preview_st,
+                Transform::identity(),
+                None,
+            );
+        }
+
+        // Inner solid Scene-lime frame marking the exact sampled source region (src_rx, src_ry).
+        if let Some(src_path) =
+            loupe_shape_path(shape, spx, spy, srx_phys, sry_phys, src_corner_phys)
+        {
+            let halo = aa_paint([10, 12, 16, 120]);
+            let halo_st = Stroke {
+                width: (3.2 * s).max(1.8),
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&src_path, &halo, &halo_st, Transform::identity(), None);
+
+            let lime = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 250]);
+            let lime_st = Stroke {
+                width: (1.8 * s).max(1.1),
+                line_cap: LineCap::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&src_path, &lime, &lime_st, Transform::identity(), None);
+        }
+
+        if vx_log >= 22.0 && vy_log >= 16.0 {
+            draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, text);
+        }
+        return;
+    }
 
     let accent = if accent_color[3] > 0 {
         accent_color
@@ -911,7 +981,17 @@ fn draw_loupe(
         for px in x_min..x_max {
             let dx = (px as f32 + 0.5) - vpx;
             let sdf = match shape {
-                LoupeShape::Circle => dx.hypot(dy) - vx_phys,
+                LoupeShape::Ellipse => {
+                    let rx = vx_phys.max(1.0);
+                    let ry = vy_phys.max(1.0);
+                    let d = (dx / rx).hypot(dy / ry);
+                    let grad = (dx / (rx * rx)).hypot(dy / (ry * ry));
+                    if grad > 1e-6 {
+                        d * (d - 1.0) / grad
+                    } else {
+                        -rx.min(ry)
+                    }
+                }
                 LoupeShape::RoundedRect => {
                     let qx = dx.abs() - rr_bx;
                     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rr_rad
@@ -959,43 +1039,20 @@ fn draw_loupe(
         pixmap.stroke_path(&outer, &rim, &st, Transform::identity(), None);
     }
 
-    // 5. While actively dragging to create a Loupe, overlay the crisp dashed source sampling box
-    // so the user sees the exact source pixels/text being framed alongside the live magnified preview.
-    if is_draft
-        && !callout
-        && let Some(src_path) =
-            loupe_shape_path(shape, spx, spy, srx_phys, sry_phys, src_corner_phys)
-    {
-        let halo = aa_paint([10, 12, 16, 150]);
-        let halo_stroke = Stroke {
-            width: (3.2 * s).max(1.8),
-            line_cap: LineCap::Round,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(&src_path, &halo, &halo_stroke, Transform::identity(), None);
-
-        let dash = StrokeDash::new(vec![(5.0 * s).max(2.0), (3.5 * s).max(1.5)], 0.0);
-        let ring_paint = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 250]);
-        let ring_stroke = Stroke {
-            width: (1.6 * s).max(1.0),
-            line_cap: LineCap::Round,
-            dash,
-            ..Stroke::default()
-        };
-        pixmap.stroke_path(
-            &src_path,
-            &ring_paint,
-            &ring_stroke,
-            Transform::identity(),
-            None,
-        );
+    // 5. Compact charcoal magnification pill centered at the bottom rim of the loupe.
+    if vx_log >= 22.0 && vy_log >= 16.0 {
+        draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, text);
     }
+}
 
-    // 6. Compact charcoal magnification pill centered at the bottom rim of the loupe.
-    // Skip during tiny live-drag drafts so the pill never overwhelms a small preview box.
-    if vx_log < 22.0 || vy_log < 16.0 {
-        return;
-    }
+fn draw_loupe_zoom_pill(
+    pixmap: &mut Pixmap,
+    cx_phys: f32,
+    cy_phys: f32,
+    z: f32,
+    s: f32,
+    text: &mut TextEngine,
+) {
     let pill_text = if (z - z.round()).abs() < 0.05 {
         format!("{}×", z.round() as u32)
     } else {
@@ -1007,8 +1064,8 @@ fn draw_loupe(
     let pill_h_log = 16.5_f32;
     let pill_w_phys = pill_w_log * s;
     let pill_h_phys = pill_h_log * s;
-    let pill_x_phys = vpx - pill_w_phys * 0.5;
-    let pill_y_phys = vpy + vy_phys - pill_h_phys * 0.5;
+    let pill_x_phys = cx_phys - pill_w_phys * 0.5;
+    let pill_y_phys = cy_phys - pill_h_phys * 0.5;
 
     if let Some(pill_path) = rounded_rect_path(
         pill_x_phys,
@@ -1127,10 +1184,7 @@ fn render_selection_overlay(pixmap: &mut Pixmap, xf: &CanvasTransform, item: &An
     } = item.kind
     {
         let srx = src_rx.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
-        let sry = match shape {
-            LoupeShape::Circle => srx,
-            LoupeShape::RoundedRect => src_ry.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF),
-        };
+        let sry = src_ry.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
         let (vx, vy) = loupe_view_radii(srx, sry, zoom);
         let (vpx, vpy) = xf.to_phys(view_cx, view_cy);
         let v_pad = 5.0 * s;
@@ -1484,7 +1538,7 @@ mod tests {
         doc.add(
             AnnotationStyle::default(),
             AnnotationKind::Loupe {
-                shape: LoupeShape::Circle,
+                shape: LoupeShape::Ellipse,
                 src_cx: 30.0,
                 src_cy: 30.0,
                 src_rx: 14.0,
@@ -1741,5 +1795,81 @@ mod tests {
         let out = render_onto_rgba(&base, w as f32, h as f32, &doc, &mut text);
         let center = out.pixel_at(330, 210).unwrap();
         assert!(center[2] > 220 && center[1] > 160, "got {center:?}");
+    }
+
+    #[test]
+    fn loupe_draft_keeps_center_unobstructed_and_ellipse_supports_non_square_aspect() {
+        let w = 240u32;
+        let h = 160u32;
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) as usize) * 4;
+                if (116..=124).contains(&x) && (76..=84).contains(&y) {
+                    pixels[idx..idx + 4].copy_from_slice(&[20, 240, 80, 255]);
+                } else {
+                    pixels[idx..idx + 4].copy_from_slice(&[18, 30, 80, 255]);
+                }
+            }
+        }
+        let base = RgbaImage::new(w, h, pixels).unwrap();
+        let mut text = TextEngine::new();
+
+        // 1. Live draft Loupe: center pixels of preview pixmap remain transparent (unobstructed)!
+        let draft = Annotation {
+            id: 0,
+            style: AnnotationStyle::default().with_loupe_shape(LoupeShape::Ellipse),
+            kind: AnnotationKind::loupe_in_place_shaped(
+                LoupeShape::Ellipse,
+                120.0,
+                80.0,
+                40.0,
+                16.0,
+                2.5,
+            ),
+        };
+        let mut draft_pix = Pixmap::new(w, h).unwrap();
+        let vp = PreviewViewport {
+            dst_x: 0.0,
+            dst_y: 0.0,
+            base_logical_w: w as f32,
+            base_logical_h: h as f32,
+            zoom: 1.0,
+            scale: 1.0,
+            flip_h: false,
+        };
+        let empty = AnnotationDoc::new();
+        render_doc_on_pixmap(
+            &mut draft_pix,
+            &base,
+            &vp,
+            &empty,
+            Some(&draft),
+            None,
+            &mut text,
+        );
+        let center_idx = ((80 * w + 120) as usize) * 4;
+        assert_eq!(draft_pix.data()[center_idx + 3], 0);
+        assert!(draft_pix.data().iter().any(|&b| b != 0));
+
+        // 2. Committed free-aspect Ellipse Loupe (rx=40, ry=16 at 2x -> view rx=80, ry=32):
+        let mut doc = AnnotationDoc::new();
+        doc.add(
+            AnnotationStyle::default().with_loupe_shape(LoupeShape::Ellipse),
+            AnnotationKind::Loupe {
+                shape: LoupeShape::Ellipse,
+                src_cx: 120.0,
+                src_cy: 80.0,
+                src_rx: 40.0,
+                src_ry: 16.0,
+                view_cx: 120.0,
+                view_cy: 80.0,
+                zoom: 2.0,
+            },
+        );
+        let committed = render_onto_rgba(&base, w as f32, h as f32, &doc, &mut text);
+        let c = committed.pixel_at(120, 80).unwrap();
+        assert!(c[1] > 200, "expected magnified green at center, got {c:?}");
+        assert_eq!(committed.pixel_at(120, 135), Some([18, 30, 80, 255]));
     }
 }
