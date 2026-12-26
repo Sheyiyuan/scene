@@ -779,8 +779,14 @@ fn draw_loupe(
     let view_corner_phys = loupe_corner_radius_log(vx_log, vy_log) * s;
     let src_corner_phys = (loupe_corner_radius_log(srx_log, sry_log) * 0.65).clamp(3.0, 10.0) * s;
 
+    let accent = if accent_color[3] > 0 {
+        accent_color
+    } else {
+        COLOR_LIME
+    };
+
     // Live drag-creation draft mode: keep the underlying original text/pixels 100% unobstructed,
-    // showing only the crisp solid lime source box + soft dashed outer magnified-size preview!
+    // showing only the crisp solid source box + soft dashed outer magnified-size preview!
     if is_draft {
         // Outer dashed preview of the magnified boundary (view_rx, view_ry).
         if let Some(view_path) =
@@ -818,7 +824,7 @@ fn draw_loupe(
             );
         }
 
-        // Inner solid Scene-lime frame marking the exact sampled source region (src_rx, src_ry).
+        // Inner solid frame marking the exact sampled source region (src_rx, src_ry).
         if let Some(src_path) =
             loupe_shape_path(shape, spx, spy, srx_phys, sry_phys, src_corner_phys)
         {
@@ -830,26 +836,21 @@ fn draw_loupe(
             };
             pixmap.stroke_path(&src_path, &halo, &halo_st, Transform::identity(), None);
 
-            let lime = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 250]);
-            let lime_st = Stroke {
+            let src_paint = aa_paint([accent[0], accent[1], accent[2], accent[3].max(230)]);
+            let src_st = Stroke {
                 width: (1.8 * s).max(1.1),
                 line_cap: LineCap::Round,
                 ..Stroke::default()
             };
-            pixmap.stroke_path(&src_path, &lime, &lime_st, Transform::identity(), None);
+            pixmap.stroke_path(&src_path, &src_paint, &src_st, Transform::identity(), None);
         }
 
         if vx_log >= 22.0 && vy_log >= 16.0 {
-            draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, text);
+            draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, accent, text);
         }
         return;
     }
 
-    let accent = if accent_color[3] > 0 {
-        accent_color
-    } else {
-        COLOR_LIME
-    };
     let callout = is_loupe_callout(src_cx, src_cy, view_cx, view_cy);
 
     // 1. In callout mode, draw dashed source focus ring/box and crisp boundary-to-boundary leader.
@@ -857,7 +858,8 @@ fn draw_loupe(
         if let Some(src_path) =
             loupe_shape_path(shape, spx, spy, srx_phys, sry_phys, src_corner_phys)
         {
-            let subtle_fill = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 26]);
+            let tint_a = ((u16::from(accent[3]) * 26 + 127) / 255) as u8;
+            let subtle_fill = aa_paint([accent[0], accent[1], accent[2], tint_a]);
             pixmap.fill_path(
                 &src_path,
                 &subtle_fill,
@@ -866,7 +868,8 @@ fn draw_loupe(
                 None,
             );
 
-            let ring_paint = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 235]);
+            let ring_a = ((u16::from(accent[3]) * 235 + 127) / 255) as u8;
+            let ring_paint = aa_paint([accent[0], accent[1], accent[2], ring_a]);
             let dash = StrokeDash::new(vec![(5.0 * s).max(2.0), (3.5 * s).max(1.5)], 0.0);
             let ring_stroke = Stroke {
                 width: (1.6 * s).max(1.0),
@@ -914,7 +917,8 @@ fn draw_loupe(
                         None,
                     );
 
-                    let leader = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 235]);
+                    let leader_a = ((u16::from(accent[3]) * 235 + 127) / 255) as u8;
+                    let leader = aa_paint([accent[0], accent[1], accent[2], leader_a]);
                     let leader_stroke = Stroke {
                         width: (2.0 * s).max(1.2),
                         line_cap: LineCap::Round,
@@ -1014,11 +1018,11 @@ fn draw_loupe(
         }
     }
 
-    // 4. Crisp 2.2px ivory inner ring + 1.2px outer accent ring.
+    // 4. Subtle 1.2px ivory inner highlight + crisp 2.2px user-accent outer rim.
     if let Some(inner) = loupe_shape_path(shape, vpx, vpy, vx_phys, vy_phys, view_corner_phys) {
-        let ivory = aa_paint([COLOR_IVORY[0], COLOR_IVORY[1], COLOR_IVORY[2], 248]);
+        let ivory = aa_paint([COLOR_IVORY[0], COLOR_IVORY[1], COLOR_IVORY[2], 220]);
         let st = Stroke {
-            width: (2.2 * s).max(1.2),
+            width: (1.2 * s).max(0.9),
             ..Stroke::default()
         };
         pixmap.stroke_path(&inner, &ivory, &st, Transform::identity(), None);
@@ -1027,13 +1031,13 @@ fn draw_loupe(
         shape,
         vpx,
         vpy,
-        vx_phys + 1.4 * s,
-        vy_phys + 1.4 * s,
-        view_corner_phys + 1.4 * s,
+        vx_phys + 1.2 * s,
+        vy_phys + 1.2 * s,
+        view_corner_phys + 1.2 * s,
     ) {
-        let rim = aa_paint([accent[0], accent[1], accent[2], 235]);
+        let rim = aa_paint([accent[0], accent[1], accent[2], accent[3].max(235)]);
         let st = Stroke {
-            width: (1.2 * s).max(1.0),
+            width: (2.2 * s).max(1.4),
             ..Stroke::default()
         };
         pixmap.stroke_path(&outer, &rim, &st, Transform::identity(), None);
@@ -1041,7 +1045,7 @@ fn draw_loupe(
 
     // 5. Compact charcoal magnification pill centered at the bottom rim of the loupe.
     if vx_log >= 22.0 && vy_log >= 16.0 {
-        draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, text);
+        draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, accent, text);
     }
 }
 
@@ -1051,6 +1055,7 @@ fn draw_loupe_zoom_pill(
     cy_phys: f32,
     z: f32,
     s: f32,
+    accent: [u8; 4],
     text: &mut TextEngine,
 ) {
     let pill_text = if (z - z.round()).abs() < 0.05 {
@@ -1066,6 +1071,15 @@ fn draw_loupe_zoom_pill(
     let pill_h_phys = pill_h_log * s;
     let pill_x_phys = cx_phys - pill_w_phys * 0.5;
     let pill_y_phys = cy_phys - pill_h_phys * 0.5;
+
+    let accent_luma = 0.2126 * f32::from(accent[0])
+        + 0.7152 * f32::from(accent[1])
+        + 0.0722 * f32::from(accent[2]);
+    let label_rgba = if accent_luma < 80.0 {
+        (COLOR_IVORY[0], COLOR_IVORY[1], COLOR_IVORY[2], 255)
+    } else {
+        (accent[0], accent[1], accent[2], 255)
+    };
 
     if let Some(pill_path) = rounded_rect_path(
         pill_x_phys,
@@ -1083,7 +1097,7 @@ fn draw_loupe_zoom_pill(
             None,
         );
 
-        let border = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 210]);
+        let border = aa_paint([label_rgba.0, label_rgba.1, label_rgba.2, 210]);
         let st = Stroke {
             width: (1.0 * s).max(0.8),
             ..Stroke::default()
@@ -1100,7 +1114,7 @@ fn draw_loupe_zoom_pill(
         pill_h_log,
         pill_font,
         true,
-        (COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 255),
+        label_rgba,
         s,
     );
 }
