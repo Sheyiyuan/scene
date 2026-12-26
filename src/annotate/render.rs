@@ -265,8 +265,9 @@ fn draw_rect(
     if !px.is_finite() || !py.is_finite() || pw <= 0.5 || ph <= 0.5 {
         return;
     }
+    let fill_rgba = style.effective_fill_color();
     let has_stroke = style.stroke_width > 0.05 && style.color[3] > 0;
-    let has_fill = style.fill_color[3] > 0;
+    let has_fill = fill_rgba[3] > 0;
     if !has_stroke && !has_fill {
         return;
     }
@@ -280,7 +281,7 @@ fn draw_rect(
         return;
     };
     if has_fill {
-        let fill_paint = aa_paint(style.fill_color);
+        let fill_paint = aa_paint(fill_rgba);
         pixmap.fill_path(
             &path,
             &fill_paint,
@@ -315,8 +316,9 @@ fn draw_ellipse(
     if !px.is_finite() || !py.is_finite() || pw <= 0.5 || ph <= 0.5 {
         return;
     }
+    let fill_rgba = style.effective_fill_color();
     let has_stroke = style.stroke_width > 0.05 && style.color[3] > 0;
-    let has_fill = style.fill_color[3] > 0;
+    let has_fill = fill_rgba[3] > 0;
     if !has_stroke && !has_fill {
         return;
     }
@@ -324,7 +326,7 @@ fn draw_ellipse(
         return;
     };
     if has_fill {
-        let fill_paint = aa_paint(style.fill_color);
+        let fill_paint = aa_paint(fill_rgba);
         pixmap.fill_path(
             &path,
             &fill_paint,
@@ -1236,25 +1238,38 @@ fn render_selection_overlay(pixmap: &mut Pixmap, xf: &CanvasTransform, item: &An
 
     if let AnnotationKind::Loupe {
         shape,
-        src_cx,
-        src_cy,
         src_rx,
         src_ry,
         view_cx,
         view_cy,
         zoom,
+        ..
     } = item.kind
     {
         let srx = src_rx.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
         let sry = src_ry.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
         let (vx, vy) = loupe_view_radii(srx, sry, zoom);
         let (vpx, vpy) = xf.to_phys(view_cx, view_cy);
-        let v_pad = 5.0 * s;
+        let v_pad = 6.5 * s;
         let corner_p = loupe_corner_radius_log(vx, vy) * s + v_pad * 0.5;
+        let subtle_paint = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 165]);
+        let subtle_dash = StrokeDash::new(vec![(5.5 * s).max(2.0), (4.0 * s).max(1.5)], 0.0);
+        let subtle_stroke = Stroke {
+            width: (1.1 * s).max(0.9),
+            line_cap: LineCap::Round,
+            dash: subtle_dash,
+            ..Stroke::default()
+        };
         if let Some(outline) =
             loupe_shape_path(shape, vpx, vpy, vx * s + v_pad, vy * s + v_pad, corner_p)
         {
-            pixmap.stroke_path(&outline, &lime_paint, &dashed, Transform::identity(), None);
+            pixmap.stroke_path(
+                &outline,
+                &subtle_paint,
+                &subtle_stroke,
+                Transform::identity(),
+                None,
+            );
         }
 
         // Prominent lime-rimmed white resize handle at the bottom-right rim.
@@ -1265,22 +1280,6 @@ fn render_selection_overlay(pixmap: &mut Pixmap, xf: &CanvasTransform, item: &An
             pixmap.fill_path(&sh, &shadow, FillRule::Winding, Transform::identity(), None);
         }
         draw_handle_dot(pixmap, rh_px, rh_py, 5.2 * s, s);
-
-        if is_loupe_callout(src_cx, src_cy, view_cx, view_cy) {
-            let (spx, spy) = xf.to_phys(src_cx, src_cy);
-            let s_pad = 4.0 * s;
-            let s_corner_p = (loupe_corner_radius_log(srx, sry) * 0.65).clamp(3.0, 10.0) * s;
-            if let Some(soutline) = loupe_shape_path(
-                shape,
-                spx,
-                spy,
-                srx * s + s_pad,
-                sry * s + s_pad,
-                s_corner_p,
-            ) {
-                pixmap.stroke_path(&soutline, &lime_paint, &dashed, Transform::identity(), None);
-            }
-        }
         return;
     }
 

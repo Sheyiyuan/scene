@@ -27,7 +27,7 @@ use wayland_protocols::wp::{
 
 use crate::{
     action::{Action, Keymap},
-    annotate::{self, AnnotationDoc, AnnotationTool, LoupePart, PreviewViewport},
+    annotate::{self, AnnotationDoc, AnnotationStyle, AnnotationTool, LoupePart, PreviewViewport},
     geometry::{MonitorRect, PinTransform, physical_size},
     image_io::RgbaImage,
     protocol::PinSummary,
@@ -136,6 +136,7 @@ impl PinWindow {
         label: String,
         image: RgbaImage,
         initial_doc: AnnotationDoc,
+        initial_style: AnnotationStyle,
         margin_x: f64,
         margin_y: f64,
         base_w: u32,
@@ -161,7 +162,12 @@ impl PinWindow {
             output,
             visible: true,
             surface: None,
-            editor: CanvasEditor::with_doc(initial_doc, false, Some(AnnotationTool::Arrow)),
+            editor: CanvasEditor::with_doc_and_style(
+                initial_doc,
+                false,
+                Some(AnnotationTool::Arrow),
+                initial_style,
+            ),
             annotating: false,
             hovered: false,
             close_hovered: false,

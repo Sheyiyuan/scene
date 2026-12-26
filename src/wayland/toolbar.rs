@@ -50,7 +50,8 @@ pub enum ColorChannel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SliderKind {
     StrokeWidth,
-    Opacity,
+    StrokeOpacity,
+    FillOpacity,
     FontSize,
     MosaicBlock,
     LoupeZoom,
@@ -72,6 +73,7 @@ pub enum ToolbarHit {
     Redo,
     Action(ToolbarAction),
     ColorSlot(ColorChannel),
+    LinkFillColor,
     ColorPickerToggle,
     Slider(SliderKind),
     LoupeShape(LoupeShape),
@@ -136,17 +138,17 @@ impl ToolbarState {
     pub fn active_channel_rgba(&self) -> [u8; 4] {
         match self.active_channel() {
             ColorChannel::Stroke => self.style.color,
-            ColorChannel::Fill => self.style.fill_color,
+            ColorChannel::Fill => self.style.effective_fill_color(),
         }
     }
 
-    /// Current value of `kind` reflected by `self.style` and `self.active_channel()`.
+    /// Current value of `kind` reflected by `self.style`.
     pub fn slider_value(&self, kind: SliderKind) -> f32 {
         match kind {
             SliderKind::StrokeWidth => self.style.stroke_width,
-            SliderKind::Opacity => {
-                let a = self.active_channel_rgba()[3];
-                (f32::from(a) * 100.0 / 255.0).round()
+            SliderKind::StrokeOpacity => (f32::from(self.style.color[3]) * 100.0 / 255.0).round(),
+            SliderKind::FillOpacity => {
+                (f32::from(self.style.fill_color[3]) * 100.0 / 255.0).round()
             }
             SliderKind::FontSize => self.style.font_size,
             SliderKind::MosaicBlock => self.style.mosaic_block as f32,
@@ -226,7 +228,10 @@ impl SnapSlider {
                     (raw * 2.0).round() * 0.5
                 }
             }
-            SliderKind::Opacity | SliderKind::FontSize | SliderKind::MosaicBlock => raw.round(),
+            SliderKind::StrokeOpacity
+            | SliderKind::FillOpacity
+            | SliderKind::FontSize
+            | SliderKind::MosaicBlock => raw.round(),
             SliderKind::LoupeZoom => (raw * 10.0).round() * 0.1,
         };
         rounded.clamp(self.min, self.max)
@@ -242,7 +247,9 @@ impl SnapSlider {
                     format!("{value:.1}px")
                 }
             }
-            SliderKind::Opacity => format!("{}%", value.round().clamp(0.0, 100.0) as u32),
+            SliderKind::StrokeOpacity | SliderKind::FillOpacity => {
+                format!("{}%", value.round().clamp(0.0, 100.0) as u32)
+            }
             SliderKind::FontSize | SliderKind::MosaicBlock => {
                 format!("{}px", value.round() as i32)
             }
@@ -332,16 +339,18 @@ const ATTR_GAP_Y: f32 = 8.0;
 const ATTR_PAD_X: f32 = 10.0;
 const ATTR_H: f32 = 36.0;
 const COLOR_SLOT_SIZE: f32 = 24.0;
-const COLOR_SLOT_GAP: f32 = 5.0;
+const LINK_BTN_SIZE: f32 = 20.0;
+const COLOR_SLOT_GAP: f32 = 4.0;
 const PICKER_BTN_SIZE: f32 = 22.0;
 const LOUPE_SHAPE_W: f32 = 40.0;
 const LOUPE_BADGE_W: f32 = 48.0;
 const PILL_H: f32 = 22.0;
 
+const SLIDER_TRACK_COMPACT: f32 = 62.0;
 const SLIDER_TRACK_STD: f32 = 84.0;
 const SLIDER_TRACK_WIDE: f32 = 122.0;
 const SLIDER_TRACK_LOUPE: f32 = 96.0;
-const SLIDER_VAL_W: f32 = 34.0;
+const SLIDER_VAL_W: f32 = 32.0;
 const SLIDER_HIT_H: f32 = 26.0;
 
 const PICKER_W: f32 = 216.0;
@@ -414,18 +423,27 @@ impl AttrBlueprint {
                 sliders: vec![
                     SliderBlueprint {
                         kind: SliderKind::StrokeWidth,
-                        label: "描边",
-                        label_w: 26.0,
-                        track_w: SLIDER_TRACK_STD,
+                        label: "粗细",
+                        label_w: 24.0,
+                        track_w: SLIDER_TRACK_COMPACT,
                         min: 0.0,
                         max: 24.0,
                         snaps: SNAPS_STROKE_CLOSED,
                     },
                     SliderBlueprint {
-                        kind: SliderKind::Opacity,
-                        label: "透明",
-                        label_w: 26.0,
-                        track_w: SLIDER_TRACK_STD,
+                        kind: SliderKind::StrokeOpacity,
+                        label: "边透",
+                        label_w: 24.0,
+                        track_w: SLIDER_TRACK_COMPACT,
+                        min: 0.0,
+                        max: 100.0,
+                        snaps: SNAPS_OPACITY,
+                    },
+                    SliderBlueprint {
+                        kind: SliderKind::FillOpacity,
+                        label: "填透",
+                        label_w: 24.0,
+                        track_w: SLIDER_TRACK_COMPACT,
                         min: 0.0,
                         max: 100.0,
                         snaps: SNAPS_OPACITY,
@@ -454,7 +472,7 @@ impl AttrBlueprint {
                         snaps: SNAPS_STROKE_OPEN,
                     },
                     SliderBlueprint {
-                        kind: SliderKind::Opacity,
+                        kind: SliderKind::StrokeOpacity,
                         label: "透明",
                         label_w: 26.0,
                         track_w: SLIDER_TRACK_STD,
@@ -481,7 +499,7 @@ impl AttrBlueprint {
                         snaps: SNAPS_FONT,
                     },
                     SliderBlueprint {
-                        kind: SliderKind::Opacity,
+                        kind: SliderKind::StrokeOpacity,
                         label: "透明",
                         label_w: 26.0,
                         track_w: SLIDER_TRACK_STD,
@@ -544,7 +562,7 @@ impl AttrBlueprint {
         }
         if self.has_fill_slot {
             if color_w > 0.0 {
-                color_w += COLOR_SLOT_GAP;
+                color_w += COLOR_SLOT_GAP + LINK_BTN_SIZE + COLOR_SLOT_GAP;
             }
             color_w += COLOR_SLOT_SIZE;
         }
@@ -928,6 +946,14 @@ impl ToolbarLayout {
             if bp.has_fill_slot {
                 if need_sep {
                     acx += COLOR_SLOT_GAP;
+                    items.push(HitItem {
+                        hit: ToolbarHit::LinkFillColor,
+                        x: acx,
+                        y: ay + (ah - LINK_BTN_SIZE) * 0.5,
+                        w: LINK_BTN_SIZE,
+                        h: LINK_BTN_SIZE,
+                    });
+                    acx += LINK_BTN_SIZE + COLOR_SLOT_GAP;
                 }
                 items.push(HitItem {
                     hit: ToolbarHit::ColorSlot(ColorChannel::Fill),
@@ -1360,7 +1386,7 @@ impl ToolbarLayout {
                     let is_active = active_channel == channel;
                     let rgba = match channel {
                         ColorChannel::Stroke => state.style.color,
-                        ColorChannel::Fill => state.style.fill_color,
+                        ColorChannel::Fill => state.style.effective_fill_color(),
                     };
                     let hollow_ring = channel == ColorChannel::Stroke && show_dual;
                     draw_color_slot_badge(
@@ -1374,6 +1400,32 @@ impl ToolbarLayout {
                         is_hovered,
                         scale,
                     );
+                }
+                ToolbarHit::LinkFillColor => {
+                    let linked = state.style.link_fill_color;
+                    let icon = if linked {
+                        IconKind::Link
+                    } else {
+                        IconKind::Unlink
+                    };
+                    let cx = item.x + item.w * 0.5;
+                    let cy = item.y + item.h * 0.5;
+                    if (linked || is_hovered)
+                        && let Some(bg) = PathBuilder::from_circle(cx, cy, item.w * 0.5)
+                    {
+                        let mut p = Paint {
+                            anti_alias: true,
+                            ..Paint::default()
+                        };
+                        if linked {
+                            p.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 40);
+                        } else {
+                            p.set_color_rgba8(255, 255, 255, 28);
+                        }
+                        pixmap.fill_path(&bg, &p, FillRule::Winding, xf, None);
+                    }
+                    let fg = if linked { ACCENT_LIME } else { TEXT_SECONDARY };
+                    theme::draw_icon(pixmap, icon, cx, cy, 12.0, fg, scale);
                 }
                 ToolbarHit::ColorPickerToggle => {
                     draw_color_wheel_button(
@@ -1529,11 +1581,13 @@ pub fn tooltip_for_hit(
         },
         ToolbarHit::ColorSlot(ColorChannel::Stroke) => Some(("描边".to_owned(), None)),
         ToolbarHit::ColorSlot(ColorChannel::Fill) => Some(("填充".to_owned(), None)),
+        ToolbarHit::LinkFillColor => Some(("关联颜色".to_owned(), None)),
         ToolbarHit::ColorPickerToggle => Some(("拾色器".to_owned(), None)),
         ToolbarHit::Slider(kind) => {
             let label = match kind {
                 SliderKind::StrokeWidth => "粗细",
-                SliderKind::Opacity => "透明度",
+                SliderKind::StrokeOpacity => "边透",
+                SliderKind::FillOpacity => "填透",
                 SliderKind::FontSize => "字号",
                 SliderKind::MosaicBlock => "块度",
                 SliderKind::LoupeZoom => "倍率",
@@ -1785,13 +1839,13 @@ fn draw_color_slot_badge(
     fill_checker_circle(pixmap, cx, cy, radius, scale);
 
     if hollow_ring {
-        // Stroke channel: thick colored ring + dark inner hole.
+        // Stroke channel: vivid colored ring + dark inner hole (opacity is controlled by 边透 slider).
         if let Some(ring) = PathBuilder::from_circle(cx, cy, radius - 2.0) {
             let mut p = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
-            p.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+            p.set_color_rgba8(rgba[0], rgba[1], rgba[2], 255);
             let st = Stroke {
                 width: 4.0,
                 ..Stroke::default()
@@ -1806,34 +1860,15 @@ fn draw_color_slot_badge(
             p.set_color_rgba8(20, 22, 26, 238);
             pixmap.fill_path(&hole, &p, FillRule::Winding, xf, None);
         }
-    } else if rgba[3] > 0 {
-        // Fill / primary channel: solid RGBA disc over checkerboard.
+    } else {
+        // Fill / primary channel: always show the direct vivid RGB swatch (opacity has its own slider).
         if let Some(disc) = PathBuilder::from_circle(cx, cy, radius) {
             let mut p = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
-            p.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+            p.set_color_rgba8(rgba[0], rgba[1], rgba[2], 255);
             pixmap.fill_path(&disc, &p, FillRule::Winding, xf, None);
-        }
-    } else {
-        // Zero alpha (no fill): crisp red diagonal slash across checkerboard disc.
-        let d = radius * 0.68;
-        let mut pb = PathBuilder::new();
-        pb.move_to(cx - d, cy + d);
-        pb.line_to(cx + d, cy - d);
-        if let Some(slash) = pb.finish() {
-            let mut p = Paint {
-                anti_alias: true,
-                ..Paint::default()
-            };
-            p.set_color_rgba8(STATUS_RED.0, STATUS_RED.1, STATUS_RED.2, 240);
-            let st = Stroke {
-                width: 2.0,
-                line_cap: LineCap::Round,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&slash, &p, &st, xf, None);
         }
     }
 
@@ -2468,11 +2503,11 @@ mod tests {
     #[test]
     fn snap_slider_magnetically_snaps_and_smoothly_interpolates() {
         let slider = SnapSlider {
-            kind: SliderKind::Opacity,
+            kind: SliderKind::FillOpacity,
             min: 0.0,
             max: 100.0,
             snaps: SNAPS_OPACITY,
-            label: "透明",
+            label: "填透",
             label_x: 0.0,
             label_w: 26.0,
             track_x: 100.0,
@@ -2537,8 +2572,10 @@ mod tests {
         );
         assert!(layout.attr_rect.is_some());
         assert!(layout.picker_rect.is_some());
+        assert!(layout.item_rect(ToolbarHit::LinkFillColor).is_some());
         assert!(layout.slider(SliderKind::StrokeWidth).is_some());
-        assert!(layout.slider(SliderKind::Opacity).is_some());
+        assert!(layout.slider(SliderKind::StrokeOpacity).is_some());
+        assert!(layout.slider(SliderKind::FillOpacity).is_some());
         assert!(layout.sv_rect().is_some());
         assert!(layout.hue_rect().is_some());
 
@@ -2630,9 +2667,11 @@ mod tests {
             ToolbarHit::Action(ToolbarAction::Done),
             ToolbarHit::ColorSlot(ColorChannel::Stroke),
             ToolbarHit::ColorSlot(ColorChannel::Fill),
+            ToolbarHit::LinkFillColor,
             ToolbarHit::ColorPickerToggle,
             ToolbarHit::Slider(SliderKind::StrokeWidth),
-            ToolbarHit::Slider(SliderKind::Opacity),
+            ToolbarHit::Slider(SliderKind::StrokeOpacity),
+            ToolbarHit::Slider(SliderKind::FillOpacity),
             ToolbarHit::Slider(SliderKind::FontSize),
             ToolbarHit::Slider(SliderKind::MosaicBlock),
             ToolbarHit::Slider(SliderKind::LoupeZoom),
@@ -2681,7 +2720,7 @@ mod tests {
             Shape::Crosshair
         );
         assert_eq!(
-            cursor_shape_for_toolbar_drag(ToolbarDrag::Slider(SliderKind::Opacity)),
+            cursor_shape_for_toolbar_drag(ToolbarDrag::Slider(SliderKind::FillOpacity)),
             Shape::Grabbing
         );
     }

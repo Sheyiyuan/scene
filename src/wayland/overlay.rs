@@ -28,7 +28,7 @@ use wayland_protocols::wp::{
 
 use crate::{
     action::{Action, Keymap},
-    annotate::{AnnotationDoc, AnnotationTool, LoupePart, PreviewViewport},
+    annotate::{AnnotationDoc, AnnotationStyle, AnnotationTool, LoupePart, PreviewViewport},
     geometry::{
         RectI, SelectionHandle, apply_selection_handle, hit_test_selection, normalize_rect,
         nudge_selection, physical_size, place_magnifier, snap_window_at,
@@ -327,6 +327,7 @@ impl CaptureOverlay {
         monitors: Vec<OverlayMonitor>,
         windows: Vec<ScreenRect>,
         initial_selection: Option<(usize, RectI)>,
+        initial_style: AnnotationStyle,
     ) -> Self {
         let phase = match initial_selection {
             Some((monitor_idx, rect)) if !rect.is_empty() => {
@@ -348,7 +349,7 @@ impl CaptureOverlay {
             cursor_pos: (0.0, 0.0),
             show_rgb: false,
             hovered_toolbar: None,
-            editor: CanvasEditor::new(true, None),
+            editor: CanvasEditor::new_with_style(true, None, initial_style),
             cached_crop: None,
             last_click: None,
         }
@@ -361,6 +362,7 @@ impl CaptureOverlay {
         monitor: OverlayMonitor,
         canvas_rect: RectI,
         initial_doc: AnnotationDoc,
+        initial_style: AnnotationStyle,
         label: String,
     ) -> Self {
         let initial_tool = if initial_doc.is_empty() {
@@ -383,7 +385,12 @@ impl CaptureOverlay {
             cursor_pos: (0.0, 0.0),
             show_rgb: false,
             hovered_toolbar: None,
-            editor: CanvasEditor::with_doc(initial_doc, false, initial_tool),
+            editor: CanvasEditor::with_doc_and_style(
+                initial_doc,
+                false,
+                initial_tool,
+                initial_style,
+            ),
             cached_crop: None,
             last_click: None,
         }
@@ -828,7 +835,8 @@ impl CaptureOverlay {
         let clamped_x = ix.clamp(0, mon.logical_w as i32);
         let clamped_y = iy.clamp(0, mon.logical_h as i32);
         self.hovered_toolbar = None;
-        self.editor = CanvasEditor::new(true, None);
+        let prev_style = self.editor.style;
+        self.editor = CanvasEditor::new_with_style(true, None, prev_style);
         self.cached_crop = None;
         self.phase = OverlayPhase::DraggingNew {
             monitor_idx,

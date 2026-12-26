@@ -8,6 +8,11 @@ pub mod render;
 
 pub use render::{PreviewViewport, render_doc_on_pixmap, render_onto_rgba};
 
+use std::{
+    env, fs, io,
+    path::{Path, PathBuf},
+};
+
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of undo/redo snapshots retained by [`AnnotationDoc`].
@@ -40,8 +45,10 @@ pub const PICKER_PRESETS: [[u8; 4]; 9] = [
     [24, 26, 32, 255], // Deep charcoal
 ];
 
-/// Default interior fill color for shapes (alpha = 0 means no fill).
-pub const DEFAULT_FILL_COLOR: [u8; 4] = [200, 245, 38, 0];
+/// Default interior fill color for shapes (Scene lime RGB, alpha = 0 means no fill).
+pub const DEFAULT_FILL_COLOR: [u8; 4] = [COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 0];
+/// Default unlinked interior fill RGB (Scene lime `#c8f526`).
+pub const DEFAULT_UNLINKED_FILL_RGB: [u8; 3] = [COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2]];
 
 /// Minimum allowed sampled source half-width / half-height for [`AnnotationKind::Loupe`] (logical px).
 pub const LOUPE_SRC_MIN_HALF: f32 = 6.0;
@@ -65,6 +72,16 @@ pub const LOUPE_CALLOUT_THRESHOLD: f32 = 8.0;
 #[inline]
 const fn default_fill_color() -> [u8; 4] {
     DEFAULT_FILL_COLOR
+}
+
+#[inline]
+const fn default_link_fill_color() -> bool {
+    true
+}
+
+#[inline]
+const fn default_unlinked_fill_rgb() -> [u8; 3] {
+    DEFAULT_UNLINKED_FILL_RGB
 }
 
 #[inline]
@@ -146,9 +163,15 @@ impl StrokePreset {
 pub struct AnnotationStyle {
     /// Straight-alpha RGBA8 stroke / primary ink color (`color[3]` controls stroke/ink opacity).
     pub color: [u8; 4],
-    /// Independent straight-alpha RGBA8 interior fill color (`fill_color[3] == 0` disables fill).
+    /// Independent straight-alpha RGBA8 interior fill color (`fill_color[3]` controls fill opacity).
     #[serde(default = "default_fill_color")]
     pub fill_color: [u8; 4],
+    /// When `true` (default), fill RGB stays synchronized with stroke RGB; opacity stays independent.
+    #[serde(default = "default_link_fill_color")]
+    pub link_fill_color: bool,
+    /// Preserved independent fill RGB restored whenever [`Self::link_fill_color`] is toggled off.
+    #[serde(default = "default_unlinked_fill_rgb")]
+    pub unlinked_fill_rgb: [u8; 3],
     /// Logical stroke width (`0.0..=24.0`; `0.0` allows borderless filled shapes).
     pub stroke_width: f32,
     /// Logical text/badge font size (`12.0..=48.0`).
@@ -168,8 +191,10 @@ pub struct AnnotationStyle {
 impl Default for AnnotationStyle {
     fn default() -> Self {
         Self {
-            color: COLOR_RED,
+            color: COLOR_LIME,
             fill_color: DEFAULT_FILL_COLOR,
+            link_fill_color: true,
+            unlinked_fill_rgb: DEFAULT_UNLINKED_FILL_RGB,
             stroke_width: StrokePreset::Medium.stroke_width(),
             font_size: StrokePreset::Medium.font_size(),
             mosaic_block: 12,
@@ -181,6 +206,76 @@ impl Default for AnnotationStyle {
 }
 
 impl AnnotationStyle {
+    /// Effective straight RGBA8 interior fill color respecting [`Self::link_fill_color`].
+    #[inline]
+    pub const fn effective_fill_color(&self) -> [u8; 4] {
+        if self.link_fill_color {
+            [
+                self.color[0],
+                self.color[1],
+                self.color[2],
+                self.fill_color[3],
+            ]
+        } else {
+            self.fill_color
+        }
+    }
+
+    /// Update stroke/primary RGB while preserving stroke opacity.
+    ///
+    /// When [`Self::link_fill_color`] is `true`, keeps `fill_color[0..3]` synchronized without
+    /// altering `fill_color[3]`.
+    pub fn set_stroke_rgb(&mut self, r: u8, g: u8, b: u8) {
+        self.color[0] = r;
+        self.color[1] = g;
+        self.color[2] = b;
+        if self.link_fill_color {
+            self.fill_color[0] = r;
+            self.fill_color[1] = g;
+            self.fill_color[2] = b;
+        }
+    }
+
+    /// Update independent fill RGB while preserving fill opacity.
+    ///
+    /// Automatically unlinks fill color from stroke color and records `[r, g, b]` in
+    /// [`Self::unlinked_fill_rgb`].
+    pub fn set_fill_rgb(&mut self, r: u8, g: u8, b: u8) {
+        self.link_fill_color = false;
+        self.unlinked_fill_rgb = [r, g, b];
+        self.fill_color[0] = r;
+        self.fill_color[1] = g;
+        self.fill_color[2] = b;
+    }
+
+    /// Toggle [`Self::link_fill_color`] losslessly without altering stroke or fill opacity.
+    pub fn toggle_link_fill_color(&mut self) {
+        if self.link_fill_color {
+            self.fill_color[0] = self.unlinked_fill_rgb[0];
+            self.fill_color[1] = self.unlinked_fill_rgb[1];
+            self.fill_color[2] = self.unlinked_fill_rgb[2];
+            self.link_fill_color = false;
+        } else {
+            self.unlinked_fill_rgb = [self.fill_color[0], self.fill_color[1], self.fill_color[2]];
+            self.fill_color[0] = self.color[0];
+            self.fill_color[1] = self.color[1];
+            self.fill_color[2] = self.color[2];
+            self.link_fill_color = true;
+        }
+    }
+
+    /// Update stroke/primary alpha independently (`0..=255`).
+    #[inline]
+    pub fn set_stroke_alpha(&mut self, alpha: u8) {
+        self.color[3] = alpha;
+    }
+
+    /// Update interior fill alpha independently (`0..=255`).
+    #[inline]
+    pub fn set_fill_alpha(&mut self, alpha: u8) {
+        self.fill_color[3] = alpha;
+    }
+
     /// Apply a [`StrokePreset`] to both `stroke_width` and `font_size`.
     pub fn apply_preset(&mut self, preset: StrokePreset) {
         self.stroke_width = preset.stroke_width();
@@ -196,12 +291,41 @@ impl AnnotationStyle {
     /// Return a copy with the specified straight RGBA8 stroke/primary color.
     pub const fn with_color(mut self, color: [u8; 4]) -> Self {
         self.color = color;
+        if self.link_fill_color {
+            self.fill_color[0] = color[0];
+            self.fill_color[1] = color[1];
+            self.fill_color[2] = color[2];
+        }
         self
     }
 
-    /// Return a copy with the specified straight RGBA8 interior fill color.
+    /// Return a copy with an explicit independent RGBA8 interior fill color.
     pub const fn with_fill_color(mut self, fill_color: [u8; 4]) -> Self {
+        self.link_fill_color = false;
+        self.unlinked_fill_rgb = [fill_color[0], fill_color[1], fill_color[2]];
         self.fill_color = fill_color;
+        self
+    }
+
+    /// Clamp numeric fields to valid interactive ranges (used after loading persisted JSON).
+    pub fn sanitized(mut self) -> Self {
+        self.stroke_width = if self.stroke_width.is_finite() {
+            self.stroke_width.clamp(0.0, 24.0)
+        } else {
+            StrokePreset::Medium.stroke_width()
+        };
+        self.font_size = if self.font_size.is_finite() {
+            self.font_size.clamp(12.0, 48.0)
+        } else {
+            StrokePreset::Medium.font_size()
+        };
+        self.mosaic_block = self.mosaic_block.clamp(4, 32);
+        self.loupe_zoom = sanitize_loupe_zoom(self.loupe_zoom);
+        if self.link_fill_color {
+            self.fill_color[0] = self.color[0];
+            self.fill_color[1] = self.color[1];
+            self.fill_color[2] = self.color[2];
+        }
         self
     }
 
@@ -469,6 +593,45 @@ fn sanitize_loupe_zoom(zoom: f32) -> f32 {
     } else {
         2.5
     }
+}
+
+/// Default persistence path for the user's most recent [`AnnotationStyle`]:
+/// `${XDG_STATE_HOME:-$HOME/.local/state}/scene/style.json`.
+pub fn default_style_path() -> PathBuf {
+    if let Some(state_dir) = env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(state_dir).join("scene").join("style.json");
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".local/state/scene/style.json");
+    }
+    PathBuf::from(".local/state/scene/style.json")
+}
+
+/// Load a persisted [`AnnotationStyle`] from `path`, falling back to [`AnnotationStyle::default`]
+/// if the file does not exist or cannot be parsed.
+pub fn load_persisted_style(path: &Path) -> AnnotationStyle {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return AnnotationStyle::default();
+    };
+    serde_json::from_str::<AnnotationStyle>(&raw)
+        .map(AnnotationStyle::sanitized)
+        .unwrap_or_default()
+}
+
+/// Atomically persist `style` as JSON to `path` (creating parent directories as needed).
+pub fn save_persisted_style(path: &Path, style: &AnnotationStyle) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_string_pretty(&style.sanitized()).map_err(io::Error::other)?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("style.json");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    fs::write(&tmp, json.as_bytes())?;
+    fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// Ordered collection of non-destructive vector annotations with bounded Undo/Redo history.
@@ -1551,5 +1714,56 @@ mod tests {
             doc.hit_test(300.0, 300.0, 6.0),
             Some((loupe, Some(LoupePart::View)))
         );
+    }
+
+    #[test]
+    fn default_style_is_scene_lime_with_linked_fill_and_persists_cleanly() {
+        let mut s = AnnotationStyle::default();
+        assert_eq!(s.color, COLOR_LIME);
+        assert_eq!(
+            s.fill_color,
+            [COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 0]
+        );
+        assert!(s.link_fill_color);
+        assert_eq!(
+            s.effective_fill_color(),
+            [COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 0]
+        );
+
+        // While linked, updating stroke RGB synchronizes fill RGB without touching fill alpha.
+        s.set_fill_alpha(96);
+        s.set_stroke_rgb(56, 189, 248);
+        assert_eq!(s.color, [56, 189, 248, 255]);
+        assert_eq!(s.effective_fill_color(), [56, 189, 248, 96]);
+
+        // Picking an explicit fill color unlinks and preserves stroke RGB + independent alphas.
+        s.set_fill_rgb(255, 69, 58);
+        assert!(!s.link_fill_color);
+        assert_eq!(s.unlinked_fill_rgb, [255, 69, 58]);
+        assert_eq!(s.effective_fill_color(), [255, 69, 58, 96]);
+        assert_eq!(s.color, [56, 189, 248, 255]);
+
+        // Re-linking backs up fill RGB and syncs fill RGB to stroke; unlinking restores red losslessly!
+        s.toggle_link_fill_color();
+        assert!(s.link_fill_color);
+        assert_eq!(s.effective_fill_color(), [56, 189, 248, 96]);
+        s.toggle_link_fill_color();
+        assert!(!s.link_fill_color);
+        assert_eq!(s.effective_fill_color(), [255, 69, 58, 96]);
+
+        // Style persistence round-trip via temporary style.json.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "scene-style-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = tmp_dir.join("scene").join("style.json");
+        assert_eq!(load_persisted_style(&path), AnnotationStyle::default());
+        save_persisted_style(&path, &s).unwrap();
+        assert_eq!(load_persisted_style(&path), s);
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

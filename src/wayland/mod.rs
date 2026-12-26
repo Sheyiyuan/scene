@@ -214,6 +214,8 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         text_engine: TextEngine::new(),
         history: HistoryStore::default(),
         history_logical_sizes: HashMap::new(),
+        style_path: crate::annotate::default_style_path(),
+        last_style: crate::annotate::load_persisted_style(&crate::annotate::default_style_path()),
         tray,
 
         overlay: None,
@@ -312,6 +314,8 @@ pub struct DaemonState {
     text_engine: TextEngine,
     history: HistoryStore,
     history_logical_sizes: HashMap<u64, (u32, u32)>,
+    style_path: PathBuf,
+    last_style: crate::annotate::AnnotationStyle,
     tray: Option<TrayHandle>,
 
     overlay: Option<CaptureOverlay>,
@@ -334,6 +338,16 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
+    fn persist_style_if_changed(&mut self, style: crate::annotate::AnnotationStyle) {
+        let style = style.sanitized();
+        if self.last_style != style {
+            self.last_style = style;
+            if let Err(err) = crate::annotate::save_persisted_style(&self.style_path, &style) {
+                eprintln!("scene: failed to persist annotation style: {err}");
+            }
+        }
+    }
+
     fn viewporter_proxy(&self) -> Option<&WpViewporter> {
         self.viewporter.as_ref().and_then(|g| g.get().ok())
     }
@@ -1325,6 +1339,7 @@ impl DaemonState {
             }
             pin.stop_drag();
             pin.annotating = true;
+            pin.editor.set_default_style(self.last_style);
             if pin.editor.active_tool.is_none() {
                 pin.editor.active_tool = Some(AnnotationTool::Arrow);
             }
@@ -1560,6 +1575,7 @@ impl DaemonState {
             monitors,
             window_rects,
             initial_selection,
+            self.last_style,
         ));
         let _ = self.conn.flush();
         Ok(json!({ "overlay_active": true }))
@@ -1682,6 +1698,7 @@ impl DaemonState {
             mon,
             canvas_rect,
             initial_doc,
+            self.last_style,
             label,
         ));
         let _ = self.conn.flush();
@@ -1934,6 +1951,7 @@ impl DaemonState {
             label,
             image,
             initial_doc,
+            self.last_style,
             margin_x,
             margin_y,
             base_w,
@@ -3058,6 +3076,9 @@ impl PointerHandler for DaemonState {
                             .map_or(OverlayPointerOutcome::None, |ov| {
                                 ov.on_left_press(mon_idx, event.position)
                             });
+                        if let Some(style) = self.overlay.as_ref().map(|ov| ov.editor.style) {
+                            self.persist_style_if_changed(style);
+                        }
                         self.handle_overlay_pointer_outcome(outcome, Some(serial));
                     }
                     PointerEventKind::Release { button, serial, .. } if button == BTN_LEFT => {
@@ -3067,6 +3088,9 @@ impl PointerHandler for DaemonState {
                             .map_or(OverlayPointerOutcome::None, |ov| {
                                 ov.on_left_release(mon_idx, event.position)
                             });
+                        if let Some(style) = self.overlay.as_ref().map(|ov| ov.editor.style) {
+                            self.persist_style_if_changed(style);
+                        }
                         self.handle_overlay_pointer_outcome(outcome, Some(serial));
                     }
                     PointerEventKind::Press { button, serial, .. } if button == BTN_RIGHT => {
@@ -3158,12 +3182,18 @@ impl PointerHandler for DaemonState {
                         }
                     }
                     PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                        let mut ended_style = None;
                         if let Some(id) = pin_id
                             && let Some(pin) = self.pins.iter_mut().find(|p| p.id == id)
                             && pin.editor.end_toolbar_drag()
-                            && let Some(tb) = &mut self.pin_toolbar
                         {
-                            tb.needs_redraw = true;
+                            ended_style = Some(pin.editor.style);
+                            if let Some(tb) = &mut self.pin_toolbar {
+                                tb.needs_redraw = true;
+                            }
+                        }
+                        if let Some(style) = ended_style {
+                            self.persist_style_if_changed(style);
                         }
                     }
                     _ => {}
@@ -3471,10 +3501,15 @@ impl DaemonState {
             },
             other => {
                 let mut ended_text = false;
+                let mut next_style = None;
                 if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
                     let (_, ended) = pin.editor.apply_toolbar_hit(other);
                     ended_text = ended;
+                    next_style = Some(pin.editor.style);
                     pin.mark_dirty();
+                }
+                if let Some(style) = next_style {
+                    self.persist_style_if_changed(style);
                 }
                 if ended_text {
                     self.disable_ime();

@@ -393,7 +393,16 @@ impl CanvasEditor {
     /// - `allow_none_tool = true`: used in `CaptureOverlay` screenshot mode (`None` = selection adjust).
     /// - `allow_none_tool = false`: used in `PinWindow` annotation mode and standalone `scene annotate`.
     pub fn new(allow_none_tool: bool, initial_tool: Option<AnnotationTool>) -> Self {
-        let style = AnnotationStyle::default();
+        Self::new_with_style(allow_none_tool, initial_tool, AnnotationStyle::default())
+    }
+
+    /// Create a fresh editor pre-seeded with a remembered [`AnnotationStyle`].
+    pub fn new_with_style(
+        allow_none_tool: bool,
+        initial_tool: Option<AnnotationTool>,
+        style: AnnotationStyle,
+    ) -> Self {
+        let style = style.sanitized();
         let picker_hsv = rgb_to_hsv(style.color[0], style.color[1], style.color[2]);
         Self {
             doc: AnnotationDoc::new(),
@@ -420,9 +429,30 @@ impl CanvasEditor {
         allow_none_tool: bool,
         initial_tool: Option<AnnotationTool>,
     ) -> Self {
-        let mut editor = Self::new(allow_none_tool, initial_tool);
+        Self::with_doc_and_style(
+            doc,
+            allow_none_tool,
+            initial_tool,
+            AnnotationStyle::default(),
+        )
+    }
+
+    /// Create an editor pre-populated with an existing [`AnnotationDoc`] and remembered [`AnnotationStyle`].
+    pub fn with_doc_and_style(
+        doc: AnnotationDoc,
+        allow_none_tool: bool,
+        initial_tool: Option<AnnotationTool>,
+        style: AnnotationStyle,
+    ) -> Self {
+        let mut editor = Self::new_with_style(allow_none_tool, initial_tool, style);
         editor.doc = doc;
         editor
+    }
+
+    /// Update the editor's default style (e.g. when entering Pin annotation with latest persisted style).
+    pub fn set_default_style(&mut self, style: AnnotationStyle) {
+        self.style = style.sanitized();
+        self.sync_picker_hsv_from_current_channel();
     }
 
     pub fn is_text_editing(&self) -> bool {
@@ -618,6 +648,10 @@ impl CanvasEditor {
                 self.sync_picker_hsv_from_current_channel();
                 (true, false)
             }
+            ToolbarHit::LinkFillColor => {
+                self.toggle_link_fill_color();
+                (true, false)
+            }
             ToolbarHit::ColorPickerToggle => {
                 self.color_picker_open = !self.color_picker_open;
                 if self.color_picker_open {
@@ -688,34 +722,26 @@ impl CanvasEditor {
         let channel = self.effective_color_channel();
         self.apply_style_change(is_drag, |st| match channel {
             ColorChannel::Stroke => {
-                let alpha = if st.color[3] == 0 { 255 } else { st.color[3] };
-                st.color = [rgb[0], rgb[1], rgb[2], alpha];
+                st.set_stroke_rgb(rgb[0], rgb[1], rgb[2]);
             }
             ColorChannel::Fill => {
-                // When picking a fill color while fill was completely transparent, auto-raise
-                // opacity to ~50% (128) so the user immediately sees the chosen fill color.
-                let alpha = if st.fill_color[3] == 0 {
-                    128
-                } else {
-                    st.fill_color[3]
-                };
-                st.fill_color = [rgb[0], rgb[1], rgb[2], alpha];
+                st.set_fill_rgb(rgb[0], rgb[1], rgb[2]);
             }
         })
     }
 
     fn apply_slider_value(&mut self, kind: SliderKind, value: f32, is_drag: bool) -> bool {
-        let channel = self.effective_color_channel();
         self.apply_style_change(is_drag, |st| match kind {
             SliderKind::StrokeWidth => {
                 *st = st.with_stroke_width(value);
             }
-            SliderKind::Opacity => {
+            SliderKind::StrokeOpacity => {
                 let alpha = (value.clamp(0.0, 100.0) * 255.0 / 100.0).round() as u8;
-                match channel {
-                    ColorChannel::Stroke => st.color[3] = alpha,
-                    ColorChannel::Fill => st.fill_color[3] = alpha,
-                }
+                st.set_stroke_alpha(alpha);
+            }
+            SliderKind::FillOpacity => {
+                let alpha = (value.clamp(0.0, 100.0) * 255.0 / 100.0).round() as u8;
+                st.set_fill_alpha(alpha);
             }
             SliderKind::FontSize => {
                 *st = st.with_font_size(value);
@@ -727,6 +753,11 @@ impl CanvasEditor {
                 *st = st.with_loupe_zoom(value);
             }
         })
+    }
+
+    pub fn toggle_link_fill_color(&mut self) {
+        self.apply_style_change(false, AnnotationStyle::toggle_link_fill_color);
+        self.sync_picker_hsv_from_current_channel();
     }
 
     pub fn set_color(&mut self, color: [u8; 4]) {
@@ -1730,17 +1761,19 @@ mod tests {
         ed.on_release();
         assert_eq!(ed.selected_item, Some(0));
 
-        // Switch to Fill channel, open HSV picker, and pick a preset color -> auto-raises fill alpha!
+        // Switch to Fill channel, open HSV picker, and pick a preset color -> unlinks fill RGB
+        // while keeping fill alpha strictly controlled by the FillOpacity slider!
         ed.apply_toolbar_hit(ToolbarHit::ColorSlot(ColorChannel::Fill));
         assert_eq!(ed.active_color_channel, ColorChannel::Fill);
         ed.apply_toolbar_hit(ToolbarHit::ColorSlot(ColorChannel::Fill));
         assert!(ed.color_picker_open);
         ed.apply_toolbar_hit(ToolbarHit::PickerPreset(4)); // Cyan
-        let fill_after = ed.doc.get(0).unwrap().style.fill_color;
+        let fill_after = ed.doc.get(0).unwrap().style.effective_fill_color();
         assert_eq!(&fill_after[..3], &[56, 189, 248]);
-        assert!(fill_after[3] > 0);
+        assert_eq!(fill_after[3], 0);
+        assert!(!ed.doc.get(0).unwrap().style.link_fill_color);
 
-        // Dragging the StrokeWidth slider across multiple motion steps collapses into a single undo!
+        // Adjust independent FillOpacity slider to 50% (128).
         let layout = ToolbarLayout::compute_for_overlay(
             RectI::new(20, 20, 400, 300),
             1280,
@@ -1748,6 +1781,31 @@ mod tests {
             ToolbarMode::Overlay,
             ed.toolbar_state(),
         );
+        let fop = layout.slider(SliderKind::FillOpacity).unwrap();
+        assert!(ed.begin_toolbar_drag(
+            &layout,
+            ToolbarHit::Slider(SliderKind::FillOpacity),
+            (fop.x_from_value(50.0) as f64, fop.center_y as f64),
+        ));
+        assert!(ed.end_toolbar_drag());
+        assert_eq!(ed.doc.get(0).unwrap().style.fill_color[3], 128);
+        assert_eq!(ed.doc.get(0).unwrap().style.color[3], 255);
+
+        // Toggling LinkFillColor on syncs fill RGB to stroke RGB; toggling off restores Cyan!
+        ed.apply_toolbar_hit(ToolbarHit::LinkFillColor);
+        assert!(ed.doc.get(0).unwrap().style.link_fill_color);
+        assert_eq!(
+            &ed.doc.get(0).unwrap().style.effective_fill_color()[..3],
+            &ed.doc.get(0).unwrap().style.color[..3]
+        );
+        ed.apply_toolbar_hit(ToolbarHit::LinkFillColor);
+        assert!(!ed.doc.get(0).unwrap().style.link_fill_color);
+        assert_eq!(
+            &ed.doc.get(0).unwrap().style.effective_fill_color()[..3],
+            &[56, 189, 248]
+        );
+
+        // Dragging the StrokeWidth slider across multiple motion steps collapses into a single undo!
         let sl = layout.slider(SliderKind::StrokeWidth).unwrap();
         let x0 = sl.x_from_value(0.0);
         assert!(ed.begin_toolbar_drag(

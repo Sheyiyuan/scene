@@ -77,6 +77,8 @@ pub enum IconKind {
     Undo,
     Redo,
     Annotate,
+    Link,
+    Unlink,
 }
 
 #[inline]
@@ -962,6 +964,69 @@ pub fn draw_icon(
                 pixmap.stroke_path(&path, &paint, &stroke, xf, None);
             }
         }
+        IconKind::Link => {
+            // Two interlocked 45° chain loops.
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.08, cy + r * 0.36);
+            pb.line_to(cx - r * 0.34, cy + r * 0.62);
+            pb.cubic_to(
+                cx - r * 0.56,
+                cy + r * 0.84,
+                cx - r * 0.84,
+                cy + r * 0.56,
+                cx - r * 0.62,
+                cy + r * 0.34,
+            );
+            pb.line_to(cx - r * 0.36, cy + r * 0.08);
+
+            pb.move_to(cx + r * 0.08, cy - r * 0.36);
+            pb.line_to(cx + r * 0.34, cy - r * 0.62);
+            pb.cubic_to(
+                cx + r * 0.56,
+                cy - r * 0.84,
+                cx + r * 0.84,
+                cy - r * 0.56,
+                cx + r * 0.62,
+                cy - r * 0.34,
+            );
+            pb.line_to(cx + r * 0.36, cy - r * 0.08);
+
+            pb.move_to(cx - r * 0.28, cy + r * 0.28);
+            pb.line_to(cx + r * 0.28, cy - r * 0.28);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+            }
+        }
+        IconKind::Unlink => {
+            // Two separated diagonal chain loops with a clean center break.
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.12, cy + r * 0.40);
+            pb.line_to(cx - r * 0.36, cy + r * 0.64);
+            pb.cubic_to(
+                cx - r * 0.58,
+                cy + r * 0.86,
+                cx - r * 0.86,
+                cy + r * 0.58,
+                cx - r * 0.64,
+                cy + r * 0.36,
+            );
+            pb.line_to(cx - r * 0.40, cy + r * 0.12);
+
+            pb.move_to(cx + r * 0.12, cy - r * 0.40);
+            pb.line_to(cx + r * 0.36, cy - r * 0.64);
+            pb.cubic_to(
+                cx + r * 0.58,
+                cy - r * 0.86,
+                cx + r * 0.86,
+                cy - r * 0.58,
+                cx + r * 0.64,
+                cy - r * 0.36,
+            );
+            pb.line_to(cx + r * 0.40, cy - r * 0.12);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+            }
+        }
     }
 }
 
@@ -1783,6 +1848,8 @@ mod tests {
             IconKind::Undo,
             IconKind::Redo,
             IconKind::Annotate,
+            IconKind::Link,
+            IconKind::Unlink,
         ];
         for (i, icon) in all_icons.into_iter().enumerate() {
             draw_icon(
