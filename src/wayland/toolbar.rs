@@ -8,7 +8,10 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
 
 use crate::{
     action::{Action, Keymap},
-    annotate::{AnnotationStyle, AnnotationTool, LOUPE_ZOOM_PRESETS, PALETTE, StrokePreset},
+    annotate::{
+        AnnotationStyle, AnnotationTool, LOUPE_ZOOM_PRESETS, LoupeShape, PALETTE, ShapeFill,
+        StrokePreset,
+    },
     geometry::RectI,
     text::TextEngine,
     theme::{self, ACCENT_LIME, IconKind, ON_ACCENT, STATUS_RED, TEXT_PRIMARY},
@@ -42,6 +45,8 @@ pub enum ToolbarHit {
     Action(ToolbarAction),
     Color(usize),
     Stroke(StrokePreset),
+    ShapeFill(ShapeFill),
+    LoupeShape(LoupeShape),
     LoupeZoom(f32),
 }
 
@@ -53,6 +58,7 @@ pub struct ToolbarState {
     pub can_undo: bool,
     pub can_redo: bool,
     pub selected_item_active: bool,
+    pub selected_item_is_shape: bool,
     pub selected_item_is_loupe: bool,
 }
 
@@ -66,7 +72,16 @@ impl ToolbarState {
             )
     }
 
-    /// Show the extra loupe magnification selector pills (`1.5×` / `2.5×` / `4×`).
+    /// Show the three-state fill selector (`空心` · `半透` · `实心`) for `Rect` / `Ellipse`.
+    pub fn show_shape_fill(&self) -> bool {
+        !self.show_loupe_zoom()
+            && (matches!(
+                self.active_tool,
+                Some(AnnotationTool::Rect | AnnotationTool::Ellipse)
+            ) || self.selected_item_is_shape)
+    }
+
+    /// Show the loupe shape (`圆形` / `矩形`) and magnification (`1.5×` / `2.5×` / `4×`) pills.
     pub fn show_loupe_zoom(&self) -> bool {
         self.active_tool == Some(AnnotationTool::Loupe) || self.selected_item_is_loupe
     }
@@ -93,6 +108,8 @@ const SWATCH_GAP: f32 = 4.0;
 const SWATCH_RADIUS: f32 = 7.0;
 const PRESET_W: f32 = 26.0;
 const PRESET_H: f32 = 22.0;
+const FILL_PILL_W: f32 = 38.0;
+const LOUPE_SHAPE_W: f32 = 40.0;
 const ZOOM_W: f32 = 38.0;
 const ZOOM_H: f32 = 22.0;
 
@@ -151,15 +168,22 @@ impl ToolbarLayout {
     }
 
     /// Secondary attribute capsule logical dimensions `(width, height)`.
-    pub fn attr_size(show_loupe_zoom: bool) -> (f32, f32) {
+    pub fn attr_size(state: ToolbarState) -> (f32, f32) {
         let swatches_w = (PALETTE.len() as f32) * SWATCH_SLOT
             + (PALETTE.len().saturating_sub(1) as f32) * SWATCH_GAP;
-        let presets_w = 3.0 * PRESET_W + 2.0 * 4.0;
-        let mut w = ATTR_PAD_X * 2.0 + swatches_w + SEP_W + presets_w;
-        if show_loupe_zoom {
+        let mut w = ATTR_PAD_X * 2.0 + swatches_w;
+        if state.show_loupe_zoom() {
+            let shapes_w = 2.0 * LOUPE_SHAPE_W + 4.0;
             let zooms_w = (LOUPE_ZOOM_PRESETS.len() as f32) * ZOOM_W
                 + (LOUPE_ZOOM_PRESETS.len().saturating_sub(1) as f32) * 4.0;
-            w += SEP_W + zooms_w;
+            w += SEP_W + shapes_w + SEP_W + zooms_w;
+        } else {
+            let presets_w = 3.0 * PRESET_W + 2.0 * 4.0;
+            w += SEP_W + presets_w;
+            if state.show_shape_fill() {
+                let fills_w = 3.0 * FILL_PILL_W + 2.0 * 4.0;
+                w += SEP_W + fills_w;
+            }
         }
         (w, ATTR_H)
     }
@@ -184,7 +208,7 @@ impl ToolbarLayout {
     ) -> (u32, u32) {
         let (mw, mh) = Self::main_size(mode);
         let (aw, ah) = if state.show_attributes() {
-            let (w, h) = Self::attr_size(state.show_loupe_zoom());
+            let (w, h) = Self::attr_size(state);
             (w, ATTR_GAP_Y + h)
         } else {
             (0.0, 0.0)
@@ -209,7 +233,7 @@ impl ToolbarLayout {
         let (mw, mh) = Self::main_size(mode);
         let show_attr = state.show_attributes();
         let (aw, ah) = if show_attr {
-            Self::attr_size(state.show_loupe_zoom())
+            Self::attr_size(state)
         } else {
             (0.0, 0.0)
         };
@@ -275,7 +299,7 @@ impl ToolbarLayout {
         let (mw, mh) = Self::main_size(mode);
         let show_attr = state.show_attributes();
         let (aw, ah) = if show_attr {
-            Self::attr_size(state.show_loupe_zoom())
+            Self::attr_size(state)
         } else {
             (0.0, 0.0)
         };
@@ -409,7 +433,8 @@ impl ToolbarLayout {
         let mut attr_seps = Vec::new();
         if let Some((ax, ay)) = attr_origin {
             let show_loupe = state.show_loupe_zoom();
-            let (aw, ah) = Self::attr_size(show_loupe);
+            let show_fill = state.show_shape_fill();
+            let (aw, ah) = Self::attr_size(state);
             attr_rect = Some((ax, ay, aw, ah));
 
             let mut acx = ax + ATTR_PAD_X;
@@ -428,32 +453,27 @@ impl ToolbarLayout {
                 }
             }
 
-            attr_seps.push(acx + SEP_W * 0.5);
-            acx += SEP_W;
-
-            let py = ay + (ah - PRESET_H) * 0.5;
-            for (i, preset) in [
-                StrokePreset::Small,
-                StrokePreset::Medium,
-                StrokePreset::Large,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                items.push(HitItem {
-                    hit: ToolbarHit::Stroke(preset),
-                    x: acx,
-                    y: py,
-                    w: PRESET_W,
-                    h: PRESET_H,
-                });
-                acx += PRESET_W;
-                if i < 2 {
-                    acx += 4.0;
-                }
-            }
-
             if show_loupe {
+                attr_seps.push(acx + SEP_W * 0.5);
+                acx += SEP_W;
+                let py = ay + (ah - PRESET_H) * 0.5;
+                for (i, shape) in [LoupeShape::Circle, LoupeShape::RoundedRect]
+                    .into_iter()
+                    .enumerate()
+                {
+                    items.push(HitItem {
+                        hit: ToolbarHit::LoupeShape(shape),
+                        x: acx,
+                        y: py,
+                        w: LOUPE_SHAPE_W,
+                        h: PRESET_H,
+                    });
+                    acx += LOUPE_SHAPE_W;
+                    if i == 0 {
+                        acx += 4.0;
+                    }
+                }
+
                 attr_seps.push(acx + SEP_W * 0.5);
                 acx += SEP_W;
                 let zy = ay + (ah - ZOOM_H) * 0.5;
@@ -468,6 +488,52 @@ impl ToolbarLayout {
                     acx += ZOOM_W;
                     if i + 1 < LOUPE_ZOOM_PRESETS.len() {
                         acx += 4.0;
+                    }
+                }
+            } else {
+                attr_seps.push(acx + SEP_W * 0.5);
+                acx += SEP_W;
+
+                let py = ay + (ah - PRESET_H) * 0.5;
+                for (i, preset) in [
+                    StrokePreset::Small,
+                    StrokePreset::Medium,
+                    StrokePreset::Large,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    items.push(HitItem {
+                        hit: ToolbarHit::Stroke(preset),
+                        x: acx,
+                        y: py,
+                        w: PRESET_W,
+                        h: PRESET_H,
+                    });
+                    acx += PRESET_W;
+                    if i < 2 {
+                        acx += 4.0;
+                    }
+                }
+
+                if show_fill {
+                    attr_seps.push(acx + SEP_W * 0.5);
+                    acx += SEP_W;
+                    for (i, fill) in [ShapeFill::Outline, ShapeFill::Translucent, ShapeFill::Solid]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        items.push(HitItem {
+                            hit: ToolbarHit::ShapeFill(fill),
+                            x: acx,
+                            y: py,
+                            w: FILL_PILL_W,
+                            h: PRESET_H,
+                        });
+                        acx += FILL_PILL_W;
+                        if i < 2 {
+                            acx += 4.0;
+                        }
                     }
                 }
             }
@@ -755,6 +821,35 @@ impl ToolbarLayout {
                         pixmap, label, item.x, item.y, item.w, item.h, 11.0, true, fg, scale,
                     );
                 }
+                ToolbarHit::ShapeFill(fill) => {
+                    let selected = state.style.shape_fill == fill;
+                    draw_compact_pill(
+                        pixmap, item.x, item.y, item.w, item.h, selected, is_hovered, scale,
+                    );
+                    let label = match fill {
+                        ShapeFill::Outline => "空心",
+                        ShapeFill::Translucent => "半透",
+                        ShapeFill::Solid => "实心",
+                    };
+                    let fg = if selected { ON_ACCENT } else { TEXT_PRIMARY };
+                    text.draw_label_centered(
+                        pixmap, label, item.x, item.y, item.w, item.h, 10.5, false, fg, scale,
+                    );
+                }
+                ToolbarHit::LoupeShape(shape) => {
+                    let selected = state.style.loupe_shape == shape;
+                    draw_compact_pill(
+                        pixmap, item.x, item.y, item.w, item.h, selected, is_hovered, scale,
+                    );
+                    let label = match shape {
+                        LoupeShape::Circle => "圆形",
+                        LoupeShape::RoundedRect => "矩形",
+                    };
+                    let fg = if selected { ON_ACCENT } else { TEXT_PRIMARY };
+                    text.draw_label_centered(
+                        pixmap, label, item.x, item.y, item.w, item.h, 10.5, false, fg, scale,
+                    );
+                }
                 ToolbarHit::LoupeZoom(zoom) => {
                     let selected = (state.style.loupe_zoom - zoom).abs() < 0.15;
                     draw_compact_pill(
@@ -858,6 +953,21 @@ pub fn tooltip_for_hit(
                 StrokePreset::Small => "细线 / 小字",
                 StrokePreset::Medium => "中线 / 中字",
                 StrokePreset::Large => "粗线 / 大字",
+            };
+            Some((label.to_owned(), None))
+        }
+        ToolbarHit::ShapeFill(fill) => {
+            let label = match fill {
+                ShapeFill::Outline => "空心描边",
+                ShapeFill::Translucent => "半透明填充",
+                ShapeFill::Solid => "实心填充",
+            };
+            Some((label.to_owned(), None))
+        }
+        ToolbarHit::LoupeShape(shape) => {
+            let label = match shape {
+                LoupeShape::Circle => "圆形放大镜",
+                LoupeShape::RoundedRect => "矩形放大镜（自由宽高）",
             };
             Some((label.to_owned(), None))
         }
@@ -1068,10 +1178,12 @@ mod tests {
             can_undo: true,
             can_redo: false,
             selected_item_active: false,
+            selected_item_is_shape: false,
             selected_item_is_loupe: false,
         };
         assert!(state.show_attributes());
         assert!(state.show_loupe_zoom());
+        assert!(!state.show_shape_fill());
 
         let layout = ToolbarLayout::compute_for_overlay(
             RectI::new(200, 150, 600, 400),
@@ -1081,6 +1193,17 @@ mod tests {
             state,
         );
         assert!(layout.attr_rect.is_some());
+        assert!(
+            layout
+                .item_rect(ToolbarHit::LoupeShape(LoupeShape::Circle))
+                .is_some()
+        );
+        assert!(
+            layout
+                .item_rect(ToolbarHit::LoupeShape(LoupeShape::RoundedRect))
+                .is_some()
+        );
+        assert!(layout.item_rect(ToolbarHit::LoupeZoom(2.5)).is_some());
 
         // Hit-test every single generated item at its center.
         for item in &layout.items {
@@ -1088,6 +1211,34 @@ mod tests {
             let cy = (item.y + item.h * 0.5) as f64;
             assert_eq!(layout.hit_test(cx, cy), Some(item.hit));
             assert!(layout.contains_any_capsule(cx, cy));
+        }
+
+        // Rect / Ellipse exposes the 3 shape-fill pills alongside S/M/L and color swatches.
+        let shape_state = ToolbarState {
+            active_tool: Some(AnnotationTool::Rect),
+            style: AnnotationStyle::default().with_shape_fill(ShapeFill::Translucent),
+            can_undo: false,
+            can_redo: false,
+            selected_item_active: false,
+            selected_item_is_shape: false,
+            selected_item_is_loupe: false,
+        };
+        assert!(shape_state.show_shape_fill());
+        let shape_layout = ToolbarLayout::compute_for_overlay(
+            RectI::new(200, 150, 600, 400),
+            1920,
+            1080,
+            ToolbarMode::Overlay,
+            shape_state,
+        );
+        for fill in [ShapeFill::Outline, ShapeFill::Translucent, ShapeFill::Solid] {
+            let r = shape_layout
+                .item_rect(ToolbarHit::ShapeFill(fill))
+                .expect("shape fill pill missing");
+            assert_eq!(
+                shape_layout.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
+                Some(ToolbarHit::ShapeFill(fill))
+            );
         }
 
         // Render standalone pin toolbar onto a Pixmap at fractional scale 1.25x.
@@ -1098,7 +1249,7 @@ mod tests {
         standalone.draw(
             &mut pix,
             state,
-            Some(ToolbarHit::Tool(AnnotationTool::Loupe)),
+            Some(ToolbarHit::LoupeShape(LoupeShape::RoundedRect)),
             &mut text,
             1.25,
         );
@@ -1113,6 +1264,7 @@ mod tests {
             can_undo: false,
             can_redo: false,
             selected_item_active: false,
+            selected_item_is_shape: false,
             selected_item_is_loupe: false,
         };
         assert!(!state.show_attributes());
@@ -1153,6 +1305,11 @@ mod tests {
             ToolbarHit::Stroke(StrokePreset::Small),
             ToolbarHit::Stroke(StrokePreset::Medium),
             ToolbarHit::Stroke(StrokePreset::Large),
+            ToolbarHit::ShapeFill(ShapeFill::Outline),
+            ToolbarHit::ShapeFill(ShapeFill::Translucent),
+            ToolbarHit::ShapeFill(ShapeFill::Solid),
+            ToolbarHit::LoupeShape(LoupeShape::Circle),
+            ToolbarHit::LoupeShape(LoupeShape::RoundedRect),
             ToolbarHit::LoupeZoom(1.5),
             ToolbarHit::LoupeZoom(2.5),
             ToolbarHit::LoupeZoom(4.0),

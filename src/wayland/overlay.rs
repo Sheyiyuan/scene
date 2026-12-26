@@ -28,7 +28,7 @@ use wayland_protocols::wp::{
 
 use crate::{
     action::{Action, Keymap},
-    annotate::{AnnotationDoc, AnnotationTool, PreviewViewport},
+    annotate::{AnnotationDoc, AnnotationTool, LoupePart, PreviewViewport},
     geometry::{
         RectI, SelectionHandle, apply_selection_handle, hit_test_selection, normalize_rect,
         nudge_selection, physical_size, place_magnifier, snap_window_at,
@@ -995,7 +995,9 @@ impl CaptureOverlay {
                     return Shape::Default;
                 }
                 if self.editor.is_dragging() {
-                    return if self.editor.is_moving_item() {
+                    return if self.editor.is_resizing_loupe() {
+                        Shape::NwseResize
+                    } else if self.editor.is_moving_item() {
                         Shape::Grabbing
                     } else {
                         Shape::Crosshair
@@ -1042,8 +1044,12 @@ impl CaptureOverlay {
                         }
                     }
                     Some(AnnotationTool::Select) => {
-                        if self.editor.doc.hit_test(cx, cy, 8.0).is_some() {
-                            return Shape::Grab;
+                        if let Some((_, loupe_part)) = self.editor.doc.hit_test(cx, cy, 8.0) {
+                            return if loupe_part == Some(LoupePart::ResizeHandle) {
+                                Shape::NwseResize
+                            } else {
+                                Shape::Grab
+                            };
                         }
                         if !self.standalone
                             && let Some(handle) =
@@ -1055,13 +1061,17 @@ impl CaptureOverlay {
                         Shape::Default
                     }
                     Some(AnnotationTool::Loupe) => {
-                        if let Some((idx, Some(_))) = self.editor.doc.hit_test(cx, cy, 8.0)
+                        if let Some((idx, Some(part))) = self.editor.doc.hit_test(cx, cy, 8.0)
                             && matches!(
                                 self.editor.doc.get(idx).map(|a| &a.kind),
                                 Some(crate::annotate::AnnotationKind::Loupe { .. })
                             )
                         {
-                            return Shape::Grab;
+                            return if part == LoupePart::ResizeHandle {
+                                Shape::NwseResize
+                            } else {
+                                Shape::Grab
+                            };
                         }
                         if inside || self.standalone {
                             Shape::Crosshair

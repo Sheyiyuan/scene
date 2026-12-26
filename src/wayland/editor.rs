@@ -12,7 +12,8 @@ use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Rect, Stroke, Tra
 use crate::{
     annotate::{
         self, Annotation, AnnotationDoc, AnnotationKind, AnnotationStyle, AnnotationTool,
-        LoupePart, PALETTE, PreviewViewport, StrokePreset,
+        LOUPE_MAX_HALF, LOUPE_MIN_HALF, LoupePart, LoupeShape, PALETTE, PreviewViewport, ShapeFill,
+        StrokePreset,
     },
     image_io::RgbaImage,
     ime::{CaretRectLogical, TextInputState},
@@ -24,7 +25,10 @@ use super::toolbar::{ToolbarHit, ToolbarState};
 
 const DOUBLE_CLICK_MAX_MS: u64 = 320;
 const DOUBLE_CLICK_MAX_DIST: f32 = 8.0;
-const DEFAULT_LOUPE_RADIUS: f32 = 46.0;
+const DEFAULT_LOUPE_CIRCLE_RADIUS: f32 = 68.0;
+const DEFAULT_LOUPE_RECT_HALF_W: f32 = 80.0;
+const DEFAULT_LOUPE_RECT_HALF_H: f32 = 50.0;
+const LOUPE_CLICK_DRAG_THRESHOLD: f32 = 8.0;
 
 /// Live multiline text editing session backed by [`TextInputState`] (`zwp_text_input_v3`).
 #[derive(Debug, Clone)]
@@ -326,6 +330,8 @@ enum EditorDrag {
         tool: AnnotationTool,
         start_x: f32,
         start_y: f32,
+        cur_x: f32,
+        cur_y: f32,
     },
     MoveItem {
         idx: usize,
@@ -410,13 +416,28 @@ impl CanvasEditor {
         self.drag.is_some()
     }
 
-    /// Return `true` when actively translating an existing annotation or Loupe handle.
+    /// Return `true` when actively translating an existing annotation or Loupe lens/source.
     pub fn is_moving_item(&self) -> bool {
         matches!(self.drag, Some(EditorDrag::MoveItem { .. }))
     }
 
+    /// Return `true` when actively dragging a Loupe's bottom-right resize handle.
+    pub fn is_resizing_loupe(&self) -> bool {
+        matches!(
+            self.drag,
+            Some(EditorDrag::MoveItem {
+                loupe_part: Some(LoupePart::ResizeHandle),
+                ..
+            })
+        )
+    }
+
     pub fn toolbar_state(&self) -> ToolbarState {
         let selected_item = self.selected_item.and_then(|idx| self.doc.get(idx));
+        let selected_item_is_shape = matches!(
+            selected_item.map(|a| &a.kind),
+            Some(AnnotationKind::Rect { .. } | AnnotationKind::Ellipse { .. })
+        );
         let selected_item_is_loupe = matches!(
             selected_item.map(|a| &a.kind),
             Some(AnnotationKind::Loupe { .. })
@@ -431,6 +452,7 @@ impl CanvasEditor {
             can_undo: self.doc.can_undo(),
             can_redo: self.doc.can_redo(),
             selected_item_active: selected_item.is_some(),
+            selected_item_is_shape,
             selected_item_is_loupe,
         }
     }
@@ -492,6 +514,14 @@ impl CanvasEditor {
                 self.set_stroke_preset(preset);
                 (true, false)
             }
+            ToolbarHit::ShapeFill(fill) => {
+                self.set_shape_fill(fill);
+                (true, false)
+            }
+            ToolbarHit::LoupeShape(shape) => {
+                self.set_loupe_shape(shape);
+                (true, false)
+            }
             ToolbarHit::LoupeZoom(zoom) => {
                 self.set_loupe_zoom(zoom);
                 (true, false)
@@ -530,6 +560,26 @@ impl CanvasEditor {
             let mut next = item.style;
             next.apply_preset(preset);
             next.mosaic_block = self.style.mosaic_block;
+            self.doc.set_item_style(idx, next);
+        }
+    }
+
+    pub fn set_shape_fill(&mut self, fill: ShapeFill) {
+        self.style = self.style.with_shape_fill(fill);
+        if let Some(idx) = self.selected_item
+            && let Some(item) = self.doc.get(idx)
+        {
+            let next = item.style.with_shape_fill(fill);
+            self.doc.set_item_style(idx, next);
+        }
+    }
+
+    pub fn set_loupe_shape(&mut self, shape: LoupeShape) {
+        self.style = self.style.with_loupe_shape(shape);
+        if let Some(idx) = self.selected_item
+            && let Some(item) = self.doc.get(idx)
+        {
+            let next = item.style.with_loupe_shape(shape);
             self.doc.set_item_style(idx, next);
         }
     }
@@ -712,8 +762,9 @@ impl CanvasEditor {
                 EditorPointerEvent::StartedTextEdit
             }
             AnnotationTool::Loupe => {
-                // Even while Loupe tool is active, grabbing an existing Loupe's lens or source ring
-                // directly drags it (so users can place a Loupe and immediately pull it into Callout mode!).
+                // Even while Loupe tool is active, grabbing an existing Loupe's resize handle,
+                // lens, or source ring directly manipulates it (so users can immediately pull
+                // a newly drawn Loupe into Callout mode or resize it!).
                 if let Some((idx, Some(part))) = self.doc.hit_test(cx, cy, 8.0)
                     && matches!(
                         self.doc.get(idx).map(|a| &a.kind),
@@ -731,21 +782,16 @@ impl CanvasEditor {
                     return EditorPointerEvent::Handled;
                 }
 
+                // Start clean without popping up a fixed lens immediately: dragging grows the
+                // lens smoothly like Rect/Ellipse, while a quick click creates a default lens.
                 self.selected_item = None;
-                self.draft = Some(Annotation {
-                    id: 0,
-                    style: self.style,
-                    kind: AnnotationKind::loupe_in_place(
-                        cx,
-                        cy,
-                        DEFAULT_LOUPE_RADIUS,
-                        self.style.loupe_zoom,
-                    ),
-                });
+                self.draft = None;
                 self.drag = Some(EditorDrag::DrawShape {
                     tool: AnnotationTool::Loupe,
                     start_x: cx,
                     start_y: cy,
+                    cur_x: cx,
+                    cur_y: cy,
                 });
                 EditorPointerEvent::Handled
             }
@@ -791,6 +837,8 @@ impl CanvasEditor {
                     tool,
                     start_x: cx,
                     start_y: cy,
+                    cur_x: cx,
+                    cur_y: cy,
                 });
                 EditorPointerEvent::Handled
             }
@@ -814,6 +862,8 @@ impl CanvasEditor {
                     tool,
                     start_x: cx,
                     start_y: cy,
+                    cur_x: cx,
+                    cur_y: cy,
                 });
                 EditorPointerEvent::Handled
             }
@@ -831,10 +881,50 @@ impl CanvasEditor {
                 tool,
                 start_x,
                 start_y,
+                cur_x,
+                cur_y,
             } => {
                 let sx = *start_x;
                 let sy = *start_y;
                 let tool = *tool;
+                *cur_x = cx;
+                *cur_y = cy;
+
+                if tool == AnnotationTool::Loupe {
+                    let dx = (cx - sx).abs();
+                    let dy = (cy - sy).abs();
+                    if dx.max(dy) < 1.0 {
+                        return false;
+                    }
+                    let vcx = (sx + cx) * 0.5;
+                    let vcy = (sy + cy) * 0.5;
+                    let (vrx, vry) = match self.style.loupe_shape {
+                        LoupeShape::Circle => {
+                            let r = (dx.max(dy) * 0.5).clamp(4.0, LOUPE_MAX_HALF);
+                            (r, r)
+                        }
+                        LoupeShape::RoundedRect => (
+                            (dx * 0.5).clamp(4.0, LOUPE_MAX_HALF),
+                            (dy * 0.5).clamp(4.0, LOUPE_MAX_HALF),
+                        ),
+                    };
+                    self.draft = Some(Annotation {
+                        id: 0,
+                        style: self.style,
+                        kind: AnnotationKind::Loupe {
+                            shape: self.style.loupe_shape,
+                            src_cx: vcx,
+                            src_cy: vcy,
+                            view_cx: vcx,
+                            view_cy: vcy,
+                            view_rx: vrx,
+                            view_ry: vry,
+                            zoom: self.style.loupe_zoom,
+                        },
+                    });
+                    return true;
+                }
+
                 let Some(draft) = &mut self.draft else {
                     return false;
                 };
@@ -862,29 +952,6 @@ impl CanvasEditor {
                             points.push((cx, cy));
                         }
                     }
-                    (
-                        AnnotationKind::Loupe {
-                            src_cx,
-                            src_cy,
-                            src_radius,
-                            view_cx,
-                            view_cy,
-                            view_radius,
-                            zoom,
-                        },
-                        _,
-                    ) => {
-                        let dist = (cx - sx).hypot(cy - sy);
-                        if dist >= 16.0 {
-                            let vr = dist.clamp(24.0, 200.0);
-                            *src_cx = sx;
-                            *src_cy = sy;
-                            *view_cx = sx;
-                            *view_cy = sy;
-                            *view_radius = vr;
-                            *src_radius = (vr / (*zoom).max(1.0)).max(6.0);
-                        }
-                    }
                     _ => {}
                 }
                 true
@@ -909,7 +976,11 @@ impl CanvasEditor {
                 let part_copy = *loupe_part;
                 *last_x = cx;
                 *last_y = cy;
-                self.doc.translate(idx_copy, dx, dy, part_copy);
+                if part_copy == Some(LoupePart::ResizeHandle) {
+                    self.doc.resize_loupe(idx_copy, cx, cy);
+                } else {
+                    self.doc.translate(idx_copy, dx, dy, part_copy);
+                }
                 true
             }
         }
@@ -922,17 +993,68 @@ impl CanvasEditor {
         };
 
         match drag {
+            EditorDrag::DrawShape {
+                tool: AnnotationTool::Loupe,
+                start_x,
+                start_y,
+                cur_x,
+                cur_y,
+            } => {
+                self.draft = None;
+                let diag = (cur_x - start_x).hypot(cur_y - start_y);
+                let shape = self.style.loupe_shape;
+                let kind = if diag < LOUPE_CLICK_DRAG_THRESHOLD {
+                    let (vrx, vry) = match shape {
+                        LoupeShape::Circle => {
+                            (DEFAULT_LOUPE_CIRCLE_RADIUS, DEFAULT_LOUPE_CIRCLE_RADIUS)
+                        }
+                        LoupeShape::RoundedRect => {
+                            (DEFAULT_LOUPE_RECT_HALF_W, DEFAULT_LOUPE_RECT_HALF_H)
+                        }
+                    };
+                    AnnotationKind::loupe_in_place_shaped(
+                        shape,
+                        start_x,
+                        start_y,
+                        vrx,
+                        vry,
+                        self.style.loupe_zoom,
+                    )
+                } else {
+                    let vcx = (start_x + cur_x) * 0.5;
+                    let vcy = (start_y + cur_y) * 0.5;
+                    let dx = (cur_x - start_x).abs();
+                    let dy = (cur_y - start_y).abs();
+                    let (vrx, vry) = match shape {
+                        LoupeShape::Circle => {
+                            let r = (dx.max(dy) * 0.5).clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+                            (r, r)
+                        }
+                        LoupeShape::RoundedRect => (
+                            (dx * 0.5).clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF),
+                            (dy * 0.5).clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF),
+                        ),
+                    };
+                    AnnotationKind::loupe_in_place_shaped(
+                        shape,
+                        vcx,
+                        vcy,
+                        vrx,
+                        vry,
+                        self.style.loupe_zoom,
+                    )
+                };
+                let idx = self.doc.add(self.style, kind);
+                // Auto-select freshly placed Loupe so users see the resize handle & attribute bar.
+                self.selected_item = Some(idx);
+                true
+            }
             EditorDrag::DrawShape { .. } => {
                 let Some(draft) = self.draft.take() else {
                     return false;
                 };
                 if is_commitable_draft(&draft.kind) {
-                    let is_loupe = matches!(draft.kind, AnnotationKind::Loupe { .. });
-                    let idx = self.doc.add(draft.style, draft.kind);
-                    if is_loupe {
-                        // Select freshly placed Loupe so users see the magnification pills immediately.
-                        self.selected_item = Some(idx);
-                    }
+                    let _ = self.doc.add(draft.style, draft.kind);
                 }
                 true
             }
@@ -1191,5 +1313,112 @@ mod tests {
         ));
         assert!(ed.delete_selected());
         assert_eq!(ed.doc.len(), 1);
+    }
+
+    #[test]
+    fn loupe_rounded_rect_drag_create_quick_click_and_large_resize() {
+        let mut ed = CanvasEditor::new(false, Some(AnnotationTool::Loupe));
+        ed.set_loupe_shape(LoupeShape::RoundedRect);
+
+        // 1. Press does not pop up an intrusive draft immediately.
+        assert_eq!(
+            ed.on_press(100.0, 80.0, 2000.0, 1200.0),
+            EditorPointerEvent::Handled
+        );
+        assert!(ed.draft.is_none());
+
+        // 2. Dragging grows a RoundedRect Loupe smoothly across the diagonal box.
+        assert!(ed.on_motion(360.0, 220.0));
+        assert!(matches!(
+            ed.draft.as_ref().map(|a| &a.kind),
+            Some(AnnotationKind::Loupe {
+                shape: LoupeShape::RoundedRect,
+                ..
+            })
+        ));
+        assert!(ed.on_release());
+        assert_eq!(ed.doc.len(), 1);
+        assert_eq!(ed.selected_item, Some(0));
+
+        let AnnotationKind::Loupe {
+            shape,
+            view_cx,
+            view_cy,
+            view_rx,
+            view_ry,
+            ..
+        } = ed.doc.get(0).unwrap().kind
+        else {
+            panic!("expected loupe");
+        };
+        assert_eq!(shape, LoupeShape::RoundedRect);
+        assert!((view_cx - 230.0).abs() < 0.1);
+        assert!((view_cy - 150.0).abs() < 0.1);
+        assert!((view_rx - 130.0).abs() < 0.1);
+        assert!((view_ry - 70.0).abs() < 0.1);
+
+        // 3. Grab the bottom-right ResizeHandle at (360, 220) and stretch past 500px half-width!
+        assert_eq!(
+            ed.on_press(360.0, 220.0, 2000.0, 1200.0),
+            EditorPointerEvent::Handled
+        );
+        assert!(ed.is_resizing_loupe());
+        assert!(ed.on_motion(830.0, 510.0));
+        assert!(ed.on_release());
+        assert!(!ed.is_resizing_loupe());
+
+        let AnnotationKind::Loupe {
+            view_rx: rx2,
+            view_ry: ry2,
+            ..
+        } = ed.doc.get(0).unwrap().kind
+        else {
+            panic!("expected loupe");
+        };
+        assert!((rx2 - 600.0).abs() < 0.5);
+        assert!((ry2 - 360.0).abs() < 0.5);
+
+        // 4. Quick click without drag creates a 160x100 default RoundedRect loupe.
+        let mut ed2 = CanvasEditor::new(false, Some(AnnotationTool::Loupe));
+        ed2.set_loupe_shape(LoupeShape::RoundedRect);
+        ed2.on_press(400.0, 300.0, 1000.0, 800.0);
+        ed2.on_release();
+        let AnnotationKind::Loupe {
+            shape: s2,
+            view_rx: qrx,
+            view_ry: qry,
+            ..
+        } = ed2.doc.get(0).unwrap().kind
+        else {
+            panic!("expected loupe");
+        };
+        assert_eq!(s2, LoupeShape::RoundedRect);
+        assert!((qrx - 80.0).abs() < 0.1);
+        assert!((qry - 50.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn shape_fill_toolbar_hit_updates_selected_rect_with_undo() {
+        let mut ed = CanvasEditor::new(false, Some(AnnotationTool::Rect));
+        ed.on_press(20.0, 20.0, 400.0, 300.0);
+        ed.on_motion(120.0, 90.0);
+        ed.on_release();
+        assert_eq!(ed.doc.len(), 1);
+        assert_eq!(ed.doc.get(0).unwrap().style.shape_fill, ShapeFill::Outline);
+
+        ed.select_tool(AnnotationTool::Select, false);
+        // Click on top edge of outline rect to select it.
+        ed.on_press(70.0, 20.0, 400.0, 300.0);
+        ed.on_release();
+        assert_eq!(ed.selected_item, Some(0));
+        assert!(ed.toolbar_state().show_shape_fill());
+
+        let (handled, _) = ed.apply_toolbar_hit(ToolbarHit::ShapeFill(ShapeFill::Solid));
+        assert!(handled);
+        assert_eq!(ed.doc.get(0).unwrap().style.shape_fill, ShapeFill::Solid);
+
+        // Undo reverts fill mode back to Outline.
+        assert!(ed.undo());
+        assert_eq!(ed.doc.get(0).unwrap().style.shape_fill, ShapeFill::Outline);
     }
 }

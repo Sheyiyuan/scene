@@ -10,8 +10,9 @@ use tiny_skia::{
 
 use crate::annotate::{
     Annotation, AnnotationDoc, AnnotationKind, AnnotationStyle, COLOR_IVORY, COLOR_LIME,
-    annotation_bounding_box, highlighter_stroke_width, is_loupe_callout, normalize_rect,
-    step_badge_radius,
+    LOUPE_MAX_HALF, LOUPE_MIN_HALF, LoupeShape, ShapeFill, annotation_bounding_box,
+    highlighter_stroke_width, is_loupe_callout, loupe_resize_handle_pos, loupe_src_radii,
+    normalize_rect, step_badge_radius,
 };
 use crate::image_io::RgbaImage;
 use crate::text::TextEngine;
@@ -212,12 +213,13 @@ fn render_annotation(
             draw_mosaic(pixmap, base, *xf, (*x, *y, *w, *h), *block_size);
         }
         AnnotationKind::Loupe {
+            shape,
             src_cx,
             src_cy,
-            src_radius,
             view_cx,
             view_cy,
-            view_radius,
+            view_rx,
+            view_ry,
             zoom,
         } => {
             draw_loupe(
@@ -225,13 +227,15 @@ fn render_annotation(
                 base,
                 *xf,
                 LoupeSpec {
+                    shape: *shape,
                     src_cx: *src_cx,
                     src_cy: *src_cy,
-                    src_radius: *src_radius,
                     view_cx: *view_cx,
                     view_cy: *view_cy,
-                    view_radius: *view_radius,
+                    view_rx: *view_rx,
+                    view_ry: *view_ry,
                     zoom: *zoom,
+                    accent_color: item.style.color,
                 },
                 text,
             );
@@ -260,14 +264,48 @@ fn draw_rect(
     let Some(path) = rounded_rect_path(px, py, pw, ph, radius) else {
         return;
     };
-    let paint = aa_paint(style.color);
-    let stroke = Stroke {
-        width: sw,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        ..Stroke::default()
-    };
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    match style.shape_fill {
+        ShapeFill::Outline => {
+            let paint = aa_paint(style.color);
+            let stroke = Stroke {
+                width: sw,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+        ShapeFill::Translucent => {
+            let fill_alpha = ((u16::from(style.color[3]) * 62 + 127) / 255) as u8;
+            let fill_paint = aa_paint([style.color[0], style.color[1], style.color[2], fill_alpha]);
+            pixmap.fill_path(
+                &path,
+                &fill_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+
+            let stroke_paint = aa_paint(style.color);
+            let stroke = Stroke {
+                width: sw,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+        }
+        ShapeFill::Solid => {
+            let fill_paint = aa_paint(style.color);
+            pixmap.fill_path(
+                &path,
+                &fill_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
 }
 
 fn draw_ellipse(
@@ -287,12 +325,44 @@ fn draw_ellipse(
         return;
     };
     let sw = (style.stroke_width.max(1.0) * xf.stroke_scale).max(1.0);
-    let paint = aa_paint(style.color);
-    let stroke = Stroke {
-        width: sw,
-        ..Stroke::default()
-    };
-    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    match style.shape_fill {
+        ShapeFill::Outline => {
+            let paint = aa_paint(style.color);
+            let stroke = Stroke {
+                width: sw,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+        ShapeFill::Translucent => {
+            let fill_alpha = ((u16::from(style.color[3]) * 62 + 127) / 255) as u8;
+            let fill_paint = aa_paint([style.color[0], style.color[1], style.color[2], fill_alpha]);
+            pixmap.fill_path(
+                &path,
+                &fill_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+
+            let stroke_paint = aa_paint(style.color);
+            let stroke = Stroke {
+                width: sw,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
+        }
+        ShapeFill::Solid => {
+            let fill_paint = aa_paint(style.color);
+            pixmap.fill_path(
+                &path,
+                &fill_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
 }
 
 fn draw_arrow(
@@ -625,13 +695,58 @@ fn draw_mosaic(
 
 #[derive(Debug, Clone, Copy)]
 struct LoupeSpec {
+    shape: LoupeShape,
     src_cx: f32,
     src_cy: f32,
-    src_radius: f32,
     view_cx: f32,
     view_cy: f32,
-    view_radius: f32,
+    view_rx: f32,
+    view_ry: f32,
     zoom: f32,
+    accent_color: [u8; 4],
+}
+
+#[inline]
+fn loupe_corner_radius_log(rx: f32, ry: f32) -> f32 {
+    let min_half = rx.min(ry);
+    (min_half * 0.22).clamp(8.0, 18.0).min(min_half * 0.45)
+}
+
+#[inline]
+fn loupe_shape_path(
+    shape: LoupeShape,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    corner_r: f32,
+) -> Option<Path> {
+    match shape {
+        LoupeShape::Circle => PathBuilder::from_circle(cx, cy, rx.max(ry)),
+        LoupeShape::RoundedRect => {
+            rounded_rect_path(cx - rx, cy - ry, rx * 2.0, ry * 2.0, corner_r)
+        }
+    }
+}
+
+#[inline]
+fn ray_boundary_dist(shape: LoupeShape, rx: f32, ry: f32, ux: f32, uy: f32) -> f32 {
+    match shape {
+        LoupeShape::Circle => rx.max(ry),
+        LoupeShape::RoundedRect => {
+            let tx = if ux.abs() > 1e-5 {
+                rx / ux.abs()
+            } else {
+                f32::INFINITY
+            };
+            let ty = if uy.abs() > 1e-5 {
+                ry / uy.abs()
+            } else {
+                f32::INFINITY
+            };
+            tx.min(ty)
+        }
+    }
 }
 
 fn draw_loupe(
@@ -645,13 +760,15 @@ fn draw_loupe(
         return;
     }
     let LoupeSpec {
+        shape,
         src_cx,
         src_cy,
-        src_radius,
         view_cx,
         view_cy,
-        view_radius,
+        view_rx,
+        view_ry,
         zoom,
+        accent_color,
     } = spec;
     let (spx, spy) = xf.to_phys(src_cx, src_cy);
     let (vpx, vpy) = xf.to_phys(view_cx, view_cy);
@@ -665,19 +782,35 @@ fn draw_loupe(
     } else {
         2.5
     };
-    let vr_log = view_radius.clamp(16.0, 240.0);
-    let sr_log = src_radius.max(6.0);
-    let vr_phys = vr_log * s;
-    let sr_phys = sr_log * s;
+    let vx_log = view_rx.clamp(4.0, LOUPE_MAX_HALF);
+    let vy_log = match shape {
+        LoupeShape::Circle => vx_log,
+        LoupeShape::RoundedRect => view_ry.clamp(4.0, LOUPE_MAX_HALF),
+    };
+    let (srx_log, sry_log) = loupe_src_radii(vx_log, vy_log, z);
 
+    let vx_phys = vx_log * s;
+    let vy_phys = vy_log * s;
+    let srx_phys = srx_log * s;
+    let sry_phys = sry_log * s;
+    let view_corner_phys = loupe_corner_radius_log(vx_log, vy_log) * s;
+    let src_corner_phys = (loupe_corner_radius_log(srx_log, sry_log) * 0.65).clamp(3.0, 10.0) * s;
+
+    let accent = if accent_color[3] > 0 {
+        accent_color
+    } else {
+        COLOR_LIME
+    };
     let callout = is_loupe_callout(src_cx, src_cy, view_cx, view_cy);
 
-    // 1. In callout mode, draw the lime dashed source focus ring and crisp connector line.
+    // 1. In callout mode, draw dashed source focus ring/box and crisp boundary-to-boundary leader.
     if callout {
-        if let Some(src_circle) = PathBuilder::from_circle(spx, spy, sr_phys) {
+        if let Some(src_path) =
+            loupe_shape_path(shape, spx, spy, srx_phys, sry_phys, src_corner_phys)
+        {
             let subtle_fill = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 26]);
             pixmap.fill_path(
-                &src_circle,
+                &src_path,
                 &subtle_fill,
                 FillRule::Winding,
                 Transform::identity(),
@@ -693,7 +826,7 @@ fn draw_loupe(
                 ..Stroke::default()
             };
             pixmap.stroke_path(
-                &src_circle,
+                &src_path,
                 &ring_paint,
                 &ring_stroke,
                 Transform::identity(),
@@ -704,49 +837,60 @@ fn draw_loupe(
         let dx = vpx - spx;
         let dy = vpy - spy;
         let dist = dx.hypot(dy);
-        if dist > sr_phys + vr_phys + 2.0 {
+        if dist > 2.0 {
             let ux = dx / dist;
             let uy = dy / dist;
-            let x0 = spx + ux * sr_phys;
-            let y0 = spy + uy * sr_phys;
-            let x1 = vpx - ux * vr_phys;
-            let y1 = vpy - uy * vr_phys;
-            let mut pb = PathBuilder::new();
-            pb.move_to(x0, y0);
-            pb.line_to(x1, y1);
-            if let Some(line) = pb.finish() {
-                let backing = aa_paint([10, 12, 16, 95]);
-                let backing_stroke = Stroke {
-                    width: (3.4 * s).max(2.0),
-                    line_cap: LineCap::Round,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(
-                    &line,
-                    &backing,
-                    &backing_stroke,
-                    Transform::identity(),
-                    None,
-                );
+            let src_d = ray_boundary_dist(shape, srx_phys, sry_phys, ux, uy);
+            let view_d = ray_boundary_dist(shape, vx_phys, vy_phys, ux, uy);
+            if dist > src_d + view_d + 2.0 {
+                let x0 = spx + ux * src_d;
+                let y0 = spy + uy * src_d;
+                let x1 = vpx - ux * view_d;
+                let y1 = vpy - uy * view_d;
+                let mut pb = PathBuilder::new();
+                pb.move_to(x0, y0);
+                pb.line_to(x1, y1);
+                if let Some(line) = pb.finish() {
+                    let backing = aa_paint([10, 12, 16, 95]);
+                    let backing_stroke = Stroke {
+                        width: (3.4 * s).max(2.0),
+                        line_cap: LineCap::Round,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(
+                        &line,
+                        &backing,
+                        &backing_stroke,
+                        Transform::identity(),
+                        None,
+                    );
 
-                let leader = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 235]);
-                let leader_stroke = Stroke {
-                    width: (2.0 * s).max(1.2),
-                    line_cap: LineCap::Round,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&line, &leader, &leader_stroke, Transform::identity(), None);
+                    let leader = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 235]);
+                    let leader_stroke = Stroke {
+                        width: (2.0 * s).max(1.2),
+                        line_cap: LineCap::Round,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(&line, &leader, &leader_stroke, Transform::identity(), None);
+                }
             }
         }
     }
 
-    // 2. Soft circular drop shadow behind the magnified viewport disc.
+    // 2. Soft drop shadow behind the magnified lens.
     for (dy, expand, alpha) in [
         (4.0 * s, 4.5 * s, 24u8),
         (2.4 * s, 2.2 * s, 40u8),
         (1.0 * s, 0.8 * s, 56u8),
     ] {
-        if let Some(shadow) = PathBuilder::from_circle(vpx, vpy + dy, vr_phys + expand) {
+        if let Some(shadow) = loupe_shape_path(
+            shape,
+            vpx,
+            vpy + dy,
+            vx_phys + expand,
+            vy_phys + expand,
+            view_corner_phys + expand * 0.5,
+        ) {
             let paint = aa_paint([0, 0, 0, alpha]);
             pixmap.fill_path(
                 &shadow,
@@ -758,19 +902,22 @@ fn draw_loupe(
         }
     }
 
-    // 3. Bilinear magnified pixel sampling with analytical circular SDF anti-aliasing.
+    // 3. Bilinear magnified pixel sampling with analytical Circle / RoundedRect SDF anti-aliasing.
     let pix_w = pixmap.width() as i32;
     let pix_h = pixmap.height() as i32;
-    let x_min = ((vpx - vr_phys - 1.0).floor() as i32).clamp(0, pix_w);
-    let x_max = ((vpx + vr_phys + 1.0).ceil() as i32).clamp(0, pix_w);
-    let y_min = ((vpy - vr_phys - 1.0).floor() as i32).clamp(0, pix_h);
-    let y_max = ((vpy + vr_phys + 1.0).ceil() as i32).clamp(0, pix_h);
+    let x_min = ((vpx - vx_phys - 1.0).floor() as i32).clamp(0, pix_w);
+    let x_max = ((vpx + vx_phys + 1.0).ceil() as i32).clamp(0, pix_w);
+    let y_min = ((vpy - vy_phys - 1.0).floor() as i32).clamp(0, pix_h);
+    let y_max = ((vpy + vy_phys + 1.0).ceil() as i32).clamp(0, pix_h);
 
     let base_sx = base.width as f32 / xf.base_logical_w;
     let base_sy = base.height as f32 / xf.base_logical_h;
     let flip_sign = if xf.flip_h { -1.0_f32 } else { 1.0_f32 };
     let inv_scale_x_zoom = flip_sign / (xf.scale_x * z);
     let inv_scale_y_zoom = 1.0 / (xf.scale_y * z);
+    let rr_rad = view_corner_phys.min(vx_phys).min(vy_phys);
+    let rr_bx = (vx_phys - rr_rad).max(0.0);
+    let rr_by = (vy_phys - rr_rad).max(0.0);
 
     let data = pixmap.data_mut();
     let stride = pix_w as usize;
@@ -780,11 +927,18 @@ fn draw_loupe(
         let sample_ly = src_cy + dy * inv_scale_y_zoom;
         let by = sample_ly * base_sy - 0.5;
         let row_off = (py as usize) * stride;
+        let qy = dy.abs() - rr_by;
 
         for px in x_min..x_max {
             let dx = (px as f32 + 0.5) - vpx;
-            let dist = dx.hypot(dy);
-            let cov = (vr_phys + 0.5 - dist).clamp(0.0, 1.0);
+            let sdf = match shape {
+                LoupeShape::Circle => dx.hypot(dy) - vx_phys,
+                LoupeShape::RoundedRect => {
+                    let qx = dx.abs() - rr_bx;
+                    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rr_rad
+                }
+            };
+            let cov = (0.5 - sdf).clamp(0.0, 1.0);
             if cov <= 0.0 {
                 continue;
             }
@@ -801,26 +955,41 @@ fn draw_loupe(
         }
     }
 
-    // 4. Crisp 2.4px ivory inner ring + 1.2px fluorescent-lime outer accent ring.
-    if let Some(inner_ring) = PathBuilder::from_circle(vpx, vpy, vr_phys) {
+    // 4. Crisp 2.2px ivory inner ring + 1.2px outer accent ring.
+    if let Some(inner) = loupe_shape_path(shape, vpx, vpy, vx_phys, vy_phys, view_corner_phys) {
         let ivory = aa_paint([COLOR_IVORY[0], COLOR_IVORY[1], COLOR_IVORY[2], 248]);
         let st = Stroke {
-            width: (2.4 * s).max(1.2),
+            width: (2.2 * s).max(1.2),
             ..Stroke::default()
         };
-        pixmap.stroke_path(&inner_ring, &ivory, &st, Transform::identity(), None);
+        pixmap.stroke_path(&inner, &ivory, &st, Transform::identity(), None);
     }
-    if let Some(outer_ring) = PathBuilder::from_circle(vpx, vpy, vr_phys + 1.4 * s) {
-        let lime = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 240]);
+    if let Some(outer) = loupe_shape_path(
+        shape,
+        vpx,
+        vpy,
+        vx_phys + 1.4 * s,
+        vy_phys + 1.4 * s,
+        view_corner_phys + 1.4 * s,
+    ) {
+        let rim = aa_paint([accent[0], accent[1], accent[2], 235]);
         let st = Stroke {
             width: (1.2 * s).max(1.0),
             ..Stroke::default()
         };
-        pixmap.stroke_path(&outer_ring, &lime, &st, Transform::identity(), None);
+        pixmap.stroke_path(&outer, &rim, &st, Transform::identity(), None);
     }
 
     // 5. Compact charcoal magnification pill centered at the bottom rim of the loupe.
-    let pill_text = format!("{z:.1}×");
+    // Skip during tiny live-drag drafts so the pill never overwhelms a small preview box.
+    if vx_log < 22.0 || vy_log < 16.0 {
+        return;
+    }
+    let pill_text = if (z - z.round()).abs() < 0.05 {
+        format!("{}×", z.round() as u32)
+    } else {
+        format!("{z:.1}×")
+    };
     let pill_font = 10.5_f32;
     let (tw, _) = text.measure_label(&pill_text, pill_font, true);
     let pill_w_log = (tw + 12.0).max(34.0);
@@ -828,7 +997,7 @@ fn draw_loupe(
     let pill_w_phys = pill_w_log * s;
     let pill_h_phys = pill_h_log * s;
     let pill_x_phys = vpx - pill_w_phys * 0.5;
-    let pill_y_phys = vpy + vr_phys - pill_h_phys * 0.5;
+    let pill_y_phys = vpy + vy_phys - pill_h_phys * 0.5;
 
     if let Some(pill_path) = rounded_rect_path(
         pill_x_phys,
@@ -936,42 +1105,53 @@ fn render_selection_overlay(pixmap: &mut Pixmap, xf: &CanvasTransform, item: &An
     };
 
     if let AnnotationKind::Loupe {
+        shape,
         src_cx,
         src_cy,
-        src_radius,
         view_cx,
         view_cy,
-        view_radius,
-        ..
+        view_rx,
+        view_ry,
+        zoom,
     } = item.kind
     {
+        let vx = view_rx.clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+        let vy = match shape {
+            LoupeShape::Circle => vx,
+            LoupeShape::RoundedRect => view_ry.clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF),
+        };
         let (vpx, vpy) = xf.to_phys(view_cx, view_cy);
-        let vr = view_radius.clamp(16.0, 240.0) * s + 5.0 * s;
-        if let Some(ring) = PathBuilder::from_circle(vpx, vpy, vr) {
-            pixmap.stroke_path(&ring, &lime_paint, &dashed, Transform::identity(), None);
+        let v_pad = 5.0 * s;
+        let corner_p = loupe_corner_radius_log(vx, vy) * s + v_pad * 0.5;
+        if let Some(outline) =
+            loupe_shape_path(shape, vpx, vpy, vx * s + v_pad, vy * s + v_pad, corner_p)
+        {
+            pixmap.stroke_path(&outline, &lime_paint, &dashed, Transform::identity(), None);
         }
-        for (hx, hy) in [
-            (vpx - vr, vpy),
-            (vpx + vr, vpy),
-            (vpx, vpy - vr),
-            (vpx, vpy + vr),
-        ] {
-            draw_handle_dot(pixmap, hx, hy, 3.2 * s, s);
+
+        // Prominent lime-rimmed white resize handle at the bottom-right rim.
+        let (rh_lx, rh_ly) = loupe_resize_handle_pos(view_cx, view_cy, vx, vy, shape);
+        let (rh_px, rh_py) = xf.to_phys(rh_lx, rh_ly);
+        if let Some(sh) = PathBuilder::from_circle(rh_px, rh_py + 1.0 * s, 6.2 * s) {
+            let shadow = aa_paint([0, 0, 0, 96]);
+            pixmap.fill_path(&sh, &shadow, FillRule::Winding, Transform::identity(), None);
         }
+        draw_handle_dot(pixmap, rh_px, rh_py, 5.2 * s, s);
 
         if is_loupe_callout(src_cx, src_cy, view_cx, view_cy) {
             let (spx, spy) = xf.to_phys(src_cx, src_cy);
-            let sr = src_radius.max(6.0) * s + 4.0 * s;
-            if let Some(sring) = PathBuilder::from_circle(spx, spy, sr) {
-                pixmap.stroke_path(&sring, &lime_paint, &dashed, Transform::identity(), None);
-            }
-            for (hx, hy) in [
-                (spx - sr, spy),
-                (spx + sr, spy),
-                (spx, spy - sr),
-                (spx, spy + sr),
-            ] {
-                draw_handle_dot(pixmap, hx, hy, 2.8 * s, s);
+            let (srx, sry) = loupe_src_radii(vx, vy, zoom);
+            let s_pad = 4.0 * s;
+            let s_corner_p = (loupe_corner_radius_log(srx, sry) * 0.65).clamp(3.0, 10.0) * s;
+            if let Some(soutline) = loupe_shape_path(
+                shape,
+                spx,
+                spy,
+                srx * s + s_pad,
+                sry * s + s_pad,
+                s_corner_p,
+            ) {
+                pixmap.stroke_path(&soutline, &lime_paint, &dashed, Transform::identity(), None);
             }
         }
         return;
@@ -1293,12 +1473,13 @@ mod tests {
         doc.add(
             AnnotationStyle::default(),
             AnnotationKind::Loupe {
+                shape: LoupeShape::Circle,
                 src_cx: 30.0,
                 src_cy: 30.0,
-                src_radius: 12.0,
                 view_cx: 135.0,
                 view_cy: 95.0,
-                view_radius: 34.0,
+                view_rx: 34.0,
+                view_ry: 34.0,
                 zoom: 2.5,
             },
         );
@@ -1405,12 +1586,13 @@ mod tests {
         doc.add(
             style,
             AnnotationKind::Loupe {
+                shape: LoupeShape::RoundedRect,
                 src_cx: -40.0,
                 src_cy: 500.0,
-                src_radius: 14.0,
                 view_cx: 260.0,
                 view_cy: -20.0,
-                view_radius: 30.0,
+                view_rx: 45.0,
+                view_ry: 30.0,
                 zoom: 4.0,
             },
         );
@@ -1460,5 +1642,84 @@ mod tests {
         assert_eq!(contrast_text_color(COLOR_AMBER), (20, 22, 26, 255));
         assert_eq!(contrast_text_color(COLOR_IVORY), (20, 22, 26, 255));
         assert_eq!(contrast_text_color(COLOR_RED), (255, 255, 255, 255));
+    }
+
+    #[test]
+    fn shape_fill_modes_render_outline_translucent_and_solid_distinctly() {
+        let base = RgbaImage::new(120, 60, [20, 24, 30, 255].repeat(120 * 60)).unwrap();
+        let mut doc = AnnotationDoc::new();
+        let s = AnnotationStyle::default().with_color(COLOR_RED);
+
+        doc.add(
+            s.with_shape_fill(ShapeFill::Outline),
+            AnnotationKind::Rect {
+                x: 5.0,
+                y: 10.0,
+                w: 30.0,
+                h: 30.0,
+            },
+        );
+        doc.add(
+            s.with_shape_fill(ShapeFill::Translucent),
+            AnnotationKind::Rect {
+                x: 45.0,
+                y: 10.0,
+                w: 30.0,
+                h: 30.0,
+            },
+        );
+        doc.add(
+            s.with_shape_fill(ShapeFill::Solid),
+            AnnotationKind::Ellipse {
+                x: 85.0,
+                y: 10.0,
+                w: 30.0,
+                h: 30.0,
+            },
+        );
+
+        let mut text = TextEngine::new();
+        let out = render_onto_rgba(&base, 120.0, 60.0, &doc, &mut text);
+
+        assert_eq!(out.pixel_at(20, 25), Some([20, 24, 30, 255]));
+        let trans = out.pixel_at(60, 25).unwrap();
+        assert!((55..=110).contains(&trans[0]), "got {trans:?}");
+        assert_eq!(out.pixel_at(100, 25), Some(COLOR_RED));
+    }
+
+    #[test]
+    fn rounded_rect_callout_loupe_magnifies_large_dimensions() {
+        let w = 600u32;
+        let h = 400u32;
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) as usize) * 4;
+                if (80..140).contains(&x) && (80..120).contains(&y) {
+                    pixels[idx..idx + 4].copy_from_slice(&[56, 189, 248, 255]);
+                } else {
+                    pixels[idx..idx + 4].copy_from_slice(&[18, 20, 24, 255]);
+                }
+            }
+        }
+        let base = RgbaImage::new(w, h, pixels).unwrap();
+        let mut doc = AnnotationDoc::new();
+        doc.add(
+            AnnotationStyle::default().with_loupe_shape(LoupeShape::RoundedRect),
+            AnnotationKind::Loupe {
+                shape: LoupeShape::RoundedRect,
+                src_cx: 110.0,
+                src_cy: 100.0,
+                view_cx: 330.0,
+                view_cy: 210.0,
+                view_rx: 260.0,
+                view_ry: 140.0,
+                zoom: 2.5,
+            },
+        );
+        let mut text = TextEngine::new();
+        let out = render_onto_rgba(&base, w as f32, h as f32, &doc, &mut text);
+        let center = out.pixel_at(330, 210).unwrap();
+        assert!(center[2] > 220 && center[1] > 160, "got {center:?}");
     }
 }

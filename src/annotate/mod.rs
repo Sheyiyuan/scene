@@ -27,12 +27,37 @@ pub const COLOR_IVORY: [u8; 4] = [244, 243, 236, 255];
 /// Curated 5-color annotation palette.
 pub const PALETTE: [[u8; 4]; 5] = [COLOR_RED, COLOR_AMBER, COLOR_LIME, COLOR_CYAN, COLOR_IVORY];
 
+/// Minimum allowed half-width / half-height for [`AnnotationKind::Loupe`] (logical px).
+pub const LOUPE_MIN_HALF: f32 = 16.0;
+/// Maximum allowed half-width / half-height for [`AnnotationKind::Loupe`] (logical px, up to 4000×4000).
+pub const LOUPE_MAX_HALF: f32 = 2000.0;
+
 /// Available preset magnification levels for [`AnnotationKind::Loupe`].
 pub const LOUPE_ZOOM_PRESETS: [f32; 3] = [1.5, 2.5, 4.0];
 
 /// Distance threshold (in logical pixels) beyond which a [`AnnotationKind::Loupe`]
 /// automatically switches from in-place mode to callout mode.
 pub const LOUPE_CALLOUT_THRESHOLD: f32 = 8.0;
+
+/// Fill style for [`AnnotationKind::Rect`] and [`AnnotationKind::Ellipse`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ShapeFill {
+    /// Hollow outline stroke only.
+    #[default]
+    Outline,
+    /// Soft translucent interior fill (~24% alpha) with crisp outline stroke.
+    Translucent,
+    /// Opaque solid fill (ideal for clean callouts or redaction).
+    Solid,
+}
+
+/// Lens geometry variant for [`AnnotationKind::Loupe`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum LoupeShape {
+    #[default]
+    Circle,
+    RoundedRect,
+}
 
 /// Active interactive annotation tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -104,6 +129,12 @@ pub struct AnnotationStyle {
     pub mosaic_block: u32,
     /// Magnification factor for [`AnnotationKind::Loupe`] (`1.5`, `2.5`, or `4.0`).
     pub loupe_zoom: f32,
+    /// Fill mode for [`AnnotationKind::Rect`] and [`AnnotationKind::Ellipse`].
+    #[serde(default)]
+    pub shape_fill: ShapeFill,
+    /// Lens shape for [`AnnotationKind::Loupe`].
+    #[serde(default)]
+    pub loupe_shape: LoupeShape,
 }
 
 impl Default for AnnotationStyle {
@@ -114,6 +145,8 @@ impl Default for AnnotationStyle {
             font_size: StrokePreset::Medium.font_size(),
             mosaic_block: 12,
             loupe_zoom: 2.5,
+            shape_fill: ShapeFill::Outline,
+            loupe_shape: LoupeShape::Circle,
         }
     }
 }
@@ -143,6 +176,18 @@ impl AnnotationStyle {
         self
     }
 
+    /// Return a copy with the specified [`ShapeFill`] mode.
+    pub const fn with_shape_fill(mut self, fill: ShapeFill) -> Self {
+        self.shape_fill = fill;
+        self
+    }
+
+    /// Return a copy with the specified [`LoupeShape`].
+    pub const fn with_loupe_shape(mut self, shape: LoupeShape) -> Self {
+        self.loupe_shape = shape;
+        self
+    }
+
     /// Cycle through `1.5× -> 2.5× -> 4.0× -> 1.5×` and return the new zoom.
     pub fn cycle_loupe_zoom(&mut self) -> f32 {
         let next = if self.loupe_zoom < 2.0 {
@@ -160,10 +205,12 @@ impl AnnotationStyle {
 /// Distinguishes which handle of a [`AnnotationKind::Loupe`] is targeted during hit-testing or drag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum LoupePart {
-    /// The magnified circular viewport lens (dragging pulls an in-place loupe into callout mode).
+    /// The magnified viewport lens (dragging pulls an in-place loupe into callout mode).
     View,
-    /// The sampled source region ring (dragging shifts what area is being magnified).
+    /// The sampled source region ring/box (dragging shifts what area is being magnified).
     Source,
+    /// Bottom-right resize handle (dragging adjusts `view_rx` / `view_ry` smoothly).
+    ResizeHandle,
 }
 
 /// Single vector annotation item stored inside [`AnnotationDoc`].
@@ -214,12 +261,14 @@ pub enum AnnotationKind {
         block_size: u32,
     },
     Loupe {
+        #[serde(default)]
+        shape: LoupeShape,
         src_cx: f32,
         src_cy: f32,
-        src_radius: f32,
         view_cx: f32,
         view_cy: f32,
-        view_radius: f32,
+        view_rx: f32,
+        view_ry: f32,
         zoom: f32,
     },
     Text {
@@ -230,20 +279,66 @@ pub enum AnnotationKind {
 }
 
 impl AnnotationKind {
-    /// Construct an in-place [`AnnotationKind::Loupe`] centered at `(cx, cy)`.
+    /// Construct an in-place circular [`AnnotationKind::Loupe`] centered at `(cx, cy)`.
     pub fn loupe_in_place(cx: f32, cy: f32, view_radius: f32, zoom: f32) -> Self {
-        let vr = view_radius.clamp(16.0, 240.0);
+        Self::loupe_in_place_shaped(LoupeShape::Circle, cx, cy, view_radius, view_radius, zoom)
+    }
+
+    /// Construct an in-place [`AnnotationKind::Loupe`] with explicit shape and half-extents.
+    pub fn loupe_in_place_shaped(
+        shape: LoupeShape,
+        cx: f32,
+        cy: f32,
+        view_rx: f32,
+        view_ry: f32,
+        zoom: f32,
+    ) -> Self {
+        let rx = view_rx.clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+        let ry = match shape {
+            LoupeShape::Circle => rx,
+            LoupeShape::RoundedRect => view_ry.clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF),
+        };
         let z = sanitize_loupe_zoom(zoom);
-        let sr = (vr / z).max(6.0);
         Self::Loupe {
+            shape,
             src_cx: cx,
             src_cy: cy,
-            src_radius: sr,
             view_cx: cx,
             view_cy: cy,
-            view_radius: vr,
+            view_rx: rx,
+            view_ry: ry,
             zoom: z,
         }
+    }
+}
+
+/// Compute the sampled source half-extents `(src_rx, src_ry)` from view extents and magnification.
+#[inline]
+pub fn loupe_src_radii(view_rx: f32, view_ry: f32, zoom: f32) -> (f32, f32) {
+    let z = sanitize_loupe_zoom(zoom);
+    let vx = view_rx.clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+    let vy = view_ry.clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+    ((vx / z).max(6.0), (vy / z).max(6.0))
+}
+
+/// Compute the logical `(x, y)` center of the bottom-right resize handle for a [`AnnotationKind::Loupe`].
+#[inline]
+pub fn loupe_resize_handle_pos(
+    view_cx: f32,
+    view_cy: f32,
+    view_rx: f32,
+    view_ry: f32,
+    shape: LoupeShape,
+) -> (f32, f32) {
+    let rx = view_rx.clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+    let ry = view_ry.clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+    match shape {
+        LoupeShape::Circle => {
+            let r = rx.max(ry);
+            let d = r * std::f32::consts::FRAC_1_SQRT_2;
+            (view_cx + d, view_cy + d)
+        }
+        LoupeShape::RoundedRect => (view_cx + rx, view_cy + ry),
     }
 }
 
@@ -460,6 +555,7 @@ impl AnnotationDoc {
                     *src_cx += dx;
                     *src_cy += dy;
                 }
+                Some(LoupePart::ResizeHandle) => {}
                 None => {
                     *src_cx += dx;
                     *src_cy += dy;
@@ -467,6 +563,48 @@ impl AnnotationDoc {
                     *view_cy += dy;
                 }
             },
+        }
+    }
+
+    /// Resize a [`AnnotationKind::Loupe`] at `idx` interactively from its bottom-right handle.
+    ///
+    /// Does **not** push an undo snapshot automatically; callers should call [`Self::push_snapshot`]
+    /// once when the resize drag begins.
+    pub fn resize_loupe(&mut self, idx: usize, cursor_x: f32, cursor_y: f32) {
+        if !cursor_x.is_finite() || !cursor_y.is_finite() {
+            return;
+        }
+        let Some(Annotation {
+            kind:
+                AnnotationKind::Loupe {
+                    shape,
+                    view_cx,
+                    view_cy,
+                    view_rx,
+                    view_ry,
+                    ..
+                },
+            ..
+        }) = self.items.get_mut(idx)
+        else {
+            return;
+        };
+        match *shape {
+            LoupeShape::Circle => {
+                let r = (cursor_x - *view_cx)
+                    .hypot(cursor_y - *view_cy)
+                    .clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+                *view_rx = r;
+                *view_ry = r;
+            }
+            LoupeShape::RoundedRect => {
+                *view_rx = (cursor_x - *view_cx)
+                    .abs()
+                    .clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+                *view_ry = (cursor_y - *view_cy)
+                    .abs()
+                    .clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+            }
         }
     }
 
@@ -510,14 +648,19 @@ impl AnnotationDoc {
                     *block_size = style.mosaic_block.max(2);
                 }
                 AnnotationKind::Loupe {
-                    src_radius,
-                    view_radius,
+                    shape,
+                    view_rx,
+                    view_ry,
                     zoom,
                     ..
                 } => {
-                    let z = sanitize_loupe_zoom(style.loupe_zoom);
-                    *zoom = z;
-                    *src_radius = (*view_radius / z).max(6.0);
+                    *zoom = sanitize_loupe_zoom(style.loupe_zoom);
+                    *shape = style.loupe_shape;
+                    if *shape == LoupeShape::Circle {
+                        let r = view_rx.max(*view_ry).clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+                        *view_rx = r;
+                        *view_ry = r;
+                    }
                 }
                 _ => {}
             }
@@ -669,23 +812,25 @@ pub(crate) fn annotation_bounding_box(item: &Annotation) -> Option<(f32, f32, f3
         AnnotationKind::Loupe {
             src_cx,
             src_cy,
-            src_radius,
             view_cx,
             view_cy,
-            view_radius,
+            view_rx,
+            view_ry,
+            zoom,
             ..
         } => {
-            let vr = view_radius.max(16.0);
-            let mut min_x = view_cx - vr;
-            let mut max_x = view_cx + vr;
-            let mut min_y = view_cy - vr;
-            let mut max_y = view_cy + vr;
+            let vx = view_rx.clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+            let vy = view_ry.clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+            let mut min_x = view_cx - vx;
+            let mut max_x = view_cx + vx;
+            let mut min_y = view_cy - vy;
+            let mut max_y = view_cy + vy;
             if is_loupe_callout(*src_cx, *src_cy, *view_cx, *view_cy) {
-                let sr = src_radius.max(6.0);
-                min_x = min_x.min(src_cx - sr);
-                max_x = max_x.max(src_cx + sr);
-                min_y = min_y.min(src_cy - sr);
-                max_y = max_y.max(src_cy + sr);
+                let (srx, sry) = loupe_src_radii(vx, vy, *zoom);
+                min_x = min_x.min(src_cx - srx);
+                max_x = max_x.max(src_cx + srx);
+                min_y = min_y.min(src_cy - sry);
+                max_y = max_y.max(src_cy + sry);
             }
             Some((
                 min_x,
@@ -706,7 +851,7 @@ fn hit_test_annotation(item: &Annotation, px: f32, py: f32, tol: f32) -> Option<
         AnnotationKind::Rect { x, y, w, h } => {
             let (rx, ry, rw, rh) = normalize_rect(*x, *y, *w, *h);
             let pad = tol + half_stroke;
-            if rw <= pad * 2.0 && rh <= pad * 2.0 {
+            if item.style.shape_fill != ShapeFill::Outline || (rw <= pad * 2.0 && rh <= pad * 2.0) {
                 let inside =
                     px >= rx - pad && px <= rx + rw + pad && py >= ry - pad && py <= ry + rh + pad;
                 return inside.then_some(None);
@@ -733,6 +878,9 @@ fn hit_test_annotation(item: &Annotation, px: f32, py: f32, tol: f32) -> Option<
             let inside_outer = ox * ox + oy * oy <= 1.0;
             if !inside_outer {
                 return None;
+            }
+            if item.style.shape_fill != ShapeFill::Outline {
+                return Some(None);
             }
             if rx > pad && ry > pad {
                 let ix = (px - cx) / (rx - pad);
@@ -765,28 +913,41 @@ fn hit_test_annotation(item: &Annotation, px: f32, py: f32, tol: f32) -> Option<
             hit.then_some(None)
         }
         AnnotationKind::Loupe {
+            shape,
             src_cx,
             src_cy,
-            src_radius,
             view_cx,
             view_cy,
-            view_radius,
-            ..
+            view_rx,
+            view_ry,
+            zoom,
         } => {
-            let vr = view_radius.max(16.0);
-            let sr = src_radius.max(6.0);
+            let vx = view_rx.clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+            let vy = view_ry.clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+            // 1. Prioritize the bottom-right resize handle so users can always grab it cleanly.
+            let (hx, hy) = loupe_resize_handle_pos(*view_cx, *view_cy, vx, vy, *shape);
+            if (px - hx).hypot(py - hy) <= tol + 6.0 {
+                return Some(Some(LoupePart::ResizeHandle));
+            }
+
+            let hit_shape = |cx: f32, cy: f32, rx: f32, ry: f32, extra: f32| match shape {
+                LoupeShape::Circle => (px - cx).hypot(py - cy) <= rx.max(ry) + extra,
+                LoupeShape::RoundedRect => {
+                    (px - cx).abs() <= rx + extra && (py - cy).abs() <= ry + extra
+                }
+            };
+
             let callout = is_loupe_callout(*src_cx, *src_cy, *view_cx, *view_cy);
             if callout {
-                // Prioritize the smaller source focus ring when separated so users can always
-                // grab it even if it lies close to the magnified lens.
-                if (px - *src_cx).hypot(py - *src_cy) <= sr + tol {
+                let (srx, sry) = loupe_src_radii(vx, vy, *zoom);
+                if hit_shape(*src_cx, *src_cy, srx, sry, tol) {
                     return Some(Some(LoupePart::Source));
                 }
-                if (px - *view_cx).hypot(py - *view_cy) <= vr + tol {
+                if hit_shape(*view_cx, *view_cy, vx, vy, tol) {
                     return Some(Some(LoupePart::View));
                 }
                 None
-            } else if (px - *view_cx).hypot(py - *view_cy) <= vr + tol {
+            } else if hit_shape(*view_cx, *view_cy, vx, vy, tol) {
                 Some(Some(LoupePart::View))
             } else {
                 None
@@ -894,12 +1055,13 @@ mod tests {
         doc.add(
             style,
             AnnotationKind::Loupe {
+                shape: LoupeShape::Circle,
                 src_cx: 130.0,
                 src_cy: 190.0,
-                src_radius: 16.0,
                 view_cx: 230.0,
                 view_cy: 210.0,
-                view_radius: 40.0,
+                view_rx: 40.0,
+                view_ry: 40.0,
                 zoom: 2.5,
             },
         );
@@ -950,14 +1112,36 @@ mod tests {
 
         // Re-adding increments cleanly; undo restores previous state.
         let i_loupe = doc.add(s, AnnotationKind::loupe_in_place(50.0, 50.0, 40.0, 2.5));
-        let updated_style = s.with_loupe_zoom(4.0).with_preset(StrokePreset::Large);
+        let updated_style = s
+            .with_loupe_zoom(4.0)
+            .with_loupe_shape(LoupeShape::RoundedRect)
+            .with_preset(StrokePreset::Large);
         doc.set_item_style(i_loupe, updated_style);
         match doc.get(i_loupe).unwrap().kind {
             AnnotationKind::Loupe {
-                zoom, src_radius, ..
+                shape,
+                zoom,
+                view_rx,
+                view_ry,
+                ..
             } => {
+                assert_eq!(shape, LoupeShape::RoundedRect);
                 assert!((zoom - 4.0).abs() < 1e-4);
-                assert!((src_radius - 10.0).abs() < 1e-4);
+                let (srx, sry) = loupe_src_radii(view_rx, view_ry, zoom);
+                assert!((srx - 10.0).abs() < 1e-4);
+                assert!((sry - 10.0).abs() < 1e-4);
+            }
+            _ => panic!("expected loupe"),
+        }
+
+        // Resize RoundedRect Loupe to >500px large dimensions freely.
+        doc.resize_loupe(i_loupe, 650.0, 450.0);
+        match doc.get(i_loupe).unwrap().kind {
+            AnnotationKind::Loupe {
+                view_rx, view_ry, ..
+            } => {
+                assert!((view_rx - 600.0).abs() < 1e-3);
+                assert!((view_ry - 400.0).abs() < 1e-3);
             }
             _ => panic!("expected loupe"),
         }
@@ -1181,5 +1365,50 @@ mod tests {
             doc.get(top).unwrap().kind,
             AnnotationKind::StepBadge { cx, cy, .. } if (cx - 50.0).abs() < 1e-4 && (cy - 50.0).abs() < 1e-4
         ));
+    }
+
+    #[test]
+    fn filled_shapes_hit_interior_and_loupe_resize_handle_hits() {
+        let mut doc = AnnotationDoc::new();
+        let solid_rect = doc.add(
+            AnnotationStyle::default().with_shape_fill(ShapeFill::Solid),
+            AnnotationKind::Rect {
+                x: 10.0,
+                y: 10.0,
+                w: 100.0,
+                h: 80.0,
+            },
+        );
+        let trans_ellipse = doc.add(
+            AnnotationStyle::default().with_shape_fill(ShapeFill::Translucent),
+            AnnotationKind::Ellipse {
+                x: 150.0,
+                y: 10.0,
+                w: 100.0,
+                h: 80.0,
+            },
+        );
+        assert_eq!(doc.hit_test(60.0, 50.0, 4.0), Some((solid_rect, None)));
+        assert_eq!(doc.hit_test(200.0, 50.0, 4.0), Some((trans_ellipse, None)));
+
+        let loupe = doc.add(
+            AnnotationStyle::default().with_loupe_shape(LoupeShape::RoundedRect),
+            AnnotationKind::loupe_in_place_shaped(
+                LoupeShape::RoundedRect,
+                300.0,
+                300.0,
+                90.0,
+                60.0,
+                2.5,
+            ),
+        );
+        assert_eq!(
+            doc.hit_test(390.0, 360.0, 6.0),
+            Some((loupe, Some(LoupePart::ResizeHandle)))
+        );
+        assert_eq!(
+            doc.hit_test(300.0, 300.0, 6.0),
+            Some((loupe, Some(LoupePart::View)))
+        );
     }
 }

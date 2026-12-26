@@ -27,7 +27,7 @@ use wayland_protocols::wp::{
 
 use crate::{
     action::{Action, Keymap},
-    annotate::{self, AnnotationDoc, AnnotationTool, PreviewViewport},
+    annotate::{self, AnnotationDoc, AnnotationTool, LoupePart, PreviewViewport},
     geometry::{MonitorRect, PinTransform, physical_size},
     image_io::RgbaImage,
     protocol::PinSummary,
@@ -478,7 +478,9 @@ impl PinWindow {
         }
         if self.annotating {
             if self.editor.is_dragging() {
-                return if self.editor.is_moving_item() {
+                return if self.editor.is_resizing_loupe() {
+                    Shape::NwseResize
+                } else if self.editor.is_moving_item() {
                     Shape::Grabbing
                 } else {
                     Shape::Crosshair
@@ -491,20 +493,28 @@ impl PinWindow {
             return match self.editor.active_tool {
                 Some(AnnotationTool::Text) => Shape::Text,
                 Some(AnnotationTool::Select) => {
-                    if self.editor.doc.hit_test(cx, cy, 8.0).is_some() {
-                        Shape::Grab
+                    if let Some((_, loupe_part)) = self.editor.doc.hit_test(cx, cy, 8.0) {
+                        if loupe_part == Some(LoupePart::ResizeHandle) {
+                            Shape::NwseResize
+                        } else {
+                            Shape::Grab
+                        }
                     } else {
                         Shape::Default
                     }
                 }
                 Some(AnnotationTool::Loupe) => {
-                    if let Some((idx, Some(_))) = self.editor.doc.hit_test(cx, cy, 8.0)
+                    if let Some((idx, Some(part))) = self.editor.doc.hit_test(cx, cy, 8.0)
                         && matches!(
                             self.editor.doc.get(idx).map(|a| &a.kind),
                             Some(crate::annotate::AnnotationKind::Loupe { .. })
                         )
                     {
-                        Shape::Grab
+                        if part == LoupePart::ResizeHandle {
+                            Shape::NwseResize
+                        } else {
+                            Shape::Grab
+                        }
                     } else {
                         Shape::Crosshair
                     }
