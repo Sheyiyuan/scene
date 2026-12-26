@@ -1,6 +1,8 @@
 //! `scene` first-class CLI and Wayland daemon entrypoint.
 
 use std::env;
+use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
@@ -9,10 +11,11 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
-use scene::action::{Action, KeyStroke, Keymap};
+use scene::action::{Action, ActionScope, KeyStroke, Keymap};
+use scene::history::{HistoryKind, HistorySummary};
 use scene::protocol::{
-    CaptureCommand, CaptureDelivery, CaptureMode, DaemonRequest, DaemonStatus, PinSource,
-    PinSummary, RpcClient, RpcError, default_socket_path,
+    AnnotateSource, CaptureCommand, CaptureDelivery, CaptureMode, DaemonRequest, DaemonStatus,
+    PinSource, PinSummary, RpcClient, RpcError, base64_encode, default_socket_path,
 };
 
 const AUTOSTART_TIMEOUT: Duration = Duration::from_millis(2500);
@@ -22,7 +25,7 @@ const AUTOSTART_POLL: Duration = Duration::from_millis(50);
 #[command(
     name = "scene",
     version,
-    about = "Wayland-native screenshot, screen-pinning, and color-picking tool built on skypath-core"
+    about = "Wayland-native screenshot, screen-pinning, and vector annotation tool built on skypath-core"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -31,17 +34,25 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the resident Wayland daemon (tray, GlobalShortcuts, Unix RPC, pins)
+    /// Run the resident Wayland daemon (tray, GlobalShortcuts, Unix RPC, pins, IME)
     Daemon,
     /// Capture screen region, active window, or full display
     Capture(CaptureArgs),
-    /// Pin an image or text card onto the desktop
+    /// Annotate an existing PNG file, stdin PNG (`-`), or history entry in a standalone window
+    Annotate(AnnotateArgs),
+    /// Pin an image, text card, or history item onto the desktop
     Pin(PinArgs),
     /// Manage active floating pin windows
     Pins(PinsArgs),
+    /// List the recent in-memory capture and closed-pin history (up to 20 entries)
+    History {
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Trigger any semantic action by ID (see `scene actions`)
     Trigger {
-        /// Semantic action identifier (e.g. `capture.region`, `pin.clipboard`)
+        /// Semantic action identifier (e.g. `capture.region`, `pin.reopen_last`)
         action_id: String,
     },
     /// List all semantic actions and their current keymap bindings (offline, no daemon needed)
@@ -101,6 +112,33 @@ struct CaptureArgs {
 }
 
 #[derive(Debug, Args)]
+struct AnnotateArgs {
+    /// PNG file path, or `-` to read PNG bytes from stdin
+    #[arg(
+        value_name = "SOURCE",
+        required_unless_present = "history",
+        conflicts_with = "history"
+    )]
+    source: Option<String>,
+
+    /// Annotate an existing entry from the in-memory history by ID (see `scene history`)
+    #[arg(long, value_name = "ID")]
+    history: Option<u64>,
+
+    /// Default Enter action: copy annotated image to clipboard
+    #[arg(long, group = "delivery")]
+    copy: bool,
+
+    /// Default Enter action: pin annotated image onto desktop
+    #[arg(long, group = "delivery")]
+    pin: bool,
+
+    /// Default Enter/Save action: write annotated PNG to PATH
+    #[arg(long, value_name = "PATH", group = "delivery")]
+    save: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
 struct PinArgs {
     /// Pin current clipboard PNG image or plain text (default)
     #[arg(long, group = "source")]
@@ -113,6 +151,14 @@ struct PinArgs {
     /// Render plain text as a dark SkyPath card and pin it
     #[arg(long, value_name = "STR", group = "source")]
     text: Option<String>,
+
+    /// Reopen the most recent capture or closed pin (preserving vector annotations)
+    #[arg(long, group = "source")]
+    last: bool,
+
+    /// Reopen a specific history entry by ID (see `scene history`)
+    #[arg(long, value_name = "ID", group = "source")]
+    history: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -163,6 +209,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::Status { json: as_json } => {
             print_status(as_json)?;
         }
+        Commands::History { json: as_json } => {
+            print_history(as_json)?;
+        }
         Commands::Quit => {
             let sock = default_socket_path();
             match RpcClient::send_request(&sock, &DaemonRequest::Quit) {
@@ -177,7 +226,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else if args.pin {
                 CaptureDelivery::Pin
             } else if let Some(path) = args.save {
-                CaptureDelivery::Save(path)
+                CaptureDelivery::Save(resolve_cli_path(&path)?)
             } else {
                 CaptureDelivery::Interactive
             };
@@ -196,9 +245,44 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("Pinned screenshot #{pin_id}");
             }
         }
+        Commands::Annotate(args) => {
+            let source = if let Some(id) = args.history {
+                AnnotateSource::History(id)
+            } else if let Some(src) = args.source {
+                if src == "-" {
+                    let mut bytes = Vec::new();
+                    io::stdin().read_to_end(&mut bytes)?;
+                    if bytes.is_empty() {
+                        return Err("stdin is empty; expected PNG bytes".into());
+                    }
+                    AnnotateSource::PngBase64(base64_encode(&bytes))
+                } else {
+                    AnnotateSource::File(resolve_cli_path(Path::new(&src))?)
+                }
+            } else {
+                return Err("provide a PNG file path, `-` for stdin, or `--history <ID>`".into());
+            };
+
+            let delivery = if args.copy {
+                CaptureDelivery::Copy
+            } else if args.pin {
+                CaptureDelivery::Pin
+            } else if let Some(path) = args.save {
+                CaptureDelivery::Save(resolve_cli_path(&path)?)
+            } else {
+                CaptureDelivery::Interactive
+            };
+
+            let sock = default_socket_path();
+            let _ = send_with_autostart(&sock, &DaemonRequest::Annotate { source, delivery })?;
+        }
         Commands::Pin(args) => {
-            let source = if let Some(path) = args.file {
-                PinSource::File(path)
+            let source = if args.last {
+                PinSource::Last
+            } else if let Some(id) = args.history {
+                PinSource::History(id)
+            } else if let Some(path) = args.file {
+                PinSource::File(resolve_cli_path(&path)?)
             } else if let Some(text) = args.text {
                 PinSource::Text(text)
             } else {
@@ -263,8 +347,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 let status: DaemonStatus = serde_json::from_value(val)?;
                 println!(
-                    "pins={} ghost={} hidden={}",
-                    status.pin_count, status.ghost_count, status.hidden
+                    "pins={} ghost={} hidden={} history={}",
+                    status.pin_count, status.ghost_count, status.hidden, status.history_count
                 );
             }
         }
@@ -280,6 +364,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn resolve_cli_path(path: &Path) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    Ok(env::current_dir()?.join(path))
 }
 
 fn print_actions(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -304,15 +398,16 @@ fn print_actions(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", serde_json::to_string_pretty(&items)?);
     } else {
         println!(
-            "{:<28} {:<9} {:<20} DESCRIPTION",
+            "{:<28} {:<10} {:<22} DESCRIPTION",
             "ACTION ID", "SCOPE", "SHORTCUTS"
         );
         for &a in Action::all() {
             let scope = match a.scope() {
-                scene::action::ActionScope::Global => "global",
-                scene::action::ActionScope::Overlay => "overlay",
-                scene::action::ActionScope::Pin => "pin",
-                scene::action::ActionScope::Scroll => "scroll",
+                ActionScope::Global => "global",
+                ActionScope::Overlay => "overlay",
+                ActionScope::Pin => "pin",
+                ActionScope::Annotate => "annotate",
+                ActionScope::Scroll => "scroll",
             };
             let shortcuts: Vec<String> = keymap
                 .shortcuts_for(a)
@@ -324,10 +419,62 @@ fn print_actions(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 shortcuts.join(", ")
             };
-            println!("{:<28} {:<9} {:<20} {}", a.id(), scope, sc, a.description());
+            println!(
+                "{:<28} {:<10} {:<22} {}",
+                a.id(),
+                scope,
+                sc,
+                a.description()
+            );
         }
     }
     Ok(())
+}
+
+fn print_history(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let sock = default_socket_path();
+    match RpcClient::send_request(&sock, &DaemonRequest::HistoryList) {
+        Ok(val) => {
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                let entries: Vec<HistorySummary> = serde_json::from_value(val)?;
+                if entries.is_empty() {
+                    println!("No history entries.");
+                } else {
+                    println!(
+                        "{:<5} {:<11} {:<12} {:<10} LABEL",
+                        "ID", "KIND", "SIZE", "ANNOTATED"
+                    );
+                    for entry in entries {
+                        let kind = match entry.kind {
+                            HistoryKind::Capture => "capture",
+                            HistoryKind::ClosedPin => "closed_pin",
+                        };
+                        let ann = if entry.has_annotations { "yes" } else { "no" };
+                        println!(
+                            "{:<5} {:<11} {:<12} {:<10} {}",
+                            entry.id,
+                            kind,
+                            format!("{}x{}", entry.width, entry.height),
+                            ann,
+                            entry.label
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        Err(RpcError::DaemonNotRunning(_)) => {
+            if as_json {
+                println!("[]");
+            } else {
+                println!("No history entries (daemon is not running).");
+            }
+            Ok(())
+        }
+        Err(err) => Err(Box::new(err)),
+    }
 }
 
 fn print_status(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
@@ -339,11 +486,12 @@ fn print_status(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 let status: DaemonStatus = serde_json::from_value(val)?;
                 println!(
-                    "running: true (pid {})\npins: {} (ghost: {}, hidden: {})\noverlay_active: {}",
+                    "running: true (pid {})\npins: {} (ghost: {}, hidden: {})\nhistory: {}\noverlay_active: {}",
                     status.pid,
                     status.pin_count,
                     status.ghost_count,
                     status.hidden,
+                    status.history_count,
                     status.overlay_active
                 );
             }
@@ -357,6 +505,7 @@ fn print_status(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
                 ghost_count: 0,
                 hidden: false,
                 overlay_active: false,
+                history_count: 0,
             };
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&offline)?);

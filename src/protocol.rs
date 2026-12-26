@@ -19,7 +19,7 @@ use thiserror::Error;
 
 use crate::action::Action;
 
-const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+const MAX_RPC_LINE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -72,6 +72,25 @@ pub enum PinSource {
     Clipboard,
     File(PathBuf),
     Text(String),
+    Last,
+    History(u64),
+}
+
+/// Source image for launching the standalone annotation window (`scene annotate`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotateSource {
+    File(PathBuf),
+    PngBase64(String),
+    History(u64),
+}
+
+/// Wire payload for the `"annotate"` RPC method.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct AnnotateParams {
+    source: AnnotateSource,
+    #[serde(default)]
+    delivery: CaptureDelivery,
 }
 
 /// Public metadata describing an active pin window.
@@ -98,6 +117,8 @@ pub struct DaemonStatus {
     pub ghost_count: usize,
     pub hidden: bool,
     pub overlay_active: bool,
+    #[serde(default)]
+    pub history_count: usize,
 }
 
 /// Parsed daemon RPC request delivered to the main calloop event loop.
@@ -108,6 +129,11 @@ pub enum DaemonRequest {
     ListActions,
     Capture(CaptureCommand),
     Pin(PinSource),
+    Annotate {
+        source: AnnotateSource,
+        delivery: CaptureDelivery,
+    },
+    HistoryList,
     PinsList,
     PinsHide,
     PinsShow,
@@ -126,6 +152,15 @@ impl DaemonRequest {
             Self::ListActions => ("list_actions", Value::Null),
             Self::Capture(cmd) => ("capture", serde_json::to_value(cmd).unwrap_or(Value::Null)),
             Self::Pin(src) => ("pin", serde_json::to_value(src).unwrap_or(Value::Null)),
+            Self::Annotate { source, delivery } => (
+                "annotate",
+                serde_json::to_value(AnnotateParams {
+                    source: source.clone(),
+                    delivery: delivery.clone(),
+                })
+                .unwrap_or(Value::Null),
+            ),
+            Self::HistoryList => ("history.list", Value::Null),
             Self::PinsList => ("pins.list", Value::Null),
             Self::PinsHide => ("pins.hide", Value::Null),
             Self::PinsShow => ("pins.show", Value::Null),
@@ -141,6 +176,7 @@ impl DaemonRequest {
         match method {
             "status" => Ok(Self::Status),
             "list_actions" => Ok(Self::ListActions),
+            "history.list" => Ok(Self::HistoryList),
             "pins.list" => Ok(Self::PinsList),
             "pins.hide" => Ok(Self::PinsHide),
             "pins.show" => Ok(Self::PinsShow),
@@ -192,6 +228,14 @@ impl DaemonRequest {
                         .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid pin params: {e}")))?
                 };
                 Ok(Self::Pin(src))
+            }
+            "annotate" => {
+                let parsed: AnnotateParams = serde_json::from_value(params)
+                    .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid annotate params: {e}")))?;
+                Ok(Self::Annotate {
+                    source: parsed.source,
+                    delivery: parsed.delivery,
+                })
             }
             other => Err((ERR_METHOD_NOT_FOUND, format!("unknown method '{other}'"))),
         }
@@ -614,6 +658,87 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     }
 }
 
+/// Zero-dependency RFC 4648 standard Base64 encoder for piping PNG bytes over JSON-RPC.
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let n = (input[i] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Zero-dependency RFC 4648 standard Base64 decoder (ignores ASCII whitespace).
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals = Vec::with_capacity(input.len());
+    let mut pad = 0usize;
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            pad += 1;
+            vals.push(0u8);
+            continue;
+        }
+        if pad > 0 {
+            return Err("unexpected base64 data after '=' padding".to_owned());
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(format!("invalid base64 byte 0x{b:02x}")),
+        };
+        vals.push(v);
+    }
+    if !vals.len().is_multiple_of(4) || pad > 2 {
+        return Err("invalid base64 length or padding".to_owned());
+    }
+    if vals.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    for chunk in vals.as_chunks::<4>().0 {
+        let n = ((chunk[0] as u32) << 18)
+            | ((chunk[1] as u32) << 12)
+            | ((chunk[2] as u32) << 6)
+            | (chunk[3] as u32);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+    }
+    for _ in 0..pad {
+        out.pop();
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,6 +784,7 @@ mod tests {
                                 ghost_count: 1,
                                 hidden: false,
                                 overlay_active: false,
+                                history_count: 3,
                             }),
                             DaemonRequest::Trigger(action) => {
                                 RpcResult::ok(json!({ "triggered": action.id() }))
@@ -731,5 +857,41 @@ mod tests {
         let _ = loop_thread.join();
         assert!(!sock.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn base64_and_m2_protocol_roundtrip() {
+        for sample in [
+            b"".as_slice(),
+            b"f",
+            b"fo",
+            b"foo",
+            b"foob",
+            b"fooba",
+            b"foobar",
+            b"\x89PNG\r\n\x1a\n\x00\x01\xff\xfe",
+        ] {
+            let encoded = base64_encode(sample);
+            let decoded = base64_decode(&encoded).unwrap();
+            assert_eq!(decoded, sample);
+        }
+        assert!(base64_decode("!!!").is_err());
+
+        let req = DaemonRequest::Annotate {
+            source: AnnotateSource::PngBase64(base64_encode(b"pngdata")),
+            delivery: CaptureDelivery::Copy,
+        };
+        let (method, params) = req.to_method_params();
+        assert_eq!(method, "annotate");
+        let back = DaemonRequest::from_method_params(method, params).unwrap();
+        assert_eq!(back, req);
+
+        let pin_last = DaemonRequest::Pin(PinSource::Last);
+        let (m2, p2) = pin_last.to_method_params();
+        assert_eq!(DaemonRequest::from_method_params(m2, p2).unwrap(), pin_last);
+
+        let hist = DaemonRequest::HistoryList;
+        let (m3, p3) = hist.to_method_params();
+        assert_eq!(DaemonRequest::from_method_params(m3, p3).unwrap(), hist);
     }
 }

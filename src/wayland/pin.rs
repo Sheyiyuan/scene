@@ -1,4 +1,5 @@
-//! Floating always-on-top pin windows (`Layer::Top`) and self-drawn right-click context menu (`Layer::Overlay`).
+//! Floating always-on-top pin windows (`Layer::Top`), self-drawn right-click context menu
+//! (`Layer::Overlay`), and detached in-place annotation toolbar (`Layer::Overlay`).
 
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,7 @@ use wayland_protocols::wp::{
 
 use crate::{
     action::{Action, Keymap},
+    annotate::{self, AnnotationDoc, AnnotationTool, PreviewViewport},
     geometry::{MonitorRect, PinTransform, physical_size},
     image_io::RgbaImage,
     protocol::PinSummary,
@@ -35,7 +37,11 @@ use crate::{
     },
 };
 
-use super::{DaemonState, ScaleTarget};
+use super::{
+    DaemonState, ScaleTarget,
+    editor::CanvasEditor,
+    toolbar::{ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState},
+};
 
 /// Logical shadow padding on each side of a [`PinWindow`] surface.
 pub const PIN_SHADOW_PAD: i32 = 18;
@@ -45,11 +51,13 @@ const DOUBLE_CLICK_MAX_MS: u64 = 300;
 const DOUBLE_CLICK_MAX_DIST: f64 = 6.0;
 
 const MENU_SHADOW_PAD: i32 = 16;
-const MENU_CARD_W: f32 = 224.0;
+const MENU_CARD_W: f32 = 228.0;
 const MENU_ROW_H: f32 = 30.0;
 const MENU_PAD_Y: f32 = 6.0;
 const MENU_PAD_X: f32 = 6.0;
 const MENU_SEP_H: f32 = 9.0;
+
+const PIN_TOOLBAR_PAD: u32 = 16;
 
 /// Live Wayland surface state attached to a visible [`PinWindow`].
 pub struct PinSurface {
@@ -89,14 +97,18 @@ impl PinSurface {
     }
 }
 
-/// Independent always-on-top pinned image window.
+/// Independent always-on-top pinned image window with non-destructive vector annotations.
 pub struct PinWindow {
     pub id: u64,
+    pub label: String,
     pub image: RgbaImage,
     pub transform: PinTransform,
     pub output: Option<wl_output::WlOutput>,
     pub visible: bool,
     pub surface: Option<PinSurface>,
+
+    pub editor: CanvasEditor,
+    pub annotating: bool,
 
     pub hovered: bool,
     pub close_hovered: bool,
@@ -114,7 +126,9 @@ impl PinWindow {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: u64,
+        label: String,
         image: RgbaImage,
+        initial_doc: AnnotationDoc,
         margin_x: f64,
         margin_y: f64,
         base_w: u32,
@@ -134,11 +148,14 @@ impl PinWindow {
 
         let mut pin = Self {
             id,
+            label,
             image,
             transform,
             output,
             visible: true,
             surface: None,
+            editor: CanvasEditor::with_doc(initial_doc, false, Some(AnnotationTool::Arrow)),
+            annotating: false,
             hovered: false,
             close_hovered: false,
             dragging: false,
@@ -251,11 +268,31 @@ impl PinWindow {
         }
     }
 
-    pub fn export_image(&self) -> RgbaImage {
+    /// Map a surface-local logical pointer position into base-image logical canvas coordinates.
+    pub fn surface_to_canvas(&self, pos: (f64, f64)) -> (f32, f32) {
+        let pad = self.transform.shadow_pad as f32;
+        let zoom = self.transform.zoom.max(0.05);
+        let mut lx = (pos.0 as f32 - pad) / zoom;
+        let ly = (pos.1 as f32 - pad) / zoom;
         if self.transform.flipped_h {
-            self.image.flip_horizontal()
+            lx = self.transform.base_w as f32 - lx;
+        }
+        (lx, ly)
+    }
+
+    /// Export full physical-resolution image with all non-destructive annotations rasterized cleanly.
+    pub fn export_image(&self, text: &mut TextEngine) -> RgbaImage {
+        let rendered = annotate::render_onto_rgba(
+            &self.image,
+            self.transform.base_w as f32,
+            self.transform.base_h as f32,
+            &self.editor.doc,
+            text,
+        );
+        if self.transform.flipped_h {
+            rendered.flip_horizontal()
         } else {
-            self.image.clone()
+            rendered
         }
     }
 
@@ -381,7 +418,7 @@ impl PinWindow {
     }
 
     pub fn hit_close_badge(&self, pos: (f64, f64)) -> bool {
-        if self.transform.ghost {
+        if self.transform.ghost || self.annotating {
             return false;
         }
         let cx = self.transform.shadow_pad as f64 + CLOSE_BADGE_OFFSET;
@@ -477,7 +514,6 @@ impl PinWindow {
 
         // 2. Image content.
         if self.transform.collapsed {
-            // Dark rounded thumbnail card with aspect-preserving centered image.
             let xf = Transform::from_scale(scale_f, scale_f);
             if let Some(bg_path) =
                 theme::rounded_rect_path(pad, pad, cw as f32, ch as f32, corner_r)
@@ -521,7 +557,6 @@ impl PinWindow {
                 self.transform.flipped_h,
             );
 
-            // Subtle lime status dot at bottom-right of collapsed thumbnail card.
             if !self.transform.ghost && cw >= 24 && ch >= 24 {
                 let dot_cx = pad + cw as f32 - 8.5;
                 let dot_cy = pad + ch as f32 - 8.5;
@@ -568,9 +603,28 @@ impl PinWindow {
                 nearest,
                 self.transform.flipped_h,
             );
+
+            // 2b. Non-destructive vector annotations overlay (plus active draft & Fcitx5 text box).
+            if !self.editor.doc.is_empty()
+                || self.editor.draft.is_some()
+                || self.editor.text_session.is_some()
+            {
+                let vp = PreviewViewport {
+                    dst_x: pad,
+                    dst_y: pad,
+                    base_logical_w: self.transform.base_w as f32,
+                    base_logical_h: self.transform.base_h as f32,
+                    zoom: self.transform.zoom,
+                    scale: scale_f,
+                    flip_h: self.transform.flipped_h,
+                };
+                let _ =
+                    self.editor
+                        .render_on_pixmap(pixmap, &self.image, &vp, self.annotating, text);
+            }
         }
 
-        // 3. Border: yellow dashed outline in Ghost mode, else crisp SkyPath hairline.
+        // 3. Border: lime glow in annotating mode, yellow dashed in Ghost mode, else crisp hairline.
         if self.transform.ghost {
             theme::draw_dashed_rounded_rect(
                 pixmap,
@@ -585,6 +639,31 @@ impl PinWindow {
                 4.0,
                 scale_f,
             );
+        } else if self.annotating {
+            if let Some(border_path) = theme::rounded_rect_path(
+                pad + 0.75,
+                pad + 0.75,
+                (cw as f32 - 1.5).max(1.0),
+                (ch as f32 - 1.5).max(1.0),
+                corner_r,
+            ) {
+                let mut paint = Paint {
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 235);
+                let stroke = Stroke {
+                    width: 1.6,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(
+                    &border_path,
+                    &paint,
+                    &stroke,
+                    Transform::from_scale(scale_f, scale_f),
+                    None,
+                );
+            }
         } else if let Some(border_path) = theme::rounded_rect_path(
             pad + 0.5,
             pad + 0.5,
@@ -620,8 +699,8 @@ impl PinWindow {
             );
         }
 
-        // 4. Hover controls: top-left close badge + top-right zoom badge pill.
-        if self.hovered && !self.transform.ghost {
+        // 4. Hover controls: top-left close badge + top-right zoom badge pill (hidden while annotating).
+        if self.hovered && !self.transform.ghost && !self.annotating {
             theme::draw_close_badge(
                 pixmap,
                 pad + CLOSE_BADGE_OFFSET as f32,
@@ -705,6 +784,250 @@ pub fn scroll_steps(value120: i32, discrete: i32, absolute: f64) -> Option<f32> 
     }
 }
 
+/// Floating `Layer::Overlay` dual-capsule annotation bar attached to a [`PinWindow`].
+///
+/// Uses `KeyboardInteractivity::None` so clicking tool/color buttons never steals keyboard or
+/// Fcitx5 `zwp_text_input_v3` focus from the parent [`PinWindow`].
+pub struct PinToolbarSurface {
+    pub id: u64,
+    pub pin_id: u64,
+    pub layer: LayerSurface,
+    pub viewport: Option<WpViewport>,
+    pub fractional_scale_obj: Option<WpFractionalScaleV1>,
+    pub pool: SlotPool,
+    pub pixmap: Option<Pixmap>,
+    pub surface_w: u32,
+    pub surface_h: u32,
+    pub attr_above: bool,
+    pub hovered: Option<ToolbarHit>,
+    pub integer_scale: i32,
+    pub fractional_scale: Option<f64>,
+    pub configured: bool,
+    pub needs_redraw: bool,
+    pub frame_pending: bool,
+}
+
+impl PinToolbarSurface {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_for_pin(
+        toolbar_id: u64,
+        pin: &PinWindow,
+        monitor_bounds: Option<MonitorRect>,
+        compositor: &CompositorState,
+        layer_shell: &LayerShell,
+        shm: &Shm,
+        viewporter: Option<&WpViewporter>,
+        fractional_scale_mgr: Option<&WpFractionalScaleManagerV1>,
+        qh: &QueueHandle<DaemonState>,
+    ) -> Result<Self, String> {
+        let state = pin.editor.toolbar_state();
+        let (surface_w, surface_h) =
+            ToolbarLayout::standalone_surface_size(ToolbarMode::Pin, state, PIN_TOOLBAR_PAD);
+        let (margin_x, margin_y, attr_above) =
+            compute_pin_toolbar_position(pin, surface_w, surface_h, monitor_bounds);
+
+        let wl_surface = compositor.create_surface(qh);
+        let viewport = viewporter.map(|vp| vp.get_viewport(&wl_surface, qh, ()));
+        let fractional_scale_obj = fractional_scale_mgr.map(|mgr| {
+            mgr.get_fractional_scale(&wl_surface, qh, ScaleTarget::PinToolbar(toolbar_id))
+        });
+
+        let layer = layer_shell.create_layer_surface(
+            qh,
+            wl_surface,
+            Layer::Overlay,
+            Some("scene-pin-toolbar"),
+            pin.output.as_ref(),
+        );
+        layer.set_anchor(Anchor::TOP | Anchor::LEFT);
+        layer.set_exclusive_zone(-1);
+        layer.set_margin(margin_y, 0, 0, margin_x);
+        layer.set_size(surface_w, surface_h);
+        // Never steal keyboard or IME focus from the PinWindow.
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.commit();
+
+        let init_bytes = ((surface_w as usize) * (surface_h as usize) * 4 * 4).max(256 * 1024);
+        let pool = SlotPool::new(init_bytes, shm)
+            .map_err(|e| format!("pin toolbar SlotPool failed: {e}"))?;
+
+        let initial_scale = pin.surface.as_ref().and_then(|s| s.fractional_scale);
+
+        Ok(Self {
+            id: toolbar_id,
+            pin_id: pin.id,
+            layer,
+            viewport,
+            fractional_scale_obj,
+            pool,
+            pixmap: None,
+            surface_w,
+            surface_h,
+            attr_above,
+            hovered: None,
+            integer_scale: pin.surface.as_ref().map_or(1, |s| s.integer_scale),
+            fractional_scale: initial_scale,
+            configured: false,
+            needs_redraw: true,
+            frame_pending: false,
+        })
+    }
+
+    pub fn wl_surface(&self) -> &wl_surface::WlSurface {
+        self.layer.wl_surface()
+    }
+
+    pub fn destroy(&mut self) {
+        if let Some(fs) = self.fractional_scale_obj.take() {
+            fs.destroy();
+        }
+        if let Some(vp) = self.viewport.take() {
+            vp.destroy();
+        }
+    }
+
+    pub fn effective_scale(&self) -> f64 {
+        if let Some(fs) = self.fractional_scale
+            && self.viewport.is_some()
+        {
+            return fs;
+        }
+        f64::from(self.integer_scale.max(1))
+    }
+
+    /// Update floating toolbar size & screen position when pin moves/zooms or attribute bar toggles.
+    pub fn sync_geometry(&mut self, pin: &PinWindow, monitor_bounds: Option<MonitorRect>) {
+        let state = pin.editor.toolbar_state();
+        let (new_w, new_h) =
+            ToolbarLayout::standalone_surface_size(ToolbarMode::Pin, state, PIN_TOOLBAR_PAD);
+        let (mx, my, attr_above) = compute_pin_toolbar_position(pin, new_w, new_h, monitor_bounds);
+
+        let size_changed = new_w != self.surface_w || new_h != self.surface_h;
+        self.surface_w = new_w;
+        self.surface_h = new_h;
+        self.attr_above = attr_above;
+        self.layer.set_margin(my, 0, 0, mx);
+        if size_changed {
+            self.layer.set_size(new_w, new_h);
+        }
+        self.needs_redraw = true;
+        self.layer.commit();
+    }
+
+    pub fn layout(&self, state: ToolbarState) -> ToolbarLayout {
+        ToolbarLayout::compute_standalone(
+            PIN_TOOLBAR_PAD as f32,
+            ToolbarMode::Pin,
+            state,
+            self.attr_above,
+        )
+    }
+
+    pub fn hit_test(&self, state: ToolbarState, pos: (f64, f64)) -> Option<ToolbarHit> {
+        self.layout(state).hit_test(pos.0, pos.1)
+    }
+
+    pub fn draw(
+        &mut self,
+        state: ToolbarState,
+        text: &mut TextEngine,
+        qh: &QueueHandle<DaemonState>,
+    ) {
+        if !self.configured || self.frame_pending {
+            return;
+        }
+        let scale = self.effective_scale();
+        let scale_f = scale as f32;
+        let (phys_w, phys_h) = physical_size(self.surface_w, self.surface_h, scale);
+        if phys_w == 0 || phys_h == 0 {
+            return;
+        }
+
+        let layout = self.layout(state);
+        let hovered = self.hovered;
+
+        let need_new = self
+            .pixmap
+            .as_ref()
+            .is_none_or(|p| p.width() != phys_w || p.height() != phys_h);
+        if need_new {
+            self.pixmap = Pixmap::new(phys_w, phys_h);
+        }
+        let Some(pixmap) = self.pixmap.as_mut() else {
+            return;
+        };
+        pixmap.fill(Color::TRANSPARENT);
+
+        layout.draw(pixmap, state, hovered, text, scale_f);
+
+        let stride = (phys_w * 4) as i32;
+        let Ok((buffer, canvas)) = self.pool.create_buffer(
+            phys_w as i32,
+            phys_h as i32,
+            stride,
+            wl_shm::Format::Argb8888,
+        ) else {
+            return;
+        };
+
+        theme::copy_pixmap_to_shm_argb8888(pixmap, canvas);
+
+        let wl_surface = self.layer.wl_surface();
+        if let Some(vp) = &self.viewport {
+            wl_surface.set_buffer_scale(1);
+            vp.set_destination(self.surface_w as i32, self.surface_h as i32);
+        } else {
+            wl_surface.set_buffer_scale(self.integer_scale.max(1));
+        }
+
+        wl_surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+        wl_surface.frame(qh, wl_surface.clone());
+        if buffer.attach_to(wl_surface).is_ok() {
+            self.layer.commit();
+            self.needs_redraw = false;
+            self.frame_pending = true;
+        }
+    }
+}
+
+fn compute_pin_toolbar_position(
+    pin: &PinWindow,
+    surface_w: u32,
+    surface_h: u32,
+    monitor_bounds: Option<MonitorRect>,
+) -> (i32, i32, bool) {
+    let pad = PIN_TOOLBAR_PAD as i32;
+    let bar_w = surface_w as i32 - pad * 2;
+    let bar_h = surface_h as i32 - pad * 2;
+
+    let (cw, ch) = pin.transform.content_size();
+    let pin_left = pin.transform.margin_x.round() as i32 + pin.transform.shadow_pad;
+    let pin_top = pin.transform.margin_y.round() as i32 + pin.transform.shadow_pad;
+    let pin_bottom = pin_top + ch as i32;
+    let pin_cx = pin_left + (cw as i32) / 2;
+
+    let mut bar_x = pin_cx - bar_w / 2;
+    let mut bar_y = pin_bottom + 8;
+    let mut attr_above = false;
+
+    if let Some(m) = monitor_bounds {
+        let max_x = (m.width - bar_w - 8).max(8);
+        bar_x = bar_x.clamp(8, max_x);
+
+        if bar_y + bar_h + 8 > m.height {
+            let above_y = pin_top - bar_h - 8;
+            if above_y >= 8 {
+                bar_y = above_y;
+                attr_above = true;
+            } else {
+                bar_y = (m.height - bar_h - 8).max(8);
+            }
+        }
+    }
+
+    (bar_x - pad, bar_y - pad, attr_above)
+}
+
 /// Single entry in the pin right-click [`ContextMenu`].
 #[derive(Debug, Clone)]
 pub struct MenuEntry {
@@ -765,6 +1088,11 @@ impl ContextMenu {
             separator_before,
         };
 
+        let annotate_label = if pin.annotating {
+            "退出二次批注"
+        } else {
+            "原地二次批注"
+        };
         let ghost_label = if pin.transform.ghost {
             "关闭鼠标穿透"
         } else {
@@ -797,6 +1125,13 @@ impl ContextMenu {
                 Some(IconKind::Save),
                 false,
                 false,
+            ),
+            entry(
+                Action::PinAnnotateToggle,
+                annotate_label,
+                Some(IconKind::Annotate),
+                false,
+                true,
             ),
             entry(
                 Action::PinGhostToggle,
@@ -1012,7 +1347,6 @@ impl ContextMenu {
                 if entry.danger {
                     paint.set_color_rgba8(STATUS_RED.0, STATUS_RED.1, STATUS_RED.2, 64);
                 } else {
-                    // Soft translucent lime highlight: rgba(200, 245, 38, 0.22).
                     paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 56);
                 }
                 pixmap.fill_path(&hl, &paint, FillRule::Winding, xf, None);
@@ -1055,7 +1389,7 @@ impl ContextMenu {
                 &entry.label,
                 label_x,
                 text_y,
-                122.0,
+                126.0,
                 12.5,
                 false,
                 fg,
@@ -1077,7 +1411,7 @@ impl ContextMenu {
                 text.draw_label(
                     pixmap,
                     shortcut,
-                    sc_x.max(label_x + 90.0),
+                    sc_x.max(label_x + 92.0),
                     y + (MENU_ROW_H - 14.5) * 0.5,
                     sw + 4.0,
                     11.0,

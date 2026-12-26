@@ -63,6 +63,19 @@ pub enum IconKind {
     FlipH,
     ResetZoom,
     Delay,
+    Select,
+    Rect,
+    Ellipse,
+    Arrow,
+    Pen,
+    Highlighter,
+    StepBadge,
+    Mosaic,
+    Loupe,
+    Text,
+    Undo,
+    Redo,
+    Annotate,
 }
 
 #[inline]
@@ -723,6 +736,366 @@ pub fn draw_icon(
                 pixmap.stroke_path(&path, &paint, &stroke, xf, None);
             }
         }
+        IconKind::Select => {
+            // Crisp pointer arrow with subtle diagonal tail.
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.48, cy - r * 0.74);
+            pb.line_to(cx - r * 0.48, cy + r * 0.56);
+            pb.line_to(cx - r * 0.12, cy + r * 0.24);
+            pb.line_to(cx + r * 0.50, cy + r * 0.20);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+            }
+            let mut tail = PathBuilder::new();
+            tail.move_to(cx + r * 0.04, cy + r * 0.26);
+            tail.line_to(cx + r * 0.30, cy + r * 0.74);
+            if let Some(path) = tail.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+            }
+        }
+        IconKind::Rect => {
+            if let Some(path) =
+                rounded_rect_path(cx - r * 0.70, cy - r * 0.56, r * 1.40, r * 1.12, r * 0.24)
+            {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+            }
+        }
+        IconKind::Ellipse => {
+            if let Some(circle) = PathBuilder::from_circle(cx, cy, r * 0.66) {
+                pixmap.stroke_path(&circle, &paint, &stroke, xf, None);
+            }
+        }
+        IconKind::Arrow => {
+            // Diagonal vector arrow pointing top-right.
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.64, cy + r * 0.64);
+            pb.line_to(cx + r * 0.62, cy - r * 0.62);
+            pb.move_to(cx + r * 0.06, cy - r * 0.62);
+            pb.line_to(cx + r * 0.62, cy - r * 0.62);
+            pb.line_to(cx + r * 0.62, cy - r * 0.06);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+            }
+        }
+        IconKind::Pen => {
+            // Smooth freehand S-curve stroke.
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.72, cy + r * 0.42);
+            pb.cubic_to(
+                cx - r * 0.34,
+                cy - r * 0.88,
+                cx + r * 0.18,
+                cy + r * 0.88,
+                cx + r * 0.72,
+                cy - r * 0.42,
+            );
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+            }
+        }
+        IconKind::Highlighter => {
+            // Angled chisel highlighter body + broad bottom highlight bar.
+            let mut body = PathBuilder::new();
+            body.move_to(cx - r * 0.54, cy + r * 0.24);
+            body.line_to(cx + r * 0.22, cy - r * 0.68);
+            body.line_to(cx + r * 0.68, cy - r * 0.22);
+            body.line_to(cx - r * 0.14, cy + r * 0.52);
+            body.close();
+            if let Some(path) = body.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+            }
+
+            let mut band = PathBuilder::new();
+            band.move_to(cx - r * 0.70, cy + r * 0.70);
+            band.line_to(cx + r * 0.68, cy + r * 0.70);
+            if let Some(path) = band.finish() {
+                let wide_stroke = Stroke {
+                    width: (stroke_w * 1.55).clamp(1.8, 3.6),
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&path, &paint, &wide_stroke, xf, None);
+            }
+        }
+        IconKind::StepBadge => {
+            // Circular step-badge ring with centered dot.
+            if let Some(ring) = PathBuilder::from_circle(cx, cy, r * 0.68) {
+                pixmap.stroke_path(&ring, &paint, &stroke, xf, None);
+            }
+            if let Some(dot) = PathBuilder::from_circle(cx, cy, (r * 0.27).max(1.2)) {
+                pixmap.fill_path(&dot, &paint, FillRule::Winding, xf, None);
+            }
+        }
+        IconKind::Mosaic => {
+            // 2x2 checkerboard mosaic squares.
+            let gap = (r * 0.10).max(0.8);
+            let cell = r * 0.64;
+            let corner = (r * 0.14).max(1.0);
+            let x_l = cx - gap * 0.5 - cell;
+            let x_r = cx + gap * 0.5;
+            let y_t = cy - gap * 0.5 - cell;
+            let y_b = cy + gap * 0.5;
+
+            for (bx, by) in [(x_l, y_t), (x_r, y_b)] {
+                if let Some(sq) = rounded_rect_path(bx, by, cell, cell, corner) {
+                    pixmap.fill_path(&sq, &paint, FillRule::Winding, xf, None);
+                }
+            }
+
+            let soft_alpha = ((u16::from(color.3) * 96) / 255) as u8;
+            let soft_paint = aa_paint((color.0, color.1, color.2, soft_alpha));
+            let thin_stroke = Stroke {
+                width: (stroke_w * 0.72).clamp(0.9, 1.6),
+                ..Stroke::default()
+            };
+            for (bx, by) in [(x_r, y_t), (x_l, y_b)] {
+                if let Some(sq) = rounded_rect_path(bx, by, cell, cell, corner) {
+                    pixmap.fill_path(&sq, &soft_paint, FillRule::Winding, xf, None);
+                    pixmap.stroke_path(&sq, &paint, &thin_stroke, xf, None);
+                }
+            }
+        }
+        IconKind::Loupe => {
+            // Magnifying glass ring + diagonal handle.
+            let lcx = cx - r * 0.14;
+            let lcy = cy - r * 0.14;
+            let lr = r * 0.52;
+            if let Some(ring) = PathBuilder::from_circle(lcx, lcy, lr) {
+                pixmap.stroke_path(&ring, &paint, &stroke, xf, None);
+            }
+            let diag = lr * std::f32::consts::FRAC_1_SQRT_2;
+            let mut handle = PathBuilder::new();
+            handle.move_to(lcx + diag, lcy + diag);
+            handle.line_to(cx + r * 0.72, cy + r * 0.72);
+            if let Some(path) = handle.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+            }
+        }
+        IconKind::Text => {
+            // Refined vector 'T' glyph with crisp top and bottom serifs.
+            let mut pb = PathBuilder::new();
+            // Top bar + end serifs.
+            pb.move_to(cx - r * 0.64, cy - r * 0.44);
+            pb.line_to(cx - r * 0.64, cy - r * 0.64);
+            pb.line_to(cx + r * 0.64, cy - r * 0.64);
+            pb.line_to(cx + r * 0.64, cy - r * 0.44);
+            // Stem.
+            pb.move_to(cx, cy - r * 0.64);
+            pb.line_to(cx, cy + r * 0.66);
+            // Foot serif.
+            pb.move_to(cx - r * 0.28, cy + r * 0.66);
+            pb.line_to(cx + r * 0.28, cy + r * 0.66);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+            }
+        }
+        IconKind::Undo => {
+            // Curved left-returning undo arrow.
+            let mut pb = PathBuilder::new();
+            // Left arrowhead.
+            pb.move_to(cx - r * 0.26, cy - r * 0.58);
+            pb.line_to(cx - r * 0.66, cy - r * 0.22);
+            pb.line_to(cx - r * 0.26, cy + r * 0.14);
+            // Curved return shaft.
+            pb.move_to(cx - r * 0.62, cy - r * 0.22);
+            pb.line_to(cx + r * 0.18, cy - r * 0.22);
+            pb.cubic_to(
+                cx + r * 0.74,
+                cy - r * 0.22,
+                cx + r * 0.74,
+                cy + r * 0.58,
+                cx + r * 0.18,
+                cy + r * 0.58,
+            );
+            pb.line_to(cx - r * 0.26, cy + r * 0.58);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+            }
+        }
+        IconKind::Redo => {
+            // Curved right-returning redo arrow (mirror of Undo).
+            let mut pb = PathBuilder::new();
+            // Right arrowhead.
+            pb.move_to(cx + r * 0.26, cy - r * 0.58);
+            pb.line_to(cx + r * 0.66, cy - r * 0.22);
+            pb.line_to(cx + r * 0.26, cy + r * 0.14);
+            // Curved return shaft.
+            pb.move_to(cx + r * 0.62, cy - r * 0.22);
+            pb.line_to(cx - r * 0.18, cy - r * 0.22);
+            pb.cubic_to(
+                cx - r * 0.74,
+                cy - r * 0.22,
+                cx - r * 0.74,
+                cy + r * 0.58,
+                cx - r * 0.18,
+                cy + r * 0.58,
+            );
+            pb.line_to(cx + r * 0.26, cy + r * 0.58);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+            }
+        }
+        IconKind::Annotate => {
+            // Diagonal pencil pointing down-left for in-place annotation entry.
+            let mut pb = PathBuilder::new();
+            pb.move_to(cx - r * 0.68, cy + r * 0.68);
+            pb.line_to(cx - r * 0.54, cy + r * 0.24);
+            pb.line_to(cx + r * 0.28, cy - r * 0.58);
+            pb.line_to(cx + r * 0.60, cy - r * 0.26);
+            pb.line_to(cx - r * 0.22, cy + r * 0.56);
+            pb.close();
+            // Collar line near eraser cap.
+            pb.move_to(cx + r * 0.10, cy - r * 0.40);
+            pb.line_to(cx + r * 0.42, cy - r * 0.08);
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+            }
+        }
+    }
+}
+
+/// Draw a square rounded annotation toolbar button inside an Apple Modern Dark capsule.
+///
+/// - Active: soft Scene lime fill `rgba(200, 245, 38, 0.22)` + crisp lime hairline + lime icon.
+/// - Hovered: soft translucent white micro-glow.
+/// - Disabled: muted low-opacity icon without hover highlight.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_tool_button(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    size: f32,
+    icon: IconKind,
+    active: bool,
+    hovered: bool,
+    disabled: bool,
+    scale: f32,
+) {
+    if size <= 1.0 {
+        return;
+    }
+    let s = safe_scale(scale);
+    let xf = Transform::from_scale(s, s);
+    let radius = (size * 0.26).clamp(4.0, 9.0);
+    let px = 1.0 / s;
+
+    let (fill, border, icon_color) = if disabled {
+        (None, None, (248, 250, 252, 76))
+    } else if active {
+        let fill_alpha = if hovered { 72 } else { 56 };
+        (
+            Some((ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, fill_alpha)),
+            Some((ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 178)),
+            ACCENT_LIME,
+        )
+    } else if hovered {
+        (
+            Some((255, 255, 255, 28)),
+            Some((255, 255, 255, 44)),
+            TEXT_PRIMARY,
+        )
+    } else {
+        (None, None, (232, 238, 246, 235))
+    };
+
+    if let Some(fill_rgba) = fill
+        && let Some(path) = rounded_rect_path(x, y, size, size, radius)
+    {
+        pixmap.fill_path(&path, &aa_paint(fill_rgba), FillRule::Winding, xf, None);
+    }
+
+    if let Some(border_rgba) = border {
+        let inset = 0.5 * px;
+        if let Some(border_path) = rounded_rect_path(
+            x + inset,
+            y + inset,
+            (size - 2.0 * inset).max(0.5),
+            (size - 2.0 * inset).max(0.5),
+            (radius - inset).max(0.0),
+        ) {
+            let stroke = Stroke {
+                width: px.max(0.85),
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&border_path, &aa_paint(border_rgba), &stroke, xf, None);
+        }
+    }
+
+    draw_icon(
+        pixmap,
+        icon,
+        x + size * 0.5,
+        y + size * 0.5,
+        size * 0.54,
+        icon_color,
+        s,
+    );
+}
+
+/// Draw a circular color swatch dot for the annotation attribute capsule.
+///
+/// Selected swatches render a crisp ivory-white outer ring; hovered swatches show a subtle halo.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_color_swatch(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color: [u8; 4],
+    selected: bool,
+    hovered: bool,
+    scale: f32,
+) {
+    if radius <= 0.5 {
+        return;
+    }
+    let s = safe_scale(scale);
+    let xf = Transform::from_scale(s, s);
+    let px = 1.0 / s;
+
+    if selected {
+        if let Some(ring) = PathBuilder::from_circle(cx, cy, radius + 2.2) {
+            let ring_stroke = Stroke {
+                width: 1.5_f32.max(px),
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(
+                &ring,
+                &aa_paint((248, 250, 252, 245)),
+                &ring_stroke,
+                xf,
+                None,
+            );
+        }
+    } else if hovered && let Some(halo) = PathBuilder::from_circle(cx, cy, radius + 1.8) {
+        let halo_stroke = Stroke {
+            width: 1.1_f32.max(px),
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(
+            &halo,
+            &aa_paint((255, 255, 255, 112)),
+            &halo_stroke,
+            xf,
+            None,
+        );
+    }
+
+    if let Some(dot) = PathBuilder::from_circle(cx, cy, radius) {
+        pixmap.fill_path(
+            &dot,
+            &aa_paint((color[0], color[1], color[2], color[3])),
+            FillRule::Winding,
+            xf,
+            None,
+        );
+        // Subtle inner rim keeps dark swatches legible against dark capsule backgrounds.
+        let rim_stroke = Stroke {
+            width: px.max(0.75),
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&dot, &aa_paint((255, 255, 255, 64)), &rim_stroke, xf, None);
     }
 }
 
@@ -1386,13 +1759,26 @@ mod tests {
             IconKind::FlipH,
             IconKind::ResetZoom,
             IconKind::Delay,
+            IconKind::Select,
+            IconKind::Rect,
+            IconKind::Ellipse,
+            IconKind::Arrow,
+            IconKind::Pen,
+            IconKind::Highlighter,
+            IconKind::StepBadge,
+            IconKind::Mosaic,
+            IconKind::Loupe,
+            IconKind::Text,
+            IconKind::Undo,
+            IconKind::Redo,
+            IconKind::Annotate,
         ];
         for (i, icon) in all_icons.into_iter().enumerate() {
             draw_icon(
                 &mut pixmap,
                 icon,
-                20.0 + i as f32 * 28.0,
-                150.0,
+                14.0 + (i % 11) as f32 * 26.0,
+                140.0 + (i / 11) as f32 * 26.0,
                 16.0,
                 TEXT_PRIMARY,
                 1.5,
@@ -1401,6 +1787,123 @@ mod tests {
 
         // Verify non-empty rendered output.
         assert!(pixmap.data().iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn draw_tool_button_and_color_swatch_render_all_states() {
+        let mut pixmap = Pixmap::new(260, 120).unwrap();
+
+        // Tool button states: active, active+hovered, hovered, normal, disabled.
+        draw_tool_button(
+            &mut pixmap,
+            10.0,
+            10.0,
+            28.0,
+            IconKind::Rect,
+            true,
+            false,
+            false,
+            1.5,
+        );
+        draw_tool_button(
+            &mut pixmap,
+            44.0,
+            10.0,
+            28.0,
+            IconKind::Arrow,
+            true,
+            true,
+            false,
+            1.5,
+        );
+        draw_tool_button(
+            &mut pixmap,
+            78.0,
+            10.0,
+            28.0,
+            IconKind::Pen,
+            false,
+            true,
+            false,
+            1.5,
+        );
+        draw_tool_button(
+            &mut pixmap,
+            112.0,
+            10.0,
+            28.0,
+            IconKind::Text,
+            false,
+            false,
+            false,
+            1.5,
+        );
+        draw_tool_button(
+            &mut pixmap,
+            146.0,
+            10.0,
+            28.0,
+            IconKind::Undo,
+            false,
+            true,
+            true,
+            1.5,
+        );
+
+        // Color swatches: selected, hovered, plain, and zero-radius guard.
+        draw_color_swatch(
+            &mut pixmap,
+            24.0,
+            62.0,
+            7.0,
+            [255, 69, 58, 255],
+            true,
+            false,
+            1.5,
+        );
+        draw_color_swatch(
+            &mut pixmap,
+            48.0,
+            62.0,
+            7.0,
+            [200, 245, 38, 255],
+            false,
+            true,
+            1.5,
+        );
+        draw_color_swatch(
+            &mut pixmap,
+            72.0,
+            62.0,
+            7.0,
+            [20, 22, 26, 255],
+            false,
+            false,
+            1.5,
+        );
+        draw_color_swatch(
+            &mut pixmap,
+            96.0,
+            62.0,
+            0.0,
+            [255, 255, 255, 255],
+            true,
+            true,
+            1.5,
+        );
+
+        // Active button center area should contain green-dominant lime tint.
+        let sample_px = ((10.0 + 4.0) * 1.5) as usize;
+        let sample_py = ((10.0 + 4.0) * 1.5) as usize;
+        let idx = (sample_py * 260 + sample_px) * 4;
+        assert!(pixmap.data()[idx + 3] > 0);
+        assert!(pixmap.data()[idx + 1] > pixmap.data()[idx + 2]);
+
+        // Selected swatch center must be red.
+        let scx = (24.0 * 1.5) as usize;
+        let scy = (62.0 * 1.5) as usize;
+        let sidx = (scy * 260 + scx) * 4;
+        assert_eq!(&pixmap.data()[sidx..sidx + 4], &[255, 69, 58, 255]);
     }
 
     #[test]

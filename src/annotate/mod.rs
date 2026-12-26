@@ -1,0 +1,1185 @@
+//! Non-destructive vector annotation document model (`AnnotationDoc`).
+//!
+//! All geometry coordinates are stored in base-image logical coordinates
+//! (`0.0..base_logical_w`, `0.0..base_logical_h`), enabling lossless scaling during
+//! interactive pin-window zoom and full physical-resolution export.
+
+pub mod render;
+
+pub use render::{PreviewViewport, render_doc_on_pixmap, render_onto_rgba};
+
+use serde::{Deserialize, Serialize};
+
+/// Maximum number of undo/redo snapshots retained by [`AnnotationDoc`].
+pub const MAX_UNDO_STEPS: usize = 64;
+
+/// Scene red (`#ff453a`), default annotation ink color.
+pub const COLOR_RED: [u8; 4] = [255, 69, 58, 255];
+/// Warm amber (`#f5b82e`).
+pub const COLOR_AMBER: [u8; 4] = [245, 184, 46, 255];
+/// Scene fluorescent lime (`#c8f526`).
+pub const COLOR_LIME: [u8; 4] = [200, 245, 38, 255];
+/// Vivid sky cyan (`#38bdf8`).
+pub const COLOR_CYAN: [u8; 4] = [56, 189, 248, 255];
+/// Soft ivory white (`#f4f3ec`).
+pub const COLOR_IVORY: [u8; 4] = [244, 243, 236, 255];
+
+/// Curated 5-color annotation palette.
+pub const PALETTE: [[u8; 4]; 5] = [COLOR_RED, COLOR_AMBER, COLOR_LIME, COLOR_CYAN, COLOR_IVORY];
+
+/// Available preset magnification levels for [`AnnotationKind::Loupe`].
+pub const LOUPE_ZOOM_PRESETS: [f32; 3] = [1.5, 2.5, 4.0];
+
+/// Distance threshold (in logical pixels) beyond which a [`AnnotationKind::Loupe`]
+/// automatically switches from in-place mode to callout mode.
+pub const LOUPE_CALLOUT_THRESHOLD: f32 = 8.0;
+
+/// Active interactive annotation tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AnnotationTool {
+    Select,
+    Rect,
+    Ellipse,
+    Arrow,
+    Freehand,
+    Highlighter,
+    StepBadge,
+    Mosaic,
+    Loupe,
+    Text,
+}
+
+/// Three-tier stroke width and typography size preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum StrokePreset {
+    Small,
+    Medium,
+    Large,
+}
+
+impl StrokePreset {
+    /// Logical stroke width for this preset (`S = 2.0`, `M = 3.5`, `L = 6.0`).
+    #[inline]
+    pub const fn stroke_width(self) -> f32 {
+        match self {
+            Self::Small => 2.0,
+            Self::Medium => 3.5,
+            Self::Large => 6.0,
+        }
+    }
+
+    /// Logical font size for this preset (`S = 15.0`, `M = 20.0`, `L = 28.0`).
+    #[inline]
+    pub const fn font_size(self) -> f32 {
+        match self {
+            Self::Small => 15.0,
+            Self::Medium => 20.0,
+            Self::Large => 28.0,
+        }
+    }
+
+    /// Infer the closest preset for an arbitrary logical stroke width.
+    #[inline]
+    pub fn from_stroke_width(width: f32) -> Self {
+        if width <= 2.75 {
+            Self::Small
+        } else if width <= 4.75 {
+            Self::Medium
+        } else {
+            Self::Large
+        }
+    }
+}
+
+/// Visual style attached to each [`Annotation`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AnnotationStyle {
+    /// Straight-alpha RGBA8 ink color.
+    pub color: [u8; 4],
+    /// Logical stroke width (`S = 2.0`, `M = 3.5`, `L = 6.0`).
+    pub stroke_width: f32,
+    /// Logical text/badge font size (`S = 15.0`, `M = 20.0`, `L = 28.0`).
+    pub font_size: f32,
+    /// Logical pixel block size for [`AnnotationKind::Mosaic`].
+    pub mosaic_block: u32,
+    /// Magnification factor for [`AnnotationKind::Loupe`] (`1.5`, `2.5`, or `4.0`).
+    pub loupe_zoom: f32,
+}
+
+impl Default for AnnotationStyle {
+    fn default() -> Self {
+        Self {
+            color: COLOR_RED,
+            stroke_width: StrokePreset::Medium.stroke_width(),
+            font_size: StrokePreset::Medium.font_size(),
+            mosaic_block: 12,
+            loupe_zoom: 2.5,
+        }
+    }
+}
+
+impl AnnotationStyle {
+    /// Apply a [`StrokePreset`] to both `stroke_width` and `font_size`.
+    pub fn apply_preset(&mut self, preset: StrokePreset) {
+        self.stroke_width = preset.stroke_width();
+        self.font_size = preset.font_size();
+    }
+
+    /// Return a copy with the specified [`StrokePreset`] applied.
+    pub fn with_preset(mut self, preset: StrokePreset) -> Self {
+        self.apply_preset(preset);
+        self
+    }
+
+    /// Return a copy with the specified straight RGBA8 color.
+    pub const fn with_color(mut self, color: [u8; 4]) -> Self {
+        self.color = color;
+        self
+    }
+
+    /// Return a copy with the specified clamped loupe magnification factor.
+    pub fn with_loupe_zoom(mut self, zoom: f32) -> Self {
+        self.loupe_zoom = sanitize_loupe_zoom(zoom);
+        self
+    }
+
+    /// Cycle through `1.5× -> 2.5× -> 4.0× -> 1.5×` and return the new zoom.
+    pub fn cycle_loupe_zoom(&mut self) -> f32 {
+        let next = if self.loupe_zoom < 2.0 {
+            LOUPE_ZOOM_PRESETS[1]
+        } else if self.loupe_zoom < 3.25 {
+            LOUPE_ZOOM_PRESETS[2]
+        } else {
+            LOUPE_ZOOM_PRESETS[0]
+        };
+        self.loupe_zoom = next;
+        next
+    }
+}
+
+/// Distinguishes which handle of a [`AnnotationKind::Loupe`] is targeted during hit-testing or drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LoupePart {
+    /// The magnified circular viewport lens (dragging pulls an in-place loupe into callout mode).
+    View,
+    /// The sampled source region ring (dragging shifts what area is being magnified).
+    Source,
+}
+
+/// Single vector annotation item stored inside [`AnnotationDoc`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Annotation {
+    pub id: u64,
+    pub style: AnnotationStyle,
+    pub kind: AnnotationKind,
+}
+
+/// Geometry variants for non-destructive annotations in base-image logical coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AnnotationKind {
+    Rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
+    Ellipse {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
+    Arrow {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+    },
+    Freehand {
+        points: Vec<(f32, f32)>,
+    },
+    Highlighter {
+        points: Vec<(f32, f32)>,
+    },
+    StepBadge {
+        cx: f32,
+        cy: f32,
+        number: u32,
+    },
+    Mosaic {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        block_size: u32,
+    },
+    Loupe {
+        src_cx: f32,
+        src_cy: f32,
+        src_radius: f32,
+        view_cx: f32,
+        view_cy: f32,
+        view_radius: f32,
+        zoom: f32,
+    },
+    Text {
+        x: f32,
+        y: f32,
+        content: String,
+    },
+}
+
+impl AnnotationKind {
+    /// Construct an in-place [`AnnotationKind::Loupe`] centered at `(cx, cy)`.
+    pub fn loupe_in_place(cx: f32, cy: f32, view_radius: f32, zoom: f32) -> Self {
+        let vr = view_radius.clamp(16.0, 240.0);
+        let z = sanitize_loupe_zoom(zoom);
+        let sr = (vr / z).max(6.0);
+        Self::Loupe {
+            src_cx: cx,
+            src_cy: cy,
+            src_radius: sr,
+            view_cx: cx,
+            view_cy: cy,
+            view_radius: vr,
+            zoom: z,
+        }
+    }
+}
+
+/// Return whether a loupe's viewport is displaced enough from its source center to render as a callout.
+#[inline]
+pub fn is_loupe_callout(src_cx: f32, src_cy: f32, view_cx: f32, view_cy: f32) -> bool {
+    (view_cx - src_cx).hypot(view_cy - src_cy) > LOUPE_CALLOUT_THRESHOLD
+}
+
+/// Normalize a possibly negative-extent rectangle into `(x, y, w, h)` with `w >= 0`, `h >= 0`.
+#[inline]
+pub fn normalize_rect(x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+    let (nx, nw) = if w < 0.0 { (x + w, -w) } else { (x, w) };
+    let (ny, nh) = if h < 0.0 { (y + h, -h) } else { (y, h) };
+    (nx, ny, nw, nh)
+}
+
+/// Compute the logical radius of a [`AnnotationKind::StepBadge`] from its style.
+#[inline]
+pub fn step_badge_radius(style: AnnotationStyle) -> f32 {
+    (style.font_size * 0.72).clamp(12.0, 22.0)
+}
+
+/// Compute the logical stroke width of a [`AnnotationKind::Highlighter`] from its style.
+#[inline]
+pub fn highlighter_stroke_width(style: AnnotationStyle) -> f32 {
+    (style.stroke_width * 4.2).max(12.0)
+}
+
+/// Estimate the logical bounding box `(x, y, w, h)` of a multi-line [`AnnotationKind::Text`] item.
+pub fn estimate_text_bounds(x: f32, y: f32, content: &str, font_size: f32) -> (f32, f32, f32, f32) {
+    let size = font_size.max(8.0);
+    let line_height = (size * 1.35).max(size + 2.0);
+    let mut line_count = 0usize;
+    let mut max_w = 0.0_f32;
+
+    for line in content.split('\n') {
+        line_count += 1;
+        let mut line_w = 0.0_f32;
+        for ch in line.chars() {
+            if ch.is_ascii() {
+                line_w += size * 0.60;
+            } else {
+                line_w += size * 1.02;
+            }
+        }
+        max_w = max_w.max(line_w);
+    }
+
+    let lines = line_count.max(1) as f32;
+    let w = max_w.max(size * 1.5);
+    let h = lines * line_height;
+    (x, y, w, h)
+}
+
+#[inline]
+fn sanitize_loupe_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() {
+        zoom.clamp(1.0, 8.0)
+    } else {
+        2.5
+    }
+}
+
+/// Ordered collection of non-destructive vector annotations with bounded Undo/Redo history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnnotationDoc {
+    items: Vec<Annotation>,
+    #[serde(skip)]
+    undo_stack: Vec<Vec<Annotation>>,
+    #[serde(skip)]
+    redo_stack: Vec<Vec<Annotation>>,
+    next_id: u64,
+    next_step: u32,
+}
+
+impl Default for AnnotationDoc {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnnotationDoc {
+    /// Create an empty annotation document.
+    pub fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            next_id: 1,
+            next_step: 1,
+        }
+    }
+
+    /// Return `true` when there are no annotations in this document.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Return the number of annotations in this document.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Borrow all annotations in bottom-to-top render order.
+    #[inline]
+    pub fn items(&self) -> &[Annotation] {
+        &self.items
+    }
+
+    /// Borrow a single annotation by index.
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&Annotation> {
+        self.items.get(idx)
+    }
+
+    /// Mutably borrow a single annotation by index.
+    #[inline]
+    pub fn get_mut(&mut self, idx: usize) -> Option<&mut Annotation> {
+        self.items.get_mut(idx)
+    }
+
+    /// Record the current item list onto the undo stack and clear the redo stack.
+    ///
+    /// Call this once at the start of a multi-event drag so the entire drag collapses into
+    /// a single undo step.
+    pub fn push_snapshot(&mut self) {
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            let excess = self.undo_stack.len() + 1 - MAX_UNDO_STEPS;
+            self.undo_stack.drain(0..excess);
+        }
+        self.undo_stack.push(self.items.clone());
+        self.redo_stack.clear();
+    }
+
+    /// Append a new annotation, pushing an undo snapshot first and returning its index.
+    pub fn add(&mut self, style: AnnotationStyle, kind: AnnotationKind) -> usize {
+        self.push_snapshot();
+        let id = self.next_id.max(1);
+        self.next_id = id.saturating_add(1);
+        self.items.push(Annotation { id, style, kind });
+        self.recompute_next_step();
+        self.items.len() - 1
+    }
+
+    /// Return the next sequential number to assign to a newly created [`AnnotationKind::StepBadge`].
+    #[inline]
+    pub fn next_step_number(&self) -> u32 {
+        self.next_step.max(1)
+    }
+
+    /// Remove the annotation at `idx`, pushing an undo snapshot first.
+    ///
+    /// Returns `false` if `idx` is out of bounds.
+    pub fn remove(&mut self, idx: usize) -> bool {
+        if idx >= self.items.len() {
+            return false;
+        }
+        self.push_snapshot();
+        self.items.remove(idx);
+        self.recompute_next_step();
+        true
+    }
+
+    /// Translate the annotation at `idx` by `(dx, dy)` in logical coordinates.
+    ///
+    /// Does **not** push an undo snapshot automatically; callers should call [`Self::push_snapshot`]
+    /// once when a drag begins.
+    pub fn translate(&mut self, idx: usize, dx: f32, dy: f32, loupe_part: Option<LoupePart>) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        let Some(item) = self.items.get_mut(idx) else {
+            return;
+        };
+        match &mut item.kind {
+            AnnotationKind::Rect { x, y, .. }
+            | AnnotationKind::Ellipse { x, y, .. }
+            | AnnotationKind::Mosaic { x, y, .. }
+            | AnnotationKind::Text { x, y, .. } => {
+                *x += dx;
+                *y += dy;
+            }
+            AnnotationKind::Arrow { x0, y0, x1, y1 } => {
+                *x0 += dx;
+                *y0 += dy;
+                *x1 += dx;
+                *y1 += dy;
+            }
+            AnnotationKind::Freehand { points } | AnnotationKind::Highlighter { points } => {
+                for (px, py) in points {
+                    *px += dx;
+                    *py += dy;
+                }
+            }
+            AnnotationKind::StepBadge { cx, cy, .. } => {
+                *cx += dx;
+                *cy += dy;
+            }
+            AnnotationKind::Loupe {
+                src_cx,
+                src_cy,
+                view_cx,
+                view_cy,
+                ..
+            } => match loupe_part {
+                Some(LoupePart::View) => {
+                    *view_cx += dx;
+                    *view_cy += dy;
+                }
+                Some(LoupePart::Source) => {
+                    *src_cx += dx;
+                    *src_cy += dy;
+                }
+                None => {
+                    *src_cx += dx;
+                    *src_cy += dy;
+                    *view_cx += dx;
+                    *view_cy += dy;
+                }
+            },
+        }
+    }
+
+    /// Replace the string content of a [`AnnotationKind::Text`] annotation at `idx`.
+    ///
+    /// Pushes an undo snapshot if the content actually changed.
+    pub fn update_text(&mut self, idx: usize, content: String) {
+        let changed = matches!(
+            self.items.get(idx).map(|a| &a.kind),
+            Some(AnnotationKind::Text { content: old, .. }) if *old != content
+        );
+        if !changed {
+            return;
+        }
+        self.push_snapshot();
+        if let Some(Annotation {
+            kind: AnnotationKind::Text { content: dst, .. },
+            ..
+        }) = self.items.get_mut(idx)
+        {
+            *dst = content;
+        }
+    }
+
+    /// Update the style of the annotation at `idx`, syncing dependent fields such as
+    /// `Mosaic::block_size` and `Loupe::zoom` / `Loupe::src_radius`.
+    ///
+    /// Pushes an undo snapshot if the style changed.
+    pub fn set_item_style(&mut self, idx: usize, style: AnnotationStyle) {
+        let Some(existing) = self.items.get(idx) else {
+            return;
+        };
+        if existing.style == style {
+            return;
+        }
+        self.push_snapshot();
+        if let Some(item) = self.items.get_mut(idx) {
+            item.style = style;
+            match &mut item.kind {
+                AnnotationKind::Mosaic { block_size, .. } => {
+                    *block_size = style.mosaic_block.max(2);
+                }
+                AnnotationKind::Loupe {
+                    src_radius,
+                    view_radius,
+                    zoom,
+                    ..
+                } => {
+                    let z = sanitize_loupe_zoom(style.loupe_zoom);
+                    *zoom = z;
+                    *src_radius = (*view_radius / z).max(6.0);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Undo the most recent change, returning `true` if state was restored.
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        if self.redo_stack.len() >= MAX_UNDO_STEPS {
+            self.redo_stack.remove(0);
+        }
+        let current = std::mem::replace(&mut self.items, prev);
+        self.redo_stack.push(current);
+        self.recompute_next_step();
+        true
+    }
+
+    /// Redo the most recently undone change, returning `true` if state was restored.
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        let current = std::mem::replace(&mut self.items, next);
+        self.undo_stack.push(current);
+        self.recompute_next_step();
+        true
+    }
+
+    /// Return `true` if at least one undo step is available.
+    #[inline]
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// Return `true` if at least one redo step is available.
+    #[inline]
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Hit-test annotations in reverse (topmost-first) order at base-image logical point `(px, py)`.
+    ///
+    /// For [`AnnotationKind::Loupe`], returns `Some(LoupePart::View)` or `Some(LoupePart::Source)`.
+    /// In in-place mode (`!is_loupe_callout`), hitting the lens returns `Some(LoupePart::View)`
+    /// so dragging immediately pulls the lens outward into callout mode.
+    pub fn hit_test(&self, px: f32, py: f32, tolerance: f32) -> Option<(usize, Option<LoupePart>)> {
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        let tol = if tolerance.is_finite() {
+            tolerance.max(2.0)
+        } else {
+            6.0
+        };
+
+        for (idx, item) in self.items.iter().enumerate().rev() {
+            if let Some(part) = hit_test_annotation(item, px, py, tol) {
+                return Some((idx, part));
+            }
+        }
+        None
+    }
+
+    /// Compute the logical axis-aligned bounding box `(x, y, w, h)` of annotation `idx`.
+    pub fn bounding_box(&self, idx: usize) -> Option<(f32, f32, f32, f32)> {
+        let item = self.items.get(idx)?;
+        annotation_bounding_box(item)
+    }
+
+    /// Serialize this document to JSON (excluding transient undo/redo stacks).
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Deserialize a document from JSON, reconciling `next_id` and `next_step`.
+    pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
+        let mut doc: Self = serde_json::from_str(s)?;
+        let max_id = doc.items.iter().map(|a| a.id).max().unwrap_or(0);
+        if doc.next_id <= max_id {
+            doc.next_id = max_id.saturating_add(1).max(1);
+        }
+        doc.recompute_next_step();
+        Ok(doc)
+    }
+
+    fn recompute_next_step(&mut self) {
+        self.next_step = self
+            .items
+            .iter()
+            .filter_map(|a| match a.kind {
+                AnnotationKind::StepBadge { number, .. } => Some(number),
+                _ => None,
+            })
+            .max()
+            .map_or(1, |m| m.saturating_add(1));
+    }
+}
+
+/// Compute the logical bounding box `(x, y, w, h)` for any single [`Annotation`].
+pub(crate) fn annotation_bounding_box(item: &Annotation) -> Option<(f32, f32, f32, f32)> {
+    match &item.kind {
+        AnnotationKind::Rect { x, y, w, h }
+        | AnnotationKind::Ellipse { x, y, w, h }
+        | AnnotationKind::Mosaic { x, y, w, h, .. } => {
+            let (nx, ny, nw, nh) = normalize_rect(*x, *y, *w, *h);
+            Some((nx, ny, nw.max(1.0), nh.max(1.0)))
+        }
+        AnnotationKind::Arrow { x0, y0, x1, y1 } => {
+            let min_x = x0.min(*x1);
+            let min_y = y0.min(*y1);
+            let max_x = x0.max(*x1);
+            let max_y = y0.max(*y1);
+            Some((
+                min_x,
+                min_y,
+                (max_x - min_x).max(1.0),
+                (max_y - min_y).max(1.0),
+            ))
+        }
+        AnnotationKind::Freehand { points } | AnnotationKind::Highlighter { points } => {
+            let &(first_x, first_y) = points.first()?;
+            let mut min_x = first_x;
+            let mut max_x = first_x;
+            let mut min_y = first_y;
+            let mut max_y = first_y;
+            for &(px, py) in &points[1..] {
+                min_x = min_x.min(px);
+                max_x = max_x.max(px);
+                min_y = min_y.min(py);
+                max_y = max_y.max(py);
+            }
+            Some((
+                min_x,
+                min_y,
+                (max_x - min_x).max(1.0),
+                (max_y - min_y).max(1.0),
+            ))
+        }
+        AnnotationKind::StepBadge { cx, cy, .. } => {
+            let r = step_badge_radius(item.style);
+            Some((cx - r, cy - r, r * 2.0, r * 2.0))
+        }
+        AnnotationKind::Loupe {
+            src_cx,
+            src_cy,
+            src_radius,
+            view_cx,
+            view_cy,
+            view_radius,
+            ..
+        } => {
+            let vr = view_radius.max(16.0);
+            let mut min_x = view_cx - vr;
+            let mut max_x = view_cx + vr;
+            let mut min_y = view_cy - vr;
+            let mut max_y = view_cy + vr;
+            if is_loupe_callout(*src_cx, *src_cy, *view_cx, *view_cy) {
+                let sr = src_radius.max(6.0);
+                min_x = min_x.min(src_cx - sr);
+                max_x = max_x.max(src_cx + sr);
+                min_y = min_y.min(src_cy - sr);
+                max_y = max_y.max(src_cy + sr);
+            }
+            Some((
+                min_x,
+                min_y,
+                (max_x - min_x).max(1.0),
+                (max_y - min_y).max(1.0),
+            ))
+        }
+        AnnotationKind::Text { x, y, content } => {
+            Some(estimate_text_bounds(*x, *y, content, item.style.font_size))
+        }
+    }
+}
+
+fn hit_test_annotation(item: &Annotation, px: f32, py: f32, tol: f32) -> Option<Option<LoupePart>> {
+    let half_stroke = item.style.stroke_width.max(1.0) * 0.5;
+    match &item.kind {
+        AnnotationKind::Rect { x, y, w, h } => {
+            let (rx, ry, rw, rh) = normalize_rect(*x, *y, *w, *h);
+            let pad = tol + half_stroke;
+            if rw <= pad * 2.0 && rh <= pad * 2.0 {
+                let inside =
+                    px >= rx - pad && px <= rx + rw + pad && py >= ry - pad && py <= ry + rh + pad;
+                return inside.then_some(None);
+            }
+            let d_top = dist_point_to_segment(px, py, rx, ry, rx + rw, ry);
+            let d_bottom = dist_point_to_segment(px, py, rx, ry + rh, rx + rw, ry + rh);
+            let d_left = dist_point_to_segment(px, py, rx, ry, rx, ry + rh);
+            let d_right = dist_point_to_segment(px, py, rx + rw, ry, rx + rw, ry + rh);
+            let min_d = d_top.min(d_bottom).min(d_left).min(d_right);
+            (min_d <= pad).then_some(None)
+        }
+        AnnotationKind::Ellipse { x, y, w, h } => {
+            let (ex, ey, ew, eh) = normalize_rect(*x, *y, *w, *h);
+            let pad = tol + half_stroke;
+            let cx = ex + ew * 0.5;
+            let cy = ey + eh * 0.5;
+            let rx = ew * 0.5;
+            let ry = eh * 0.5;
+            if rx < 1.0 && ry < 1.0 {
+                return ((px - cx).hypot(py - cy) <= pad).then_some(None);
+            }
+            let ox = (px - cx) / (rx + pad).max(1.0);
+            let oy = (py - cy) / (ry + pad).max(1.0);
+            let inside_outer = ox * ox + oy * oy <= 1.0;
+            if !inside_outer {
+                return None;
+            }
+            if rx > pad && ry > pad {
+                let ix = (px - cx) / (rx - pad);
+                let iy = (py - cy) / (ry - pad);
+                let outside_inner = ix * ix + iy * iy >= 1.0;
+                outside_inner.then_some(None)
+            } else {
+                Some(None)
+            }
+        }
+        AnnotationKind::Arrow { x0, y0, x1, y1 } => {
+            let d = dist_point_to_segment(px, py, *x0, *y0, *x1, *y1);
+            (d <= tol + half_stroke + 3.0).then_some(None)
+        }
+        AnnotationKind::Freehand { points } => {
+            hit_test_polyline(points, px, py, tol + half_stroke).then_some(None)
+        }
+        AnnotationKind::Highlighter { points } => {
+            let half_w = highlighter_stroke_width(item.style) * 0.5;
+            hit_test_polyline(points, px, py, tol + half_w).then_some(None)
+        }
+        AnnotationKind::StepBadge { cx, cy, .. } => {
+            let r = step_badge_radius(item.style);
+            ((px - *cx).hypot(py - *cy) <= r + tol).then_some(None)
+        }
+        AnnotationKind::Mosaic { x, y, w, h, .. } => {
+            let (mx, my, mw, mh) = normalize_rect(*x, *y, *w, *h);
+            let hit =
+                px >= mx - tol && px <= mx + mw + tol && py >= my - tol && py <= my + mh + tol;
+            hit.then_some(None)
+        }
+        AnnotationKind::Loupe {
+            src_cx,
+            src_cy,
+            src_radius,
+            view_cx,
+            view_cy,
+            view_radius,
+            ..
+        } => {
+            let vr = view_radius.max(16.0);
+            let sr = src_radius.max(6.0);
+            let callout = is_loupe_callout(*src_cx, *src_cy, *view_cx, *view_cy);
+            if callout {
+                // Prioritize the smaller source focus ring when separated so users can always
+                // grab it even if it lies close to the magnified lens.
+                if (px - *src_cx).hypot(py - *src_cy) <= sr + tol {
+                    return Some(Some(LoupePart::Source));
+                }
+                if (px - *view_cx).hypot(py - *view_cy) <= vr + tol {
+                    return Some(Some(LoupePart::View));
+                }
+                None
+            } else if (px - *view_cx).hypot(py - *view_cy) <= vr + tol {
+                Some(Some(LoupePart::View))
+            } else {
+                None
+            }
+        }
+        AnnotationKind::Text { x, y, content } => {
+            let (tx, ty, tw, th) = estimate_text_bounds(*x, *y, content, item.style.font_size);
+            let hit =
+                px >= tx - tol && px <= tx + tw + tol && py >= ty - tol && py <= ty + th + tol;
+            hit.then_some(None)
+        }
+    }
+}
+
+fn hit_test_polyline(points: &[(f32, f32)], px: f32, py: f32, threshold: f32) -> bool {
+    match points {
+        [] => false,
+        [(x, y)] => (px - *x).hypot(py - *y) <= threshold,
+        _ => points.windows(2).any(|seg| {
+            dist_point_to_segment(px, py, seg[0].0, seg[0].1, seg[1].0, seg[1].1) <= threshold
+        }),
+    }
+}
+
+#[inline]
+fn dist_point_to_segment(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= f32::EPSILON {
+        return (px - x0).hypot(py - y0);
+    }
+    let t = (((px - x0) * dx + (py - y0) * dy) / len_sq).clamp(0.0, 1.0);
+    let proj_x = x0 + t * dx;
+    let proj_y = y0 + t * dy;
+    (px - proj_x).hypot(py - proj_y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_doc_all_nine() -> AnnotationDoc {
+        let mut doc = AnnotationDoc::new();
+        let style = AnnotationStyle::default();
+
+        doc.add(
+            style,
+            AnnotationKind::Rect {
+                x: 10.0,
+                y: 10.0,
+                w: 80.0,
+                h: 50.0,
+            },
+        );
+        doc.add(
+            style.with_color(COLOR_AMBER),
+            AnnotationKind::Ellipse {
+                x: 120.0,
+                y: 10.0,
+                w: 80.0,
+                h: 60.0,
+            },
+        );
+        doc.add(
+            style.with_color(COLOR_LIME),
+            AnnotationKind::Arrow {
+                x0: 220.0,
+                y0: 20.0,
+                x1: 300.0,
+                y1: 70.0,
+            },
+        );
+        doc.add(
+            style.with_color(COLOR_CYAN),
+            AnnotationKind::Freehand {
+                points: vec![(10.0, 100.0), (40.0, 120.0), (80.0, 105.0)],
+            },
+        );
+        doc.add(
+            style.with_color(COLOR_AMBER),
+            AnnotationKind::Highlighter {
+                points: vec![(110.0, 110.0), (190.0, 110.0)],
+            },
+        );
+        let n1 = doc.next_step_number();
+        doc.add(
+            style.with_color(COLOR_RED),
+            AnnotationKind::StepBadge {
+                cx: 250.0,
+                cy: 120.0,
+                number: n1,
+            },
+        );
+        doc.add(
+            style,
+            AnnotationKind::Mosaic {
+                x: 10.0,
+                y: 160.0,
+                w: 60.0,
+                h: 40.0,
+                block_size: 12,
+            },
+        );
+        doc.add(
+            style,
+            AnnotationKind::Loupe {
+                src_cx: 130.0,
+                src_cy: 190.0,
+                src_radius: 16.0,
+                view_cx: 230.0,
+                view_cy: 210.0,
+                view_radius: 40.0,
+                zoom: 2.5,
+            },
+        );
+        doc.add(
+            style.with_color(COLOR_IVORY),
+            AnnotationKind::Text {
+                x: 310.0,
+                y: 180.0,
+                content: "Hello\nScene".to_owned(),
+            },
+        );
+        doc
+    }
+
+    #[test]
+    fn crud_step_numbering_and_style_sync() {
+        let mut doc = AnnotationDoc::new();
+        assert!(doc.is_empty());
+        assert_eq!(doc.next_step_number(), 1);
+
+        let s = AnnotationStyle::default();
+        let i0 = doc.add(
+            s,
+            AnnotationKind::StepBadge {
+                cx: 20.0,
+                cy: 20.0,
+                number: doc.next_step_number(),
+            },
+        );
+        assert_eq!(i0, 0);
+        assert_eq!(doc.next_step_number(), 2);
+
+        let i1 = doc.add(
+            s,
+            AnnotationKind::StepBadge {
+                cx: 60.0,
+                cy: 20.0,
+                number: doc.next_step_number(),
+            },
+        );
+        assert_eq!(i1, 1);
+        assert_eq!(doc.next_step_number(), 3);
+
+        // Removing the tail step badge lets numbering cleanly continue from 2.
+        assert!(doc.remove(i1));
+        assert_eq!(doc.next_step_number(), 2);
+        assert!(!doc.remove(99));
+
+        // Re-adding increments cleanly; undo restores previous state.
+        let i_loupe = doc.add(s, AnnotationKind::loupe_in_place(50.0, 50.0, 40.0, 2.5));
+        let updated_style = s.with_loupe_zoom(4.0).with_preset(StrokePreset::Large);
+        doc.set_item_style(i_loupe, updated_style);
+        match doc.get(i_loupe).unwrap().kind {
+            AnnotationKind::Loupe {
+                zoom, src_radius, ..
+            } => {
+                assert!((zoom - 4.0).abs() < 1e-4);
+                assert!((src_radius - 10.0).abs() < 1e-4);
+            }
+            _ => panic!("expected loupe"),
+        }
+
+        let i_text = doc.add(
+            s,
+            AnnotationKind::Text {
+                x: 10.0,
+                y: 10.0,
+                content: "old".into(),
+            },
+        );
+        doc.update_text(i_text, "new".into());
+        assert!(matches!(
+            &doc.get(i_text).unwrap().kind,
+            AnnotationKind::Text { content, .. } if content == "new"
+        ));
+    }
+
+    #[test]
+    fn undo_redo_stack_cap_and_redo_clearing() {
+        let mut doc = AnnotationDoc::new();
+        let style = AnnotationStyle::default();
+        assert!(!doc.can_undo());
+        assert!(!doc.can_redo());
+        assert!(!doc.undo());
+        assert!(!doc.redo());
+
+        // Add more than MAX_UNDO_STEPS items and verify cap at 64.
+        for n in 0..(MAX_UNDO_STEPS + 10) {
+            doc.add(
+                style,
+                AnnotationKind::StepBadge {
+                    cx: n as f32 * 5.0,
+                    cy: 10.0,
+                    number: doc.next_step_number(),
+                },
+            );
+        }
+        assert_eq!(doc.len(), MAX_UNDO_STEPS + 10);
+
+        let mut undone = 0;
+        while doc.undo() {
+            undone += 1;
+        }
+        assert_eq!(undone, MAX_UNDO_STEPS);
+        assert_eq!(doc.len(), 10);
+        assert!(!doc.can_undo());
+        assert!(doc.can_redo());
+
+        assert!(doc.redo());
+        assert_eq!(doc.len(), 11);
+
+        // New edit clears redo stack.
+        doc.add(
+            style,
+            AnnotationKind::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 20.0,
+                h: 20.0,
+            },
+        );
+        assert!(!doc.can_redo());
+        assert!(!doc.redo());
+    }
+
+    #[test]
+    fn hit_test_covers_all_nine_kinds_and_loupe_parts() {
+        let mut doc = sample_doc_all_nine();
+
+        // 0: Rect edge hits, deep interior misses.
+        assert_eq!(doc.hit_test(10.0, 35.0, 5.0), Some((0, None)));
+        assert_eq!(doc.hit_test(50.0, 35.0, 5.0), None);
+
+        // 1: Ellipse perimeter hits, center misses.
+        assert_eq!(doc.hit_test(160.0, 10.0, 5.0), Some((1, None)));
+        assert_eq!(doc.hit_test(160.0, 40.0, 5.0), None);
+
+        // 2: Arrow shaft hits.
+        assert_eq!(doc.hit_test(260.0, 45.0, 5.0), Some((2, None)));
+
+        // 3: Freehand polyline hits.
+        assert_eq!(doc.hit_test(40.0, 120.0, 5.0), Some((3, None)));
+
+        // 4: Highlighter wide stroke hits.
+        assert_eq!(doc.hit_test(150.0, 116.0, 4.0), Some((4, None)));
+
+        // 5: StepBadge circle hits.
+        assert_eq!(doc.hit_test(250.0, 120.0, 4.0), Some((5, None)));
+
+        // 6: Mosaic solid rectangle hits inside.
+        assert_eq!(doc.hit_test(40.0, 180.0, 4.0), Some((6, None)));
+
+        // 7: Callout Loupe differentiates Source vs View handles.
+        assert_eq!(
+            doc.hit_test(130.0, 190.0, 4.0),
+            Some((7, Some(LoupePart::Source)))
+        );
+        assert_eq!(
+            doc.hit_test(230.0, 210.0, 4.0),
+            Some((7, Some(LoupePart::View)))
+        );
+
+        // 8: Text bounding box hits.
+        assert_eq!(doc.hit_test(325.0, 195.0, 4.0), Some((8, None)));
+
+        // Independent LoupePart dragging: move View only, then Source only.
+        doc.push_snapshot();
+        doc.translate(7, 20.0, -10.0, Some(LoupePart::View));
+        match doc.get(7).unwrap().kind {
+            AnnotationKind::Loupe {
+                src_cx,
+                src_cy,
+                view_cx,
+                view_cy,
+                ..
+            } => {
+                assert!((src_cx - 130.0).abs() < 1e-4);
+                assert!((src_cy - 190.0).abs() < 1e-4);
+                assert!((view_cx - 250.0).abs() < 1e-4);
+                assert!((view_cy - 200.0).abs() < 1e-4);
+            }
+            _ => panic!("expected loupe"),
+        }
+        doc.translate(7, -15.0, 5.0, Some(LoupePart::Source));
+        match doc.get(7).unwrap().kind {
+            AnnotationKind::Loupe {
+                src_cx,
+                src_cy,
+                view_cx,
+                view_cy,
+                ..
+            } => {
+                assert!((src_cx - 115.0).abs() < 1e-4);
+                assert!((src_cy - 195.0).abs() < 1e-4);
+                assert!((view_cx - 250.0).abs() < 1e-4);
+                assert!((view_cy - 200.0).abs() < 1e-4);
+            }
+            _ => panic!("expected loupe"),
+        }
+
+        // In-place Loupe defaults to dragging View so pulling creates a callout.
+        let in_place_idx = doc.add(
+            AnnotationStyle::default(),
+            AnnotationKind::loupe_in_place(400.0, 400.0, 36.0, 2.5),
+        );
+        assert_eq!(
+            doc.hit_test(400.0, 400.0, 4.0),
+            Some((in_place_idx, Some(LoupePart::View)))
+        );
+        doc.translate(in_place_idx, 60.0, 0.0, Some(LoupePart::View));
+        match doc.get(in_place_idx).unwrap().kind {
+            AnnotationKind::Loupe {
+                src_cx,
+                src_cy,
+                view_cx,
+                view_cy,
+                ..
+            } => {
+                assert!(is_loupe_callout(src_cx, src_cy, view_cx, view_cy));
+            }
+            _ => panic!("expected loupe"),
+        }
+    }
+
+    #[test]
+    fn json_serialization_roundtrip_and_bounding_boxes() {
+        let doc = sample_doc_all_nine();
+        for idx in 0..doc.len() {
+            let bbox = doc.bounding_box(idx).expect("every sample item has bbox");
+            assert!(bbox.2 >= 1.0 && bbox.3 >= 1.0);
+        }
+
+        let json = doc.to_json().expect("serialize");
+        let restored = AnnotationDoc::from_json(&json).expect("deserialize");
+        assert_eq!(restored.items(), doc.items());
+        assert_eq!(restored.next_step_number(), doc.next_step_number());
+        assert!(!restored.can_undo());
+        assert!(!restored.can_redo());
+    }
+
+    #[test]
+    fn hit_test_prefers_topmost_and_drag_collapses_into_single_undo() {
+        let mut doc = AnnotationDoc::new();
+        let style = AnnotationStyle::default();
+        let bottom = doc.add(
+            style,
+            AnnotationKind::Mosaic {
+                x: 10.0,
+                y: 10.0,
+                w: 80.0,
+                h: 80.0,
+                block_size: 12,
+            },
+        );
+        let top = doc.add(
+            style,
+            AnnotationKind::StepBadge {
+                cx: 50.0,
+                cy: 50.0,
+                number: 1,
+            },
+        );
+        assert_eq!(bottom, 0);
+        assert_eq!(top, 1);
+
+        // Overlapping point hits the topmost item first.
+        assert_eq!(doc.hit_test(50.0, 50.0, 4.0), Some((top, None)));
+
+        // Multiple incremental translates after one push_snapshot collapse into a single undo.
+        doc.push_snapshot();
+        doc.translate(top, 10.0, 5.0, None);
+        doc.translate(top, 15.0, -5.0, None);
+        assert!(matches!(
+            doc.get(top).unwrap().kind,
+            AnnotationKind::StepBadge { cx, cy, .. } if (cx - 75.0).abs() < 1e-4 && (cy - 50.0).abs() < 1e-4
+        ));
+        assert!(doc.undo());
+        assert!(matches!(
+            doc.get(top).unwrap().kind,
+            AnnotationKind::StepBadge { cx, cy, .. } if (cx - 50.0).abs() < 1e-4 && (cy - 50.0).abs() < 1e-4
+        ));
+    }
+}

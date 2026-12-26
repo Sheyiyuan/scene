@@ -17,6 +17,7 @@ pub struct TraySnapshot {
     pub pin_count: usize,
     pub ghost_count: usize,
     pub pins_hidden: bool,
+    pub history_count: usize,
 }
 
 enum TrayCommand {
@@ -105,6 +106,13 @@ impl Tray for SceneTray {
             StandardItem {
                 label: "剪贴板贴图".into(),
                 activate: Box::new(|tray: &mut Self| tray.emit(Action::PinClipboard)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: format!("恢复上一张截图/贴图 ({})", self.snapshot.history_count),
+                enabled: self.snapshot.history_count > 0,
+                activate: Box::new(|tray: &mut Self| tray.emit(Action::PinReopenLast)),
                 ..Default::default()
             }
             .into(),

@@ -1,0 +1,1464 @@
+//! Real-time preview and lossless physical-resolution rasterizer for [`AnnotationDoc`].
+//!
+//! Both interactive preview (`render_doc_on_pixmap`) and full-resolution export
+//! (`render_onto_rgba`) share the exact same primitive pipeline for WYSIWYG fidelity.
+
+use tiny_skia::{
+    FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, StrokeDash,
+    Transform,
+};
+
+use crate::annotate::{
+    Annotation, AnnotationDoc, AnnotationKind, AnnotationStyle, COLOR_IVORY, COLOR_LIME,
+    annotation_bounding_box, highlighter_stroke_width, is_loupe_callout, normalize_rect,
+    step_badge_radius,
+};
+use crate::image_io::RgbaImage;
+use crate::text::TextEngine;
+
+/// Viewport mapping describing where the base image sits inside an interactive preview [`Pixmap`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreviewViewport {
+    /// Logical X origin of the base canvas inside the target pixmap.
+    pub dst_x: f32,
+    /// Logical Y origin of the base canvas inside the target pixmap.
+    pub dst_y: f32,
+    /// Logical width of the base image / selection.
+    pub base_logical_w: f32,
+    /// Logical height of the base image / selection.
+    pub base_logical_h: f32,
+    /// Interactive zoom factor (`1.0` inside capture overlay, variable inside pin window).
+    pub zoom: f32,
+    /// Wayland fractional buffer scale.
+    pub scale: f32,
+    /// Whether the base image is horizontally mirrored (pin window flip).
+    pub flip_h: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CanvasTransform {
+    origin_x: f32,
+    origin_y: f32,
+    scale_x: f32,
+    scale_y: f32,
+    stroke_scale: f32,
+    base_logical_w: f32,
+    base_logical_h: f32,
+    flip_h: bool,
+}
+
+impl CanvasTransform {
+    fn from_viewport(vp: &PreviewViewport) -> Option<Self> {
+        let lw = sanitize_positive(vp.base_logical_w)?;
+        let lh = sanitize_positive(vp.base_logical_h)?;
+        let zoom = sanitize_positive(vp.zoom).unwrap_or(1.0);
+        let scale = sanitize_positive(vp.scale).unwrap_or(1.0);
+        let eff = zoom * scale;
+        let ox = if vp.dst_x.is_finite() {
+            vp.dst_x * scale
+        } else {
+            0.0
+        };
+        let oy = if vp.dst_y.is_finite() {
+            vp.dst_y * scale
+        } else {
+            0.0
+        };
+        Some(Self {
+            origin_x: ox,
+            origin_y: oy,
+            scale_x: eff,
+            scale_y: eff,
+            stroke_scale: eff,
+            base_logical_w: lw,
+            base_logical_h: lh,
+            flip_h: vp.flip_h,
+        })
+    }
+
+    fn from_export(base: &RgbaImage, base_logical_w: f32, base_logical_h: f32) -> Option<Self> {
+        if base.width == 0 || base.height == 0 {
+            return None;
+        }
+        let lw = sanitize_positive(base_logical_w).unwrap_or(base.width as f32);
+        let lh = sanitize_positive(base_logical_h).unwrap_or(base.height as f32);
+        let sx = base.width as f32 / lw;
+        let sy = base.height as f32 / lh;
+        Some(Self {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            scale_x: sx,
+            scale_y: sy,
+            stroke_scale: (sx + sy) * 0.5,
+            base_logical_w: lw,
+            base_logical_h: lh,
+            flip_h: false,
+        })
+    }
+
+    #[inline]
+    fn to_phys(self, lx: f32, ly: f32) -> (f32, f32) {
+        let mx = if self.flip_h {
+            self.base_logical_w - lx
+        } else {
+            lx
+        };
+        (
+            self.origin_x + mx * self.scale_x,
+            self.origin_y + ly * self.scale_y,
+        )
+    }
+
+    #[inline]
+    fn rect_to_phys(self, x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32, f32) {
+        let (nx, ny, nw, nh) = normalize_rect(x, y, w, h);
+        let (x0, y0) = self.to_phys(nx, ny);
+        let (x1, y1) = self.to_phys(nx + nw, ny + nh);
+        let min_x = x0.min(x1);
+        let min_y = y0.min(y1);
+        (min_x, min_y, (x1 - x0).abs(), (y1 - y0).abs())
+    }
+}
+
+/// Render all committed annotations in `doc`, an optional live `draft` annotation, and an optional
+/// `selected` highlight onto an existing interactive preview [`Pixmap`].
+#[allow(clippy::too_many_arguments)]
+pub fn render_doc_on_pixmap(
+    pixmap: &mut Pixmap,
+    base: &RgbaImage,
+    viewport: &PreviewViewport,
+    doc: &AnnotationDoc,
+    draft: Option<&Annotation>,
+    selected: Option<usize>,
+    text: &mut TextEngine,
+) {
+    let Some(xf) = CanvasTransform::from_viewport(viewport) else {
+        return;
+    };
+
+    for item in doc.items() {
+        render_annotation(pixmap, base, &xf, item, text);
+    }
+    if let Some(draft_item) = draft {
+        render_annotation(pixmap, base, &xf, draft_item, text);
+    }
+    if let Some(sel_idx) = selected
+        && let Some(item) = doc.get(sel_idx)
+    {
+        render_selection_overlay(pixmap, &xf, item);
+    }
+}
+
+/// Render `doc` onto a fresh full physical-resolution copy of `base` and return straight RGBA8.
+///
+/// When `doc.is_empty()`, returns `base.clone()` immediately without allocating a [`Pixmap`].
+pub fn render_onto_rgba(
+    base: &RgbaImage,
+    base_logical_w: f32,
+    base_logical_h: f32,
+    doc: &AnnotationDoc,
+    text: &mut TextEngine,
+) -> RgbaImage {
+    if doc.is_empty() || base.width == 0 || base.height == 0 {
+        return base.clone();
+    }
+    let Some(xf) = CanvasTransform::from_export(base, base_logical_w, base_logical_h) else {
+        return base.clone();
+    };
+    let Some(mut pixmap) = straight_rgba_to_premul_pixmap(base) else {
+        return base.clone();
+    };
+
+    for item in doc.items() {
+        render_annotation(&mut pixmap, base, &xf, item, text);
+    }
+
+    premul_pixmap_to_straight_rgba(&pixmap)
+}
+
+fn render_annotation(
+    pixmap: &mut Pixmap,
+    base: &RgbaImage,
+    xf: &CanvasTransform,
+    item: &Annotation,
+    text: &mut TextEngine,
+) {
+    match &item.kind {
+        AnnotationKind::Rect { x, y, w, h } => {
+            draw_rect(pixmap, xf, *x, *y, *w, *h, item.style);
+        }
+        AnnotationKind::Ellipse { x, y, w, h } => {
+            draw_ellipse(pixmap, xf, *x, *y, *w, *h, item.style);
+        }
+        AnnotationKind::Arrow { x0, y0, x1, y1 } => {
+            draw_arrow(pixmap, xf, *x0, *y0, *x1, *y1, item.style);
+        }
+        AnnotationKind::Freehand { points } => {
+            draw_freehand(pixmap, xf, points, item.style, false);
+        }
+        AnnotationKind::Highlighter { points } => {
+            draw_freehand(pixmap, xf, points, item.style, true);
+        }
+        AnnotationKind::StepBadge { cx, cy, number } => {
+            draw_step_badge(pixmap, xf, *cx, *cy, *number, item.style, text);
+        }
+        AnnotationKind::Mosaic {
+            x,
+            y,
+            w,
+            h,
+            block_size,
+        } => {
+            draw_mosaic(pixmap, base, *xf, (*x, *y, *w, *h), *block_size);
+        }
+        AnnotationKind::Loupe {
+            src_cx,
+            src_cy,
+            src_radius,
+            view_cx,
+            view_cy,
+            view_radius,
+            zoom,
+        } => {
+            draw_loupe(
+                pixmap,
+                base,
+                *xf,
+                LoupeSpec {
+                    src_cx: *src_cx,
+                    src_cy: *src_cy,
+                    src_radius: *src_radius,
+                    view_cx: *view_cx,
+                    view_cy: *view_cy,
+                    view_radius: *view_radius,
+                    zoom: *zoom,
+                },
+                text,
+            );
+        }
+        AnnotationKind::Text { x, y, content } => {
+            draw_text(pixmap, xf, *x, *y, content, item.style, text);
+        }
+    }
+}
+
+fn draw_rect(
+    pixmap: &mut Pixmap,
+    xf: &CanvasTransform,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    style: AnnotationStyle,
+) {
+    let (px, py, pw, ph) = xf.rect_to_phys(x, y, w, h);
+    if !px.is_finite() || !py.is_finite() || pw <= 0.5 || ph <= 0.5 {
+        return;
+    }
+    let sw = (style.stroke_width.max(1.0) * xf.stroke_scale).max(1.0);
+    let radius = (sw * 0.65).min(pw * 0.25).min(ph * 0.25);
+    let Some(path) = rounded_rect_path(px, py, pw, ph, radius) else {
+        return;
+    };
+    let paint = aa_paint(style.color);
+    let stroke = Stroke {
+        width: sw,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+fn draw_ellipse(
+    pixmap: &mut Pixmap,
+    xf: &CanvasTransform,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    style: AnnotationStyle,
+) {
+    let (px, py, pw, ph) = xf.rect_to_phys(x, y, w, h);
+    if !px.is_finite() || !py.is_finite() || pw <= 0.5 || ph <= 0.5 {
+        return;
+    }
+    let Some(path) = ellipse_path(px + pw * 0.5, py + ph * 0.5, pw * 0.5, ph * 0.5) else {
+        return;
+    };
+    let sw = (style.stroke_width.max(1.0) * xf.stroke_scale).max(1.0);
+    let paint = aa_paint(style.color);
+    let stroke = Stroke {
+        width: sw,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+fn draw_arrow(
+    pixmap: &mut Pixmap,
+    xf: &CanvasTransform,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    style: AnnotationStyle,
+) {
+    let (p0x, p0y) = xf.to_phys(x0, y0);
+    let (p1x, p1y) = xf.to_phys(x1, y1);
+    if !p0x.is_finite() || !p0y.is_finite() || !p1x.is_finite() || !p1y.is_finite() {
+        return;
+    }
+
+    let dx = p1x - p0x;
+    let dy = p1y - p0y;
+    let len = dx.hypot(dy);
+    let sw = (style.stroke_width.max(1.0) * xf.stroke_scale).max(1.0);
+    let paint = aa_paint(style.color);
+
+    if len < 1.5 {
+        if let Some(dot) = PathBuilder::from_circle(p0x, p0y, sw * 0.5) {
+            pixmap.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+        return;
+    }
+
+    let ux = dx / len;
+    let uy = dy / len;
+    let px = -uy;
+    let py = ux;
+
+    let head_len = (sw * 4.2)
+        .clamp(12.0 * xf.stroke_scale, 38.0 * xf.stroke_scale)
+        .min(len * 0.65);
+    let head_half_w = head_len * 0.44;
+    let notch_len = head_len * 0.76;
+
+    // Terminate the rounded shaft inside the solid triangular head to prevent tip bleed-through.
+    let shaft_end_x = p1x - ux * notch_len;
+    let shaft_end_y = p1y - uy * notch_len;
+
+    if (shaft_end_x - p0x).hypot(shaft_end_y - p0y) > 0.5 {
+        let mut pb = PathBuilder::new();
+        pb.move_to(p0x, p0y);
+        pb.line_to(shaft_end_x, shaft_end_y);
+        if let Some(shaft) = pb.finish() {
+            let stroke = Stroke {
+                width: sw,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&shaft, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+
+    let base_x = p1x - ux * head_len;
+    let base_y = p1y - uy * head_len;
+    let mut head_pb = PathBuilder::new();
+    head_pb.move_to(p1x, p1y);
+    head_pb.line_to(base_x + px * head_half_w, base_y + py * head_half_w);
+    head_pb.line_to(shaft_end_x, shaft_end_y);
+    head_pb.line_to(base_x - px * head_half_w, base_y - py * head_half_w);
+    head_pb.close();
+    if let Some(head) = head_pb.finish() {
+        pixmap.fill_path(
+            &head,
+            &paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
+fn draw_freehand(
+    pixmap: &mut Pixmap,
+    xf: &CanvasTransform,
+    points: &[(f32, f32)],
+    style: AnnotationStyle,
+    highlighter: bool,
+) {
+    if points.is_empty() {
+        return;
+    }
+
+    let mut color = style.color;
+    let sw = if highlighter {
+        color[3] = ((u16::from(color[3]) * 92 + 127) / 255) as u8;
+        (highlighter_stroke_width(style) * xf.stroke_scale).max(4.0)
+    } else {
+        (style.stroke_width.max(1.0) * xf.stroke_scale).max(1.0)
+    };
+    let paint = aa_paint(color);
+
+    if points.len() == 1 {
+        let (x, y) = xf.to_phys(points[0].0, points[0].1);
+        if x.is_finite()
+            && y.is_finite()
+            && let Some(dot) = PathBuilder::from_circle(x, y, sw * 0.5)
+        {
+            pixmap.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+        return;
+    }
+
+    let mut pb = PathBuilder::new();
+    let (x0, y0) = xf.to_phys(points[0].0, points[0].1);
+    if !x0.is_finite() || !y0.is_finite() {
+        return;
+    }
+    pb.move_to(x0, y0);
+
+    if points.len() == 2 {
+        let (x1, y1) = xf.to_phys(points[1].0, points[1].1);
+        if x1.is_finite() && y1.is_finite() {
+            pb.line_to(x1, y1);
+        }
+    } else {
+        let mut prev = (x0, y0);
+        for &(lx, ly) in &points[1..points.len() - 1] {
+            let cur = xf.to_phys(lx, ly);
+            if !cur.0.is_finite() || !cur.1.is_finite() {
+                continue;
+            }
+            let mid = ((prev.0 + cur.0) * 0.5, (prev.1 + cur.1) * 0.5);
+            pb.quad_to(prev.0, prev.1, mid.0, mid.1);
+            prev = cur;
+        }
+        let last = xf.to_phys(points[points.len() - 1].0, points[points.len() - 1].1);
+        if last.0.is_finite() && last.1.is_finite() {
+            pb.quad_to(prev.0, prev.1, last.0, last.1);
+        }
+    }
+
+    if let Some(path) = pb.finish() {
+        let stroke = Stroke {
+            width: sw,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn draw_step_badge(
+    pixmap: &mut Pixmap,
+    xf: &CanvasTransform,
+    cx: f32,
+    cy: f32,
+    number: u32,
+    style: AnnotationStyle,
+    text: &mut TextEngine,
+) {
+    let (pcx, pcy) = xf.to_phys(cx, cy);
+    if !pcx.is_finite() || !pcy.is_finite() {
+        return;
+    }
+    let s = xf.stroke_scale.max(0.05);
+    let r_log = step_badge_radius(style);
+    let r_phys = r_log * s;
+
+    // 1. Soft two-layer drop shadow.
+    for (dy, expand, alpha) in [(2.2 * s, 2.4 * s, 26u8), (1.2 * s, 0.9 * s, 50u8)] {
+        if let Some(shadow) = PathBuilder::from_circle(pcx, pcy + dy, r_phys + expand) {
+            let paint = aa_paint([0, 0, 0, alpha]);
+            pixmap.fill_path(
+                &shadow,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    // 2. Filled badge disc.
+    if let Some(disc) = PathBuilder::from_circle(pcx, pcy, r_phys) {
+        let fill = aa_paint(style.color);
+        pixmap.fill_path(&disc, &fill, FillRule::Winding, Transform::identity(), None);
+
+        // 3. Crisp 1.8px ivory outer ring.
+        let ring_paint = aa_paint(COLOR_IVORY);
+        let stroke = Stroke {
+            width: (1.8 * s).max(1.0),
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&disc, &ring_paint, &stroke, Transform::identity(), None);
+    }
+
+    // 4. Auto-contrasting bold centered number.
+    let fg = contrast_text_color(style.color);
+    let label = number.to_string();
+    let digits = label.len().max(1);
+    let font_size = match digits {
+        1 => r_log * 1.15,
+        2 => r_log * 0.98,
+        _ => r_log * 0.80,
+    };
+    text.draw_label_centered(
+        pixmap,
+        &label,
+        (pcx - r_phys) / s,
+        (pcy - r_phys) / s,
+        r_log * 2.0,
+        r_log * 2.0,
+        font_size,
+        true,
+        fg,
+        s,
+    );
+}
+
+fn draw_mosaic(
+    pixmap: &mut Pixmap,
+    base: &RgbaImage,
+    xf: CanvasTransform,
+    rect: (f32, f32, f32, f32),
+    block_size: u32,
+) {
+    if base.width == 0 || base.height == 0 {
+        return;
+    }
+    let (nx, ny, nw, nh) = normalize_rect(rect.0, rect.1, rect.2, rect.3);
+    if !nx.is_finite() || !ny.is_finite() || !nw.is_finite() || !nh.is_finite() {
+        return;
+    }
+
+    // Clamp strictly to base logical bounds so mosaic never reads outside the image.
+    let rx0 = nx.clamp(0.0, xf.base_logical_w);
+    let ry0 = ny.clamp(0.0, xf.base_logical_h);
+    let rx1 = (nx + nw).clamp(0.0, xf.base_logical_w);
+    let ry1 = (ny + nh).clamp(0.0, xf.base_logical_h);
+    if rx1 - rx0 < 0.5 || ry1 - ry0 < 0.5 {
+        return;
+    }
+
+    let block_log = (block_size.max(2)) as f32;
+    let base_sx = base.width as f32 / xf.base_logical_w;
+    let base_sy = base.height as f32 / xf.base_logical_h;
+
+    let (clip_x0, clip_y0, clip_w, clip_h) = xf.rect_to_phys(rx0, ry0, rx1 - rx0, ry1 - ry0);
+    let pix_w = pixmap.width() as i32;
+    let pix_h = pixmap.height() as i32;
+    let clip_px0 = (clip_x0.floor() as i32).clamp(0, pix_w);
+    let clip_py0 = (clip_y0.floor() as i32).clamp(0, pix_h);
+    let clip_px1 = ((clip_x0 + clip_w).ceil() as i32).clamp(0, pix_w);
+    let clip_py1 = ((clip_y0 + clip_h).ceil() as i32).clamp(0, pix_h);
+    if clip_px1 <= clip_px0 || clip_py1 <= clip_py0 {
+        return;
+    }
+
+    // Snap cell grid to base logical origin so moving/zooming never causes cell-phase shimmer.
+    let col_start = (rx0 / block_log).floor() as i32;
+    let col_end = (rx1 / block_log).ceil() as i32;
+    let row_start = (ry0 / block_log).floor() as i32;
+    let row_end = (ry1 / block_log).ceil() as i32;
+
+    let data = pixmap.data_mut();
+    let stride_px = pix_w as usize;
+
+    for row in row_start..row_end {
+        let cy0 = (row as f32 * block_log).max(ry0);
+        let cy1 = ((row + 1) as f32 * block_log).min(ry1);
+        if cy1 <= cy0 {
+            continue;
+        }
+        let sy0 = ((cy0 * base_sy).floor() as i32).clamp(0, base.height as i32 - 1) as u32;
+        let sy1 = ((cy1 * base_sy).ceil() as i32).clamp(sy0 as i32 + 1, base.height as i32) as u32;
+
+        let (_, py_a) = xf.to_phys(0.0, cy0);
+        let (_, py_b) = xf.to_phys(0.0, cy1);
+        let dy0 = (py_a.min(py_b).floor() as i32).clamp(clip_py0, clip_py1);
+        let dy1 = (py_a.max(py_b).ceil() as i32).clamp(clip_py0, clip_py1);
+        if dy1 <= dy0 {
+            continue;
+        }
+
+        for col in col_start..col_end {
+            let cx0 = (col as f32 * block_log).max(rx0);
+            let cx1 = ((col + 1) as f32 * block_log).min(rx1);
+            if cx1 <= cx0 {
+                continue;
+            }
+            let sx0 = ((cx0 * base_sx).floor() as i32).clamp(0, base.width as i32 - 1) as u32;
+            let sx1 =
+                ((cx1 * base_sx).ceil() as i32).clamp(sx0 as i32 + 1, base.width as i32) as u32;
+
+            let avg = average_base_block(base, sx0, sy0, sx1, sy1);
+
+            let (px_a, _) = xf.to_phys(cx0, 0.0);
+            let (px_b, _) = xf.to_phys(cx1, 0.0);
+            let dx0 = (px_a.min(px_b).floor() as i32).clamp(clip_px0, clip_px1);
+            let dx1 = (px_a.max(px_b).ceil() as i32).clamp(clip_px0, clip_px1);
+            if dx1 <= dx0 {
+                continue;
+            }
+
+            if avg[3] == 255 {
+                for dy in dy0..dy1 {
+                    let row_off = (dy as usize) * stride_px;
+                    for dx in dx0..dx1 {
+                        let idx = (row_off + dx as usize) * 4;
+                        data[idx..idx + 4].copy_from_slice(&avg);
+                    }
+                }
+            } else if avg[3] > 0 {
+                for dy in dy0..dy1 {
+                    let row_off = (dy as usize) * stride_px;
+                    for dx in dx0..dx1 {
+                        let idx = (row_off + dx as usize) * 4;
+                        blend_src_over_premul(
+                            &mut data[idx..idx + 4],
+                            avg[0],
+                            avg[1],
+                            avg[2],
+                            avg[3],
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoupeSpec {
+    src_cx: f32,
+    src_cy: f32,
+    src_radius: f32,
+    view_cx: f32,
+    view_cy: f32,
+    view_radius: f32,
+    zoom: f32,
+}
+
+fn draw_loupe(
+    pixmap: &mut Pixmap,
+    base: &RgbaImage,
+    xf: CanvasTransform,
+    spec: LoupeSpec,
+    text: &mut TextEngine,
+) {
+    if base.width == 0 || base.height == 0 {
+        return;
+    }
+    let LoupeSpec {
+        src_cx,
+        src_cy,
+        src_radius,
+        view_cx,
+        view_cy,
+        view_radius,
+        zoom,
+    } = spec;
+    let (spx, spy) = xf.to_phys(src_cx, src_cy);
+    let (vpx, vpy) = xf.to_phys(view_cx, view_cy);
+    if !spx.is_finite() || !spy.is_finite() || !vpx.is_finite() || !vpy.is_finite() {
+        return;
+    }
+
+    let s = xf.stroke_scale.max(0.05);
+    let z = if zoom.is_finite() {
+        zoom.clamp(1.0, 8.0)
+    } else {
+        2.5
+    };
+    let vr_log = view_radius.clamp(16.0, 240.0);
+    let sr_log = src_radius.max(6.0);
+    let vr_phys = vr_log * s;
+    let sr_phys = sr_log * s;
+
+    let callout = is_loupe_callout(src_cx, src_cy, view_cx, view_cy);
+
+    // 1. In callout mode, draw the lime dashed source focus ring and crisp connector line.
+    if callout {
+        if let Some(src_circle) = PathBuilder::from_circle(spx, spy, sr_phys) {
+            let subtle_fill = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 26]);
+            pixmap.fill_path(
+                &src_circle,
+                &subtle_fill,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+
+            let ring_paint = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 235]);
+            let dash = StrokeDash::new(vec![(5.0 * s).max(2.0), (3.5 * s).max(1.5)], 0.0);
+            let ring_stroke = Stroke {
+                width: (1.6 * s).max(1.0),
+                line_cap: LineCap::Round,
+                dash,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(
+                &src_circle,
+                &ring_paint,
+                &ring_stroke,
+                Transform::identity(),
+                None,
+            );
+        }
+
+        let dx = vpx - spx;
+        let dy = vpy - spy;
+        let dist = dx.hypot(dy);
+        if dist > sr_phys + vr_phys + 2.0 {
+            let ux = dx / dist;
+            let uy = dy / dist;
+            let x0 = spx + ux * sr_phys;
+            let y0 = spy + uy * sr_phys;
+            let x1 = vpx - ux * vr_phys;
+            let y1 = vpy - uy * vr_phys;
+            let mut pb = PathBuilder::new();
+            pb.move_to(x0, y0);
+            pb.line_to(x1, y1);
+            if let Some(line) = pb.finish() {
+                let backing = aa_paint([10, 12, 16, 95]);
+                let backing_stroke = Stroke {
+                    width: (3.4 * s).max(2.0),
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(
+                    &line,
+                    &backing,
+                    &backing_stroke,
+                    Transform::identity(),
+                    None,
+                );
+
+                let leader = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 235]);
+                let leader_stroke = Stroke {
+                    width: (2.0 * s).max(1.2),
+                    line_cap: LineCap::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&line, &leader, &leader_stroke, Transform::identity(), None);
+            }
+        }
+    }
+
+    // 2. Soft circular drop shadow behind the magnified viewport disc.
+    for (dy, expand, alpha) in [
+        (4.0 * s, 4.5 * s, 24u8),
+        (2.4 * s, 2.2 * s, 40u8),
+        (1.0 * s, 0.8 * s, 56u8),
+    ] {
+        if let Some(shadow) = PathBuilder::from_circle(vpx, vpy + dy, vr_phys + expand) {
+            let paint = aa_paint([0, 0, 0, alpha]);
+            pixmap.fill_path(
+                &shadow,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+
+    // 3. Bilinear magnified pixel sampling with analytical circular SDF anti-aliasing.
+    let pix_w = pixmap.width() as i32;
+    let pix_h = pixmap.height() as i32;
+    let x_min = ((vpx - vr_phys - 1.0).floor() as i32).clamp(0, pix_w);
+    let x_max = ((vpx + vr_phys + 1.0).ceil() as i32).clamp(0, pix_w);
+    let y_min = ((vpy - vr_phys - 1.0).floor() as i32).clamp(0, pix_h);
+    let y_max = ((vpy + vr_phys + 1.0).ceil() as i32).clamp(0, pix_h);
+
+    let base_sx = base.width as f32 / xf.base_logical_w;
+    let base_sy = base.height as f32 / xf.base_logical_h;
+    let flip_sign = if xf.flip_h { -1.0_f32 } else { 1.0_f32 };
+    let inv_scale_x_zoom = flip_sign / (xf.scale_x * z);
+    let inv_scale_y_zoom = 1.0 / (xf.scale_y * z);
+
+    let data = pixmap.data_mut();
+    let stride = pix_w as usize;
+
+    for py in y_min..y_max {
+        let dy = (py as f32 + 0.5) - vpy;
+        let sample_ly = src_cy + dy * inv_scale_y_zoom;
+        let by = sample_ly * base_sy - 0.5;
+        let row_off = (py as usize) * stride;
+
+        for px in x_min..x_max {
+            let dx = (px as f32 + 0.5) - vpx;
+            let dist = dx.hypot(dy);
+            let cov = (vr_phys + 0.5 - dist).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+
+            let sample_lx = src_cx + dx * inv_scale_x_zoom;
+            let bx = sample_lx * base_sx - 0.5;
+            let rgba = sample_bilinear_clamped(base, bx, by);
+            let eff_a = ((f32::from(rgba[3]) * cov).round() as u32).min(255) as u8;
+            if eff_a == 0 {
+                continue;
+            }
+            let idx = (row_off + px as usize) * 4;
+            blend_src_over_premul(&mut data[idx..idx + 4], rgba[0], rgba[1], rgba[2], eff_a);
+        }
+    }
+
+    // 4. Crisp 2.4px ivory inner ring + 1.2px fluorescent-lime outer accent ring.
+    if let Some(inner_ring) = PathBuilder::from_circle(vpx, vpy, vr_phys) {
+        let ivory = aa_paint([COLOR_IVORY[0], COLOR_IVORY[1], COLOR_IVORY[2], 248]);
+        let st = Stroke {
+            width: (2.4 * s).max(1.2),
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&inner_ring, &ivory, &st, Transform::identity(), None);
+    }
+    if let Some(outer_ring) = PathBuilder::from_circle(vpx, vpy, vr_phys + 1.4 * s) {
+        let lime = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 240]);
+        let st = Stroke {
+            width: (1.2 * s).max(1.0),
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&outer_ring, &lime, &st, Transform::identity(), None);
+    }
+
+    // 5. Compact charcoal magnification pill centered at the bottom rim of the loupe.
+    let pill_text = format!("{z:.1}×");
+    let pill_font = 10.5_f32;
+    let (tw, _) = text.measure_label(&pill_text, pill_font, true);
+    let pill_w_log = (tw + 12.0).max(34.0);
+    let pill_h_log = 16.5_f32;
+    let pill_w_phys = pill_w_log * s;
+    let pill_h_phys = pill_h_log * s;
+    let pill_x_phys = vpx - pill_w_phys * 0.5;
+    let pill_y_phys = vpy + vr_phys - pill_h_phys * 0.5;
+
+    if let Some(pill_path) = rounded_rect_path(
+        pill_x_phys,
+        pill_y_phys,
+        pill_w_phys,
+        pill_h_phys,
+        pill_h_phys * 0.5,
+    ) {
+        let bg = aa_paint([20, 22, 26, 236]);
+        pixmap.fill_path(
+            &pill_path,
+            &bg,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+
+        let border = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 210]);
+        let st = Stroke {
+            width: (1.0 * s).max(0.8),
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&pill_path, &border, &st, Transform::identity(), None);
+    }
+
+    text.draw_label_centered(
+        pixmap,
+        &pill_text,
+        pill_x_phys / s,
+        pill_y_phys / s,
+        pill_w_log,
+        pill_h_log,
+        pill_font,
+        true,
+        (COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 255),
+        s,
+    );
+}
+
+fn draw_text(
+    pixmap: &mut Pixmap,
+    xf: &CanvasTransform,
+    x: f32,
+    y: f32,
+    content: &str,
+    style: AnnotationStyle,
+    text: &mut TextEngine,
+) {
+    if content.is_empty() || !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    let s = xf.stroke_scale.max(0.05);
+    let font_size = style.font_size.max(8.0);
+    let line_height = (font_size * 1.35).max(font_size + 2.0);
+    let (anchor_px, anchor_py) = xf.to_phys(x, y);
+    let base_x = anchor_px / s;
+    let base_y = anchor_py / s;
+    let shadow_alpha = ((u16::from(style.color[3]) * 165 + 127) / 255) as u8;
+
+    for (line_idx, line) in content.split('\n').enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let ly = base_y + line_idx as f32 * line_height;
+        // Subtle dark drop shadow ensures crisp legibility over both light and dark screenshots.
+        text.draw_label(
+            pixmap,
+            line,
+            base_x + 1.0,
+            ly + 1.2,
+            0.0,
+            font_size,
+            false,
+            (10, 12, 16, shadow_alpha),
+            s,
+        );
+        text.draw_label(
+            pixmap,
+            line,
+            base_x,
+            ly,
+            0.0,
+            font_size,
+            false,
+            (
+                style.color[0],
+                style.color[1],
+                style.color[2],
+                style.color[3],
+            ),
+            s,
+        );
+    }
+}
+
+fn render_selection_overlay(pixmap: &mut Pixmap, xf: &CanvasTransform, item: &Annotation) {
+    let s = xf.stroke_scale.max(0.05);
+    let lime_paint = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 240]);
+    let dash = StrokeDash::new(vec![(5.5 * s).max(2.0), (3.5 * s).max(1.5)], 0.0);
+    let dashed = Stroke {
+        width: (1.4 * s).max(1.0),
+        line_cap: LineCap::Round,
+        dash,
+        ..Stroke::default()
+    };
+
+    if let AnnotationKind::Loupe {
+        src_cx,
+        src_cy,
+        src_radius,
+        view_cx,
+        view_cy,
+        view_radius,
+        ..
+    } = item.kind
+    {
+        let (vpx, vpy) = xf.to_phys(view_cx, view_cy);
+        let vr = view_radius.clamp(16.0, 240.0) * s + 5.0 * s;
+        if let Some(ring) = PathBuilder::from_circle(vpx, vpy, vr) {
+            pixmap.stroke_path(&ring, &lime_paint, &dashed, Transform::identity(), None);
+        }
+        for (hx, hy) in [
+            (vpx - vr, vpy),
+            (vpx + vr, vpy),
+            (vpx, vpy - vr),
+            (vpx, vpy + vr),
+        ] {
+            draw_handle_dot(pixmap, hx, hy, 3.2 * s, s);
+        }
+
+        if is_loupe_callout(src_cx, src_cy, view_cx, view_cy) {
+            let (spx, spy) = xf.to_phys(src_cx, src_cy);
+            let sr = src_radius.max(6.0) * s + 4.0 * s;
+            if let Some(sring) = PathBuilder::from_circle(spx, spy, sr) {
+                pixmap.stroke_path(&sring, &lime_paint, &dashed, Transform::identity(), None);
+            }
+            for (hx, hy) in [
+                (spx - sr, spy),
+                (spx + sr, spy),
+                (spx, spy - sr),
+                (spx, spy + sr),
+            ] {
+                draw_handle_dot(pixmap, hx, hy, 2.8 * s, s);
+            }
+        }
+        return;
+    }
+
+    let Some((bx, by, bw, bh)) = annotation_bounding_box(item) else {
+        return;
+    };
+    let (px, py, pw, ph) = xf.rect_to_phys(bx, by, bw, bh);
+    let pad = 5.0 * s;
+    let x0 = px - pad;
+    let y0 = py - pad;
+    let w = pw + pad * 2.0;
+    let h = ph + pad * 2.0;
+    if let Some(rect) = Rect::from_xywh(x0, y0, w.max(1.0), h.max(1.0)) {
+        let path = PathBuilder::from_rect(rect);
+        pixmap.stroke_path(&path, &lime_paint, &dashed, Transform::identity(), None);
+    }
+
+    for (cx, cy) in [(x0, y0), (x0 + w, y0), (x0, y0 + h), (x0 + w, y0 + h)] {
+        draw_handle_dot(pixmap, cx, cy, 3.3 * s, s);
+    }
+}
+
+fn draw_handle_dot(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, s: f32) {
+    if let Some(dot) = PathBuilder::from_circle(cx, cy, r.max(2.0)) {
+        let fill = aa_paint(COLOR_IVORY);
+        pixmap.fill_path(&dot, &fill, FillRule::Winding, Transform::identity(), None);
+        let stroke_paint = aa_paint(COLOR_LIME);
+        let st = Stroke {
+            width: (1.3 * s).max(1.0),
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&dot, &stroke_paint, &st, Transform::identity(), None);
+    }
+}
+
+// ── Geometry & Pixel Helpers ─────────────────────────────────────────────────
+
+#[inline]
+fn sanitize_positive(v: f32) -> Option<f32> {
+    (v.is_finite() && v > 0.001).then_some(v)
+}
+
+#[inline]
+fn aa_paint(rgba: [u8; 4]) -> Paint<'static> {
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+    paint
+}
+
+#[inline]
+fn contrast_text_color(bg: [u8; 4]) -> (u8, u8, u8, u8) {
+    let luma = 0.2126 * f32::from(bg[0]) + 0.7152 * f32::from(bg[1]) + 0.0722 * f32::from(bg[2]);
+    if luma > 155.0 {
+        (20, 22, 26, 255)
+    } else {
+        (255, 255, 255, 255)
+    }
+}
+
+const CIRCLE_BEZIER_KAPPA: f32 = 0.552_284_8;
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
+        return None;
+    }
+    let r = r.clamp(0.0, (w * 0.5).min(h * 0.5));
+    if r <= 0.01 {
+        return Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect);
+    }
+    let c = r * CIRCLE_BEZIER_KAPPA;
+    let x1 = x + w;
+    let y1 = y + h;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x1 - r, y);
+    pb.cubic_to(x1 - r + c, y, x1, y + r - c, x1, y + r);
+    pb.line_to(x1, y1 - r);
+    pb.cubic_to(x1, y1 - r + c, x1 - r + c, y1, x1 - r, y1);
+    pb.line_to(x + r, y1);
+    pb.cubic_to(x + r - c, y1, x, y1 - r + c, x, y1 - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - c, x + r - c, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Path> {
+    if !cx.is_finite() || !cy.is_finite() || rx <= 0.0 || ry <= 0.0 {
+        return None;
+    }
+    let kx = rx * CIRCLE_BEZIER_KAPPA;
+    let ky = ry * CIRCLE_BEZIER_KAPPA;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx, cy - ry);
+    pb.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+    pb.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
+    pb.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
+    pb.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
+    pb.close();
+    pb.finish()
+}
+
+fn average_base_block(base: &RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32) -> [u8; 4] {
+    let w = base.width as usize;
+    let mut sum_r: u64 = 0;
+    let mut sum_g: u64 = 0;
+    let mut sum_b: u64 = 0;
+    let mut sum_a: u64 = 0;
+    let mut count: u64 = 0;
+
+    for y in y0 as usize..y1 as usize {
+        let row = y * w;
+        for x in x0 as usize..x1 as usize {
+            let idx = (row + x) * 4;
+            if let Some(px) = base.pixels.get(idx..idx + 4) {
+                sum_r += u64::from(px[0]);
+                sum_g += u64::from(px[1]);
+                sum_b += u64::from(px[2]);
+                sum_a += u64::from(px[3]);
+                count += 1;
+            }
+        }
+    }
+
+    if count == 0 {
+        return [0, 0, 0, 0];
+    }
+    let half = count / 2;
+    [
+        ((sum_r + half) / count) as u8,
+        ((sum_g + half) / count) as u8,
+        ((sum_b + half) / count) as u8,
+        ((sum_a + half) / count) as u8,
+    ]
+}
+
+#[inline]
+fn sample_bilinear_clamped(base: &RgbaImage, fx: f32, fy: f32) -> [u8; 4] {
+    let max_x = base.width.saturating_sub(1) as i32;
+    let max_y = base.height.saturating_sub(1) as i32;
+
+    let x0_raw = fx.floor() as i32;
+    let y0_raw = fy.floor() as i32;
+    let tx = (fx - x0_raw as f32).clamp(0.0, 1.0);
+    let ty = (fy - y0_raw as f32).clamp(0.0, 1.0);
+
+    let x0 = x0_raw.clamp(0, max_x) as u32;
+    let x1 = (x0_raw + 1).clamp(0, max_x) as u32;
+    let y0 = y0_raw.clamp(0, max_y) as u32;
+    let y1 = (y0_raw + 1).clamp(0, max_y) as u32;
+
+    let p00 = base.pixel_at(x0, y0).unwrap_or([0, 0, 0, 0]);
+    let p10 = base.pixel_at(x1, y0).unwrap_or(p00);
+    let p01 = base.pixel_at(x0, y1).unwrap_or(p00);
+    let p11 = base.pixel_at(x1, y1).unwrap_or(p00);
+
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+
+    let mut out = [0u8; 4];
+    for c in 0..4 {
+        let v = f32::from(p00[c]) * w00
+            + f32::from(p10[c]) * w10
+            + f32::from(p01[c]) * w01
+            + f32::from(p11[c]) * w11;
+        out[c] = v.round().clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+#[inline]
+fn blend_src_over_premul(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: u8) {
+    let a = u32::from(sa);
+    let inv_a = 255 - a;
+
+    let sr_p = (u32::from(sr) * a + 127) / 255;
+    let sg_p = (u32::from(sg) * a + 127) / 255;
+    let sb_p = (u32::from(sb) * a + 127) / 255;
+
+    dst[0] = (sr_p + (u32::from(dst[0]) * inv_a + 127) / 255).min(255) as u8;
+    dst[1] = (sg_p + (u32::from(dst[1]) * inv_a + 127) / 255).min(255) as u8;
+    dst[2] = (sb_p + (u32::from(dst[2]) * inv_a + 127) / 255).min(255) as u8;
+    dst[3] = (a + (u32::from(dst[3]) * inv_a + 127) / 255).min(255) as u8;
+}
+
+fn straight_rgba_to_premul_pixmap(base: &RgbaImage) -> Option<Pixmap> {
+    let mut pixmap = Pixmap::new(base.width, base.height)?;
+    let dst = pixmap.data_mut();
+    let (src_chunks, _) = base.pixels.as_chunks::<4>();
+    let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+    for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        let a = s[3];
+        if a == 255 {
+            *d = *s;
+        } else if a == 0 {
+            *d = [0, 0, 0, 0];
+        } else {
+            let a_u32 = u32::from(a);
+            d[0] = ((u32::from(s[0]) * a_u32 + 127) / 255) as u8;
+            d[1] = ((u32::from(s[1]) * a_u32 + 127) / 255) as u8;
+            d[2] = ((u32::from(s[2]) * a_u32 + 127) / 255) as u8;
+            d[3] = a;
+        }
+    }
+    Some(pixmap)
+}
+
+fn premul_pixmap_to_straight_rgba(pixmap: &Pixmap) -> RgbaImage {
+    let src = pixmap.data();
+    let mut out = vec![0u8; src.len()];
+    let (src_chunks, _) = src.as_chunks::<4>();
+    let (dst_chunks, _) = out.as_chunks_mut::<4>();
+    for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        let a = s[3];
+        if a == 0 {
+            *d = [0, 0, 0, 0];
+        } else if a == 255 {
+            *d = *s;
+        } else {
+            let a_u32 = u32::from(a);
+            let half = a_u32 / 2;
+            d[0] = ((u32::from(s[0]) * 255 + half) / a_u32).min(255) as u8;
+            d[1] = ((u32::from(s[1]) * 255 + half) / a_u32).min(255) as u8;
+            d[2] = ((u32::from(s[2]) * 255 + half) / a_u32).min(255) as u8;
+            d[3] = a;
+        }
+    }
+    RgbaImage {
+        width: pixmap.width(),
+        height: pixmap.height(),
+        pixels: out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::annotate::{COLOR_AMBER, COLOR_CYAN, COLOR_RED, StrokePreset};
+
+    fn make_checker_image(w: u32, h: u32) -> RgbaImage {
+        let mut pixels = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let dark = (x + y) % 2 == 0;
+                if dark {
+                    pixels.extend_from_slice(&[20, 24, 30, 255]);
+                } else {
+                    pixels.extend_from_slice(&[220, 224, 230, 255]);
+                }
+            }
+        }
+        RgbaImage::new(w, h, pixels).unwrap()
+    }
+
+    #[test]
+    fn empty_doc_returns_exact_clone() {
+        let base = make_checker_image(64, 48);
+        let doc = AnnotationDoc::new();
+        let mut text = TextEngine::new();
+        let out = render_onto_rgba(&base, 64.0, 48.0, &doc, &mut text);
+        assert_eq!(out, base);
+    }
+
+    #[test]
+    fn mosaic_averages_checkerboard_region() {
+        let base = make_checker_image(80, 80);
+        let mut doc = AnnotationDoc::new();
+        doc.add(
+            AnnotationStyle::default(),
+            AnnotationKind::Mosaic {
+                x: 16.0,
+                y: 16.0,
+                w: 32.0,
+                h: 32.0,
+                block_size: 8,
+            },
+        );
+        let mut text = TextEngine::new();
+        let out = render_onto_rgba(&base, 80.0, 80.0, &doc, &mut text);
+
+        // Inside mosaic block, 1px black/white checkerboard averages to ~120 gray.
+        let inside = out.pixel_at(24, 24).unwrap();
+        assert!((110..=130).contains(&inside[0]), "got {inside:?}");
+        assert!((114..=134).contains(&inside[1]), "got {inside:?}");
+        assert!((120..=140).contains(&inside[2]), "got {inside:?}");
+
+        // Outside mosaic block remains untouched.
+        assert_eq!(out.pixel_at(2, 2), base.pixel_at(2, 2));
+        assert_eq!(out.pixel_at(3, 2), base.pixel_at(3, 2));
+    }
+
+    #[test]
+    fn callout_loupe_magnifies_source_color_into_target_disc() {
+        // Dark base with a bright solid magenta patch at (20..40, 20..40).
+        let w = 200u32;
+        let h = 160u32;
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) as usize) * 4;
+                if (20..40).contains(&x) && (20..40).contains(&y) {
+                    pixels[idx..idx + 4].copy_from_slice(&[240, 20, 200, 255]);
+                } else {
+                    pixels[idx..idx + 4].copy_from_slice(&[18, 20, 24, 255]);
+                }
+            }
+        }
+        let base = RgbaImage::new(w, h, pixels).unwrap();
+
+        let mut doc = AnnotationDoc::new();
+        doc.add(
+            AnnotationStyle::default(),
+            AnnotationKind::Loupe {
+                src_cx: 30.0,
+                src_cy: 30.0,
+                src_radius: 12.0,
+                view_cx: 135.0,
+                view_cy: 95.0,
+                view_radius: 34.0,
+                zoom: 2.5,
+            },
+        );
+        let mut text = TextEngine::new();
+        let out = render_onto_rgba(&base, w as f32, h as f32, &doc, &mut text);
+
+        // Center of the callout view disc should display the magnified magenta source patch.
+        let projected = out.pixel_at(135, 95).unwrap();
+        assert!(
+            projected[0] > 210 && projected[1] < 45 && projected[2] > 180,
+            "got {projected:?}"
+        );
+    }
+
+    #[test]
+    fn render_all_nine_primitives_and_out_of_bounds_safe() {
+        // HiDPI 2x physical base (400x300) over logical 200x150.
+        let base = make_checker_image(400, 300);
+        let mut doc = AnnotationDoc::new();
+        let style = AnnotationStyle::default();
+
+        doc.add(
+            style.with_color(COLOR_RED),
+            AnnotationKind::Rect {
+                x: 8.0,
+                y: 8.0,
+                w: 40.0,
+                h: 30.0,
+            },
+        );
+        doc.add(
+            style.with_color(COLOR_CYAN),
+            AnnotationKind::Ellipse {
+                x: 60.0,
+                y: 8.0,
+                w: 42.0,
+                h: 30.0,
+            },
+        );
+        doc.add(
+            style.with_color(COLOR_LIME),
+            AnnotationKind::Arrow {
+                x0: 110.0,
+                y0: 14.0,
+                x1: 180.0,
+                y1: 38.0,
+            },
+        );
+        doc.add(
+            style.with_color(COLOR_AMBER),
+            AnnotationKind::Freehand {
+                points: vec![(10.0, 60.0), (28.0, 74.0), (50.0, 58.0)],
+            },
+        );
+        doc.add(
+            style.with_color(COLOR_AMBER),
+            AnnotationKind::Highlighter {
+                points: vec![(60.0, 65.0), (115.0, 65.0)],
+            },
+        );
+        doc.add(
+            style
+                .with_color(COLOR_LIME)
+                .with_preset(StrokePreset::Small),
+            AnnotationKind::StepBadge {
+                cx: 150.0,
+                cy: 68.0,
+                number: 1,
+            },
+        );
+        doc.add(
+            style,
+            AnnotationKind::Mosaic {
+                x: 10.0,
+                y: 95.0,
+                w: 36.0,
+                h: 30.0,
+                block_size: 10,
+            },
+        );
+        doc.add(
+            style,
+            AnnotationKind::loupe_in_place(90.0, 110.0, 24.0, 2.5),
+        );
+        doc.add(
+            style.with_color(COLOR_IVORY),
+            AnnotationKind::Text {
+                x: 125.0,
+                y: 100.0,
+                content: "Line 1\n第二行".into(),
+            },
+        );
+        // Intentionally out-of-bounds shapes must not panic.
+        doc.add(
+            style,
+            AnnotationKind::Mosaic {
+                x: -50.0,
+                y: -50.0,
+                w: 600.0,
+                h: 20.0,
+                block_size: 12,
+            },
+        );
+        doc.add(
+            style,
+            AnnotationKind::Loupe {
+                src_cx: -40.0,
+                src_cy: 500.0,
+                src_radius: 14.0,
+                view_cx: 260.0,
+                view_cy: -20.0,
+                view_radius: 30.0,
+                zoom: 4.0,
+            },
+        );
+
+        let mut text = TextEngine::new();
+        let exported = render_onto_rgba(&base, 200.0, 150.0, &doc, &mut text);
+        assert_eq!(exported.width, base.width);
+        assert_eq!(exported.height, base.height);
+        assert_ne!(exported.pixels, base.pixels);
+
+        // Also test interactive preview rendering with flip_h, draft, and selection overlay.
+        let mut preview = Pixmap::new(300, 240).unwrap();
+        let vp = PreviewViewport {
+            dst_x: 12.0,
+            dst_y: 10.0,
+            base_logical_w: 200.0,
+            base_logical_h: 150.0,
+            zoom: 0.9,
+            scale: 1.5,
+            flip_h: true,
+        };
+        let draft = Annotation {
+            id: 999,
+            style,
+            kind: AnnotationKind::Arrow {
+                x0: 15.0,
+                y0: 15.0,
+                x1: 80.0,
+                y1: 90.0,
+            },
+        };
+        render_doc_on_pixmap(
+            &mut preview,
+            &base,
+            &vp,
+            &doc,
+            Some(&draft),
+            Some(7),
+            &mut text,
+        );
+        assert!(preview.data().iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn contrast_text_switches_between_dark_and_light() {
+        assert_eq!(contrast_text_color(COLOR_LIME), (20, 22, 26, 255));
+        assert_eq!(contrast_text_color(COLOR_AMBER), (20, 22, 26, 255));
+        assert_eq!(contrast_text_color(COLOR_IVORY), (20, 22, 26, 255));
+        assert_eq!(contrast_text_color(COLOR_RED), (255, 255, 255, 255));
+    }
+}

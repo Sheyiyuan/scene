@@ -1,4 +1,5 @@
-//! Full-screen frozen region/window capture overlay (`Layer::Overlay` per display).
+//! Full-screen frozen region/window capture overlay (`Layer::Overlay` per display)
+//! and standalone single-image annotation window (`scene annotate`).
 
 use std::time::{Duration, Instant};
 
@@ -26,71 +27,26 @@ use wayland_protocols::wp::{
 
 use crate::{
     action::Action,
+    annotate::{AnnotationDoc, AnnotationTool, PreviewViewport},
     geometry::{
         RectI, SelectionHandle, apply_selection_handle, hit_test_selection, normalize_rect,
-        nudge_selection, physical_size, place_floating_bar, place_magnifier, snap_window_at,
+        nudge_selection, physical_size, place_magnifier, snap_window_at,
     },
     image_io::RgbaImage,
     protocol::CaptureDelivery,
     text::TextEngine,
-    theme::{
-        self, ACCENT_LIME, DIM_OVERLAY, IconKind, MAGNIFIER_CARD_H, MAGNIFIER_CARD_W, ON_ACCENT,
-        STATUS_RED, TEXT_PRIMARY,
-    },
+    theme::{self, ACCENT_LIME, DIM_OVERLAY, MAGNIFIER_CARD_H, MAGNIFIER_CARD_W, TEXT_PRIMARY},
 };
 
-use super::{DaemonState, ScaleTarget};
+use super::{
+    DaemonState, ScaleTarget,
+    editor::{CanvasEditor, EditorPointerEvent},
+    toolbar::{ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode},
+};
 
 const HANDLE_HIT_RADIUS: f64 = 9.0;
 const DOUBLE_CLICK_MAX_MS: u64 = 320;
 const DOUBLE_CLICK_MAX_DIST: f64 = 8.0;
-
-const BAR_PAD: f32 = 6.0;
-const BAR_GAP: f32 = 6.0;
-const BAR_BTN_H: f32 = 28.0;
-const BAR_H: f32 = BAR_BTN_H + BAR_PAD * 2.0; // 40.0
-const BTN_PIN_W: f32 = 66.0;
-const BTN_SAVE_W: f32 = 66.0;
-const BTN_COPY_W: f32 = 72.0;
-const BTN_CANCEL_W: f32 = 32.0;
-const BAR_W: f32 =
-    BAR_PAD * 2.0 + BTN_PIN_W + BTN_SAVE_W + BTN_COPY_W + BTN_CANCEL_W + BAR_GAP * 3.0; // 266.0
-
-/// Interactive button on the overlay's floating action capsule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolbarButton {
-    Pin,
-    Save,
-    Copy,
-    Cancel,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ToolbarButtonRect {
-    kind: ToolbarButton,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ToolbarLayout {
-    x: f32,
-    y: f32,
-    buttons: [ToolbarButtonRect; 4],
-}
-
-impl ToolbarButton {
-    pub fn action(self) -> Action {
-        match self {
-            Self::Pin => Action::OverlayPin,
-            Self::Save => Action::OverlaySave,
-            Self::Copy => Action::OverlayCopy,
-            Self::Cancel => Action::OverlayCancel,
-        }
-    }
-}
 
 /// High-level state of the capture overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,12 +76,16 @@ pub enum OverlayPhase {
     },
 }
 
-/// Cropped selection extracted from the overlay for delivery (copy/pin/save).
+/// Cropped selection extracted from the overlay for delivery (copy/pin/save) and history.
 pub struct OverlaySelection {
+    /// Lossless un-flattened physical base image.
     pub image: RgbaImage,
+    /// Non-destructive vector annotations authored in `logical_rect` coordinates.
+    pub doc: AnnotationDoc,
     pub logical_rect: RectI,
     pub output: Option<wl_output::WlOutput>,
     pub display: DisplayInfo,
+    pub label: String,
 }
 
 /// Per-display frozen overlay surface and backing pixel caches.
@@ -133,6 +93,7 @@ pub struct OverlayMonitor {
     pub display: DisplayInfo,
     pub output: Option<wl_output::WlOutput>,
     pub image: RgbaImage,
+    pub standalone_backdrop: bool,
     pub layer: LayerSurface,
     pub viewport: Option<WpViewport>,
     pub fractional_scale_obj: Option<WpFractionalScaleV1>,
@@ -157,6 +118,7 @@ impl OverlayMonitor {
         display: DisplayInfo,
         output: Option<wl_output::WlOutput>,
         image: RgbaImage,
+        standalone_backdrop: bool,
         compositor: &CompositorState,
         layer_shell: &LayerShell,
         shm: &Shm,
@@ -181,7 +143,11 @@ impl OverlayMonitor {
             qh,
             surface,
             Layer::Overlay,
-            Some("scene-overlay"),
+            Some(if standalone_backdrop {
+                "scene-annotate"
+            } else {
+                "scene-overlay"
+            }),
             output.as_ref(),
         );
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
@@ -209,6 +175,7 @@ impl OverlayMonitor {
             display,
             output,
             image,
+            standalone_backdrop,
             layer,
             viewport,
             fractional_scale_obj,
@@ -249,6 +216,17 @@ impl OverlayMonitor {
     }
 
     fn ensure_cached_backgrounds(&mut self, phys_w: u32, phys_h: u32) -> bool {
+        if self.standalone_backdrop {
+            let need_pix = self
+                .pixmap
+                .as_ref()
+                .is_none_or(|p| p.width() != phys_w || p.height() != phys_h);
+            if need_pix {
+                self.pixmap = Pixmap::new(phys_w, phys_h);
+            }
+            return self.pixmap.is_some();
+        }
+
         let need_rebuild = self
             .base_pixmap
             .as_ref()
@@ -310,17 +288,21 @@ impl OverlayMonitor {
     }
 }
 
-/// Active multi-monitor capture overlay controller.
+/// Active multi-monitor capture overlay / standalone annotation controller.
 pub struct CaptureOverlay {
     pub session_id: u64,
     pub delivery: CaptureDelivery,
+    pub standalone: bool,
+    pub label: String,
     pub monitors: Vec<OverlayMonitor>,
     pub windows: Vec<ScreenRect>,
     pub phase: OverlayPhase,
     pub cursor_monitor: Option<usize>,
     pub cursor_pos: (f64, f64),
     pub show_rgb: bool,
-    pub hovered_button: Option<ToolbarButton>,
+    pub hovered_toolbar: Option<ToolbarHit>,
+    pub editor: CanvasEditor,
+    cached_crop: Option<(usize, RectI, RgbaImage)>,
     last_click: Option<(Instant, usize, f64, f64)>,
 }
 
@@ -330,6 +312,8 @@ pub enum OverlayPointerOutcome {
     None,
     TriggerAction(Action),
     AutoDeliver,
+    ImeEnable(usize),
+    ImeDisable,
 }
 
 impl CaptureOverlay {
@@ -351,13 +335,52 @@ impl CaptureOverlay {
         Self {
             session_id,
             delivery,
+            standalone: false,
+            label: "Capture".to_owned(),
             monitors,
             windows,
             phase,
             cursor_monitor: None,
             cursor_pos: (0.0, 0.0),
             show_rgb: false,
-            hovered_button: None,
+            hovered_toolbar: None,
+            editor: CanvasEditor::new(true, None),
+            cached_crop: None,
+            last_click: None,
+        }
+    }
+
+    /// Construct a standalone centered image annotation window (`scene annotate <FILE|->`).
+    pub fn new_standalone(
+        session_id: u64,
+        delivery: CaptureDelivery,
+        monitor: OverlayMonitor,
+        canvas_rect: RectI,
+        initial_doc: AnnotationDoc,
+        label: String,
+    ) -> Self {
+        let initial_tool = if initial_doc.is_empty() {
+            Some(AnnotationTool::Arrow)
+        } else {
+            Some(AnnotationTool::Select)
+        };
+        Self {
+            session_id,
+            delivery,
+            standalone: true,
+            label,
+            monitors: vec![monitor],
+            windows: Vec::new(),
+            phase: OverlayPhase::Selected {
+                monitor_idx: 0,
+                rect: canvas_rect,
+            },
+            cursor_monitor: Some(0),
+            cursor_pos: (0.0, 0.0),
+            show_rgb: false,
+            hovered_toolbar: None,
+            editor: CanvasEditor::with_doc(initial_doc, false, initial_tool),
+            cached_crop: None,
             last_click: None,
         }
     }
@@ -381,6 +404,14 @@ impl CaptureOverlay {
     pub fn mark_dirty(&mut self, monitor_idx: usize) {
         if let Some(mon) = self.monitors.get_mut(monitor_idx) {
             mon.needs_redraw = true;
+        }
+    }
+
+    /// Return the monitor index where an active selection lives (for IME surface routing).
+    pub fn selected_monitor_idx(&self) -> Option<usize> {
+        match self.phase {
+            OverlayPhase::Selected { monitor_idx, .. } => Some(monitor_idx),
+            _ => None,
         }
     }
 
@@ -409,24 +440,40 @@ impl CaptureOverlay {
         }
     }
 
-    /// Return a confirmed or hover-snapped selection cropped losslessly from the physical frame.
-    pub fn extract_selection(&self) -> Option<OverlaySelection> {
+    /// Return a confirmed or hover-snapped selection cropped losslessly from the physical frame,
+    /// together with the non-destructive [`AnnotationDoc`].
+    pub fn extract_selection(&mut self) -> Option<OverlaySelection> {
+        let _ = self.editor.commit_text_session();
         let (monitor_idx, rect) = self.active_selection()?;
         let mon = self.monitors.get(monitor_idx)?;
         if rect.is_empty() {
             return None;
         }
-        let image = mon.image.crop_logical(mon.logical_w, mon.logical_h, rect)?;
+        let image = if self.standalone {
+            mon.image.clone()
+        } else {
+            mon.image.crop_logical(mon.logical_w, mon.logical_h, rect)?
+        };
+        let label = if self.standalone {
+            self.label.clone()
+        } else {
+            format!("Capture {}×{}", image.width, image.height)
+        };
         Some(OverlaySelection {
             image,
+            doc: self.editor.doc.clone(),
             logical_rect: rect,
             output: mon.output.clone(),
             display: mon.display.clone(),
+            label,
         })
     }
 
     /// Sample the physical pixel color under the current cursor formatted as HEX or RGB.
     pub fn current_color_string(&self) -> Option<String> {
+        if self.standalone {
+            return None;
+        }
         let mon_idx = self.cursor_monitor?;
         let mon = self.monitors.get(mon_idx)?;
         let (px, py) = sample_physical_coords(
@@ -446,6 +493,9 @@ impl CaptureOverlay {
     }
 
     pub fn toggle_color_format(&mut self) {
+        if self.standalone {
+            return;
+        }
         self.show_rgb = !self.show_rgb;
         if let Some(idx) = self.cursor_monitor {
             self.mark_dirty(idx);
@@ -456,6 +506,9 @@ impl CaptureOverlay {
 
     /// Nudge or resize the current selection by `(dx, dy)` logical pixels.
     pub fn nudge(&mut self, dx: i32, dy: i32, resize: bool) {
+        if self.standalone {
+            return;
+        }
         if let OverlayPhase::Selected { monitor_idx, rect } = self.phase
             && let Some(mon) = self.monitors.get(monitor_idx)
         {
@@ -465,8 +518,21 @@ impl CaptureOverlay {
                 monitor_idx,
                 rect: next,
             };
+            self.cached_crop = None;
             self.mark_dirty(monitor_idx);
         }
+    }
+
+    /// Select an annotation tool via keyboard shortcut; returns `true` if IME text edit ended.
+    pub fn select_tool(&mut self, tool: AnnotationTool) -> bool {
+        if !matches!(self.phase, OverlayPhase::Selected { .. }) {
+            return false;
+        }
+        let ended = self.editor.select_tool(tool, false);
+        if let Some(idx) = self.selected_monitor_idx() {
+            self.mark_dirty(idx);
+        }
+        ended
     }
 
     pub fn on_pointer_enter(&mut self, monitor_idx: usize, pos: (f64, f64)) {
@@ -485,7 +551,7 @@ impl CaptureOverlay {
     pub fn on_pointer_leave(&mut self, monitor_idx: usize) {
         if self.cursor_monitor == Some(monitor_idx) {
             self.cursor_monitor = None;
-            self.hovered_button = None;
+            self.hovered_toolbar = None;
             if let OverlayPhase::HoverSnap { hovered_window } = &mut self.phase
                 && hovered_window.is_some_and(|(idx, _)| idx == monitor_idx)
             {
@@ -501,6 +567,21 @@ impl CaptureOverlay {
 
         let ix = pos.0.round() as i32;
         let iy = pos.1.round() as i32;
+
+        if let OverlayPhase::Selected {
+            monitor_idx: sel_mon,
+            rect,
+        } = self.phase
+            && sel_mon == monitor_idx
+            && self.editor.is_dragging()
+        {
+            let cx = pos.0 as f32 - rect.x as f32;
+            let cy = pos.1 as f32 - rect.y as f32;
+            if self.editor.on_motion(cx, cy) {
+                self.mark_dirty(monitor_idx);
+            }
+            return;
+        }
 
         match self.phase {
             OverlayPhase::HoverSnap { .. } => {
@@ -543,12 +624,18 @@ impl CaptureOverlay {
                         iy - start_y,
                         bounds,
                     );
+                    self.cached_crop = None;
                     self.mark_dirty(monitor_idx);
                 }
             }
             OverlayPhase::Selected { .. } => {
+                let prev_hover = self.hovered_toolbar;
                 self.update_hover_state(monitor_idx, pos);
-                self.mark_dirty(monitor_idx);
+                if prev_hover != self.hovered_toolbar
+                    || (!self.standalone && self.editor.active_tool.is_none())
+                {
+                    self.mark_dirty(monitor_idx);
+                }
             }
         }
     }
@@ -559,18 +646,102 @@ impl CaptureOverlay {
         let ix = pos.0.round() as i32;
         let iy = pos.1.round() as i32;
 
-        // 1. Check floating action toolbar buttons first in Selected state.
+        // 1. Dual-capsule toolbar hit-test in Selected state.
         if let OverlayPhase::Selected {
             monitor_idx: sel_mon,
             rect,
         } = self.phase
             && sel_mon == monitor_idx
-            && let Some(btn) = self.hit_test_toolbar(monitor_idx, rect, pos.0, pos.1)
         {
-            return OverlayPointerOutcome::TriggerAction(btn.action());
+            let layout = self.toolbar_layout(monitor_idx, rect);
+            if let Some(hit) = layout.hit_test(pos.0, pos.1) {
+                match hit {
+                    ToolbarHit::Action(act) => {
+                        let _ = self.editor.commit_text_session();
+                        let action = match act {
+                            ToolbarAction::Pin => Action::OverlayPin,
+                            ToolbarAction::Save => Action::OverlaySave,
+                            ToolbarAction::Copy => Action::OverlayCopy,
+                            ToolbarAction::Cancel | ToolbarAction::Done => Action::OverlayCancel,
+                        };
+                        return OverlayPointerOutcome::TriggerAction(action);
+                    }
+                    other => {
+                        let (_, ended_text) = self.editor.apply_toolbar_hit(other);
+                        self.update_hover_state(monitor_idx, pos);
+                        self.mark_dirty(monitor_idx);
+                        return if ended_text {
+                            OverlayPointerOutcome::ImeDisable
+                        } else {
+                            OverlayPointerOutcome::None
+                        };
+                    }
+                }
+            }
+            if layout.contains_any_capsule(pos.0, pos.1) {
+                return OverlayPointerOutcome::None;
+            }
+
+            // 2. Active annotation tool or active text session inside Selected state.
+            if self.editor.active_tool.is_some() || self.editor.is_text_editing() {
+                let cx = pos.0 as f32 - rect.x as f32;
+                let cy = pos.1 as f32 - rect.y as f32;
+                let inside = rect.contains(ix, iy);
+
+                if self.editor.is_text_editing() {
+                    let evt = self.editor.on_press(cx, cy, rect.w as f32, rect.h as f32);
+                    self.mark_dirty(monitor_idx);
+                    return match evt {
+                        EditorPointerEvent::StartedTextEdit => {
+                            OverlayPointerOutcome::ImeEnable(monitor_idx)
+                        }
+                        EditorPointerEvent::EndedTextEdit => OverlayPointerOutcome::ImeDisable,
+                        _ => OverlayPointerOutcome::None,
+                    };
+                }
+
+                // In Select mode of regular screenshot capture, hitting a selection edge/corner
+                // handle without hitting an annotation still allows adjusting the crop rectangle.
+                if !self.standalone
+                    && self.editor.active_tool == Some(AnnotationTool::Select)
+                    && self.editor.doc.hit_test(cx, cy, 8.0).is_none()
+                    && let Some(handle) = hit_test_selection(rect, pos.0, pos.1, HANDLE_HIT_RADIUS)
+                    && handle != SelectionHandle::Move
+                {
+                    self.hovered_toolbar = None;
+                    self.editor.selected_item = None;
+                    self.phase = OverlayPhase::Adjusting {
+                        monitor_idx,
+                        handle,
+                        start_rect: rect,
+                        start_x: ix,
+                        start_y: iy,
+                        current_rect: rect,
+                    };
+                    self.mark_dirty(monitor_idx);
+                    return OverlayPointerOutcome::None;
+                }
+
+                if inside || self.standalone {
+                    let evt = self.editor.on_press(cx, cy, rect.w as f32, rect.h as f32);
+                    self.mark_dirty(monitor_idx);
+                    return match evt {
+                        EditorPointerEvent::StartedTextEdit => {
+                            OverlayPointerOutcome::ImeEnable(monitor_idx)
+                        }
+                        EditorPointerEvent::EndedTextEdit => OverlayPointerOutcome::ImeDisable,
+                        _ => OverlayPointerOutcome::None,
+                    };
+                }
+                return OverlayPointerOutcome::None;
+            }
         }
 
-        // 2. Double-click inside selection -> quick copy (or auto-deliver).
+        if self.standalone {
+            return OverlayPointerOutcome::None;
+        }
+
+        // 3. Double-click inside selection (when no annotation tool is active) -> quick copy.
         if let OverlayPhase::Selected {
             monitor_idx: sel_mon,
             rect,
@@ -592,7 +763,7 @@ impl CaptureOverlay {
             self.last_click = None;
         }
 
-        // 3. Resize handles or move interior in Selected state.
+        // 4. Resize handles or move interior in Selected state.
         if let OverlayPhase::Selected {
             monitor_idx: sel_mon,
             rect,
@@ -600,7 +771,7 @@ impl CaptureOverlay {
             && sel_mon == monitor_idx
             && let Some(handle) = hit_test_selection(rect, pos.0, pos.1, HANDLE_HIT_RADIUS)
         {
-            self.hovered_button = None;
+            self.hovered_toolbar = None;
             self.phase = OverlayPhase::Adjusting {
                 monitor_idx,
                 handle,
@@ -613,11 +784,13 @@ impl CaptureOverlay {
             return OverlayPointerOutcome::None;
         }
 
-        // 4. Start new freehand drag (or click-to-snap window if released without dragging).
+        // 5. Start new freehand drag (or click-to-snap window if released without dragging).
         let mon = &self.monitors[monitor_idx];
         let clamped_x = ix.clamp(0, mon.logical_w as i32);
         let clamped_y = iy.clamp(0, mon.logical_h as i32);
-        self.hovered_button = None;
+        self.hovered_toolbar = None;
+        self.editor = CanvasEditor::new(true, None);
+        self.cached_crop = None;
         self.phase = OverlayPhase::DraggingNew {
             monitor_idx,
             anchor_x: clamped_x,
@@ -638,6 +811,13 @@ impl CaptureOverlay {
         self.cursor_monitor = Some(monitor_idx);
         self.cursor_pos = pos;
 
+        if self.editor.is_dragging() {
+            if self.editor.on_release() {
+                self.mark_dirty(monitor_idx);
+            }
+            return OverlayPointerOutcome::None;
+        }
+
         match self.phase {
             OverlayPhase::DraggingNew {
                 monitor_idx: drag_mon,
@@ -654,7 +834,6 @@ impl CaptureOverlay {
                     let r = normalize_rect(anchor_x, anchor_y, current_x, current_y);
                     (r.w >= 2 && r.h >= 2).then_some(r)
                 } else {
-                    // Single click without drag -> snap window under cursor (or full monitor if none).
                     snap_window_at(&self.windows, mon.display.rect, anchor_x, anchor_y)
                 };
 
@@ -663,6 +842,7 @@ impl CaptureOverlay {
                         monitor_idx: drag_mon,
                         rect,
                     };
+                    self.cached_crop = None;
                     self.update_hover_state(monitor_idx, pos);
                     self.mark_all_dirty();
                     if self.delivery != CaptureDelivery::Interactive {
@@ -685,6 +865,7 @@ impl CaptureOverlay {
                     monitor_idx: adj_mon,
                     rect: current_rect,
                 };
+                self.cached_crop = None;
                 self.update_hover_state(monitor_idx, pos);
                 self.mark_dirty(adj_mon);
             }
@@ -695,18 +876,42 @@ impl CaptureOverlay {
     }
 
     pub fn on_right_press(&mut self) -> OverlayPointerOutcome {
+        if self.editor.cancel_text_session() {
+            self.mark_all_dirty();
+            return OverlayPointerOutcome::ImeDisable;
+        }
+        if self.standalone {
+            if self.editor.active_tool != Some(AnnotationTool::Select) {
+                self.editor.active_tool = Some(AnnotationTool::Select);
+                self.editor.draft = None;
+                self.mark_all_dirty();
+                return OverlayPointerOutcome::None;
+            }
+            return OverlayPointerOutcome::TriggerAction(Action::OverlayCancel);
+        }
+
         match self.phase {
             OverlayPhase::HoverSnap { .. } => {
                 OverlayPointerOutcome::TriggerAction(Action::OverlayCancel)
             }
+            OverlayPhase::Selected { .. } if self.editor.active_tool.is_some() => {
+                // First right-click while an annotation tool is active returns to selection mode
+                // without discarding the user's crop or annotations.
+                self.editor.active_tool = None;
+                self.editor.selected_item = None;
+                self.editor.draft = None;
+                self.mark_all_dirty();
+                OverlayPointerOutcome::None
+            }
             OverlayPhase::Selected { .. }
             | OverlayPhase::DraggingNew { .. }
             | OverlayPhase::Adjusting { .. } => {
-                // Right-click with an active selection clears selection back to HoverSnap.
                 self.phase = OverlayPhase::HoverSnap {
                     hovered_window: None,
                 };
-                self.hovered_button = None;
+                self.hovered_toolbar = None;
+                self.editor = CanvasEditor::new(true, None);
+                self.cached_crop = None;
                 if let Some(idx) = self.cursor_monitor {
                     let pos = self.cursor_pos;
                     self.update_hover_state(idx, pos);
@@ -722,7 +927,7 @@ impl CaptureOverlay {
             OverlayPhase::HoverSnap {
                 ref mut hovered_window,
             } => {
-                self.hovered_button = None;
+                self.hovered_toolbar = None;
                 if let Some(mon) = self.monitors.get(monitor_idx) {
                     let snapped = snap_window_at(
                         &self.windows,
@@ -737,84 +942,41 @@ impl CaptureOverlay {
                 monitor_idx: sel_mon,
                 rect,
             } if sel_mon == monitor_idx => {
-                self.hovered_button = self.hit_test_toolbar(monitor_idx, rect, pos.0, pos.1);
+                let layout = self.toolbar_layout(monitor_idx, rect);
+                self.hovered_toolbar = layout.hit_test(pos.0, pos.1);
             }
             _ => {
-                self.hovered_button = None;
+                self.hovered_toolbar = None;
             }
         }
     }
 
     fn toolbar_layout(&self, monitor_idx: usize, rect: RectI) -> ToolbarLayout {
         let mon = &self.monitors[monitor_idx];
-        let (bx, by) = place_floating_bar(
+        let state = self.editor.toolbar_state();
+        ToolbarLayout::compute_for_overlay(
             rect,
-            BAR_W.ceil() as u32,
-            BAR_H.ceil() as u32,
             mon.logical_w,
             mon.logical_h,
-            10,
-        );
-        let bx = bx as f32;
-        let by = by as f32;
-        let mut cx = bx + BAR_PAD;
-        let cy = by + BAR_PAD;
-
-        let pin = ToolbarButtonRect {
-            kind: ToolbarButton::Pin,
-            x: cx,
-            y: cy,
-            w: BTN_PIN_W,
-            h: BAR_BTN_H,
-        };
-        cx += BTN_PIN_W + BAR_GAP;
-        let save = ToolbarButtonRect {
-            kind: ToolbarButton::Save,
-            x: cx,
-            y: cy,
-            w: BTN_SAVE_W,
-            h: BAR_BTN_H,
-        };
-        cx += BTN_SAVE_W + BAR_GAP;
-        let copy = ToolbarButtonRect {
-            kind: ToolbarButton::Copy,
-            x: cx,
-            y: cy,
-            w: BTN_COPY_W,
-            h: BAR_BTN_H,
-        };
-        cx += BTN_COPY_W + BAR_GAP;
-        let cancel = ToolbarButtonRect {
-            kind: ToolbarButton::Cancel,
-            x: cx,
-            y: cy,
-            w: BTN_CANCEL_W,
-            h: BAR_BTN_H,
-        };
-
-        ToolbarLayout {
-            x: bx,
-            y: by,
-            buttons: [pin, save, copy, cancel],
-        }
+            ToolbarMode::Overlay,
+            state,
+        )
     }
 
-    fn hit_test_toolbar(
-        &self,
-        monitor_idx: usize,
-        rect: RectI,
-        px: f64,
-        py: f64,
-    ) -> Option<ToolbarButton> {
-        let px = px as f32;
-        let py = py as f32;
-        let layout = self.toolbar_layout(monitor_idx, rect);
-        for btn in layout.buttons {
-            if px >= btn.x && px <= btn.x + btn.w && py >= btn.y && py <= btn.y + btn.h {
-                return Some(btn.kind);
-            }
+    fn ensure_crop_image(&mut self, monitor_idx: usize, rect: RectI) -> Option<RgbaImage> {
+        if self.standalone {
+            return self.monitors.get(monitor_idx).map(|m| m.image.clone());
         }
-        None
+        let valid = self
+            .cached_crop
+            .as_ref()
+            .is_some_and(|(m, r, _)| *m == monitor_idx && *r == rect);
+        if !valid {
+            let mon = self.monitors.get(monitor_idx)?;
+            let crop = mon.image.crop_logical(mon.logical_w, mon.logical_h, rect)?;
+            self.cached_crop = Some((monitor_idx, rect, crop));
+        }
+        self.cached_crop.as_ref().map(|(_, _, img)| img.clone())
     }
 
     pub fn draw_monitor(
@@ -831,15 +993,37 @@ impl CaptureOverlay {
         }
 
         let phase = self.phase;
+        let standalone = self.standalone;
         let cursor_here = self.cursor_monitor == Some(monitor_idx);
         let cursor_pos = self.cursor_pos;
         let show_rgb = self.show_rgb;
-        let hovered_button = self.hovered_button;
-        let toolbar_info = match phase {
+        let hovered_toolbar = self.hovered_toolbar;
+        let toolbar_state = self.editor.toolbar_state();
+        let toolbar_layout = match phase {
             OverlayPhase::Selected {
                 monitor_idx: sel_mon,
                 rect,
             } if sel_mon == monitor_idx => Some(self.toolbar_layout(monitor_idx, rect)),
+            _ => None,
+        };
+
+        // Pre-prepare cropped base image when annotations need Mosaic/Loupe sampling.
+        let annotation_crop = match phase {
+            OverlayPhase::Selected {
+                monitor_idx: idx,
+                rect,
+            }
+            | OverlayPhase::Adjusting {
+                monitor_idx: idx,
+                current_rect: rect,
+                ..
+            } if idx == monitor_idx
+                && (!self.editor.doc.is_empty()
+                    || self.editor.draft.is_some()
+                    || self.editor.text_session.is_some()) =>
+            {
+                self.ensure_crop_image(idx, rect)
+            }
             _ => None,
         };
 
@@ -858,17 +1042,15 @@ impl CaptureOverlay {
         let Some(pixmap) = mon.pixmap.as_mut() else {
             return;
         };
-        let Some(dimmed) = mon.dimmed_pixmap.as_ref() else {
-            return;
-        };
-        let Some(base) = mon.base_pixmap.as_ref() else {
-            return;
-        };
 
-        // 1. Start from pre-dimmed desktop snapshot.
-        pixmap.data_mut().copy_from_slice(dimmed.data());
+        // 1. Background layer.
+        if standalone {
+            pixmap.fill(Color::from_rgba8(12, 14, 18, 192));
+        } else if let Some(dimmed) = mon.dimmed_pixmap.as_ref() {
+            pixmap.data_mut().copy_from_slice(dimmed.data());
+        }
 
-        // 2. Reveal clear un-dimmed region for active selection or hovered window.
+        // 2. Active selection / standalone image card.
         let clear_rect = match phase {
             OverlayPhase::HoverSnap {
                 hovered_window: Some((idx, rect)),
@@ -897,15 +1079,48 @@ impl CaptureOverlay {
         };
 
         if let Some((rect, is_hover_snap)) = clear_rect {
-            copy_rect_from_base(pixmap, base, rect, mon.logical_w, mon.logical_h);
-
             let rx = rect.x as f32;
             let ry = rect.y as f32;
             let rw = rect.w as f32;
             let rh = rect.h as f32;
 
+            if standalone {
+                theme::draw_soft_shadow(pixmap, rx, ry, rw, rh, 8.0, scale_f);
+                theme::blit_rgba_scaled_rounded(
+                    pixmap,
+                    &mon.image.pixels,
+                    mon.image.width,
+                    mon.image.height,
+                    (rx * scale_f).round() as i32,
+                    (ry * scale_f).round() as i32,
+                    (rw * scale_f).round().max(1.0) as u32,
+                    (rh * scale_f).round().max(1.0) as u32,
+                    8.0 * scale_f,
+                    1.0,
+                    false,
+                    false,
+                );
+            } else if let Some(base) = mon.base_pixmap.as_ref() {
+                copy_rect_from_base(pixmap, base, rect, mon.logical_w, mon.logical_h);
+            }
+
+            // 2b. Render non-destructive vector annotations + live draft + Fcitx5 text box.
+            if !is_hover_snap && let Some(crop_img) = annotation_crop.as_ref() {
+                let vp = PreviewViewport {
+                    dst_x: rx,
+                    dst_y: ry,
+                    base_logical_w: rw,
+                    base_logical_h: rh,
+                    zoom: 1.0,
+                    scale: scale_f,
+                    flip_h: false,
+                };
+                let _ = self
+                    .editor
+                    .render_on_pixmap(pixmap, crop_img, &vp, true, text);
+            }
+
             if is_hover_snap {
-                // Subtle lime fill tint (rgba(200, 245, 38, 0.10)) + soft lime glow + crisp dashed #c8f526 outline.
                 if let Some(r) = Rect::from_xywh(rx, ry, rw, rh) {
                     let xf = Transform::from_scale(scale_f, scale_f);
                     let mut tint = Paint {
@@ -940,17 +1155,41 @@ impl CaptureOverlay {
                     4.5,
                     scale_f,
                 );
+            } else if standalone {
+                if let Some(border) = theme::rounded_rect_path(rx, ry, rw, rh, 8.0) {
+                    let mut bp = Paint {
+                        anti_alias: true,
+                        ..Paint::default()
+                    };
+                    bp.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 210);
+                    let st = Stroke {
+                        width: 1.5,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(
+                        &border,
+                        &bp,
+                        &st,
+                        Transform::from_scale(scale_f, scale_f),
+                        None,
+                    );
+                }
             } else {
                 theme::draw_selection_chrome(pixmap, rx, ry, rw, rh, scale_f);
             }
 
             // Dimension pill above top-left corner of the selection with lime indicator dot.
-            let phys_sel_w = ((rect.w as f64) * (mon.image.width as f64) / (mon.logical_w as f64))
-                .round()
-                .max(1.0) as u32;
-            let phys_sel_h = ((rect.h as f64) * (mon.image.height as f64) / (mon.logical_h as f64))
-                .round()
-                .max(1.0) as u32;
+            let (phys_sel_w, phys_sel_h) = if standalone {
+                (mon.image.width, mon.image.height)
+            } else {
+                let w = ((rect.w as f64) * (mon.image.width as f64) / (mon.logical_w as f64))
+                    .round()
+                    .max(1.0) as u32;
+                let h = ((rect.h as f64) * (mon.image.height as f64) / (mon.logical_h as f64))
+                    .round()
+                    .max(1.0) as u32;
+                (w, h)
+            };
             let dim_label = format!("{phys_sel_w} × {phys_sel_h} px");
             let (tw, _) = text.measure_label(&dim_label, 11.5, true);
             let pill_w = (tw + 30.0).max(100.0);
@@ -995,118 +1234,21 @@ impl CaptureOverlay {
             );
         }
 
-        // 3. Floating action capsule in Selected state.
-        if let Some(toolbar) = toolbar_info {
-            theme::draw_capsule(
-                pixmap,
-                toolbar.x,
-                toolbar.y,
-                BAR_W,
-                BAR_H,
-                BAR_H * 0.5,
-                true,
-                scale_f,
-            );
-
-            for btn in toolbar.buttons {
-                let ToolbarButtonRect { kind, x, y, w, h } = btn;
-                let hovered = hovered_button == Some(kind);
-                let primary = kind == ToolbarButton::Copy;
-                let danger = kind == ToolbarButton::Cancel;
-                theme::draw_pill_button(pixmap, x, y, w, h, hovered, primary, danger, scale_f);
-
-                match kind {
-                    ToolbarButton::Pin => {
-                        theme::draw_icon(
-                            pixmap,
-                            IconKind::Pin,
-                            x + 16.0,
-                            y + h * 0.5,
-                            13.0,
-                            TEXT_PRIMARY,
-                            scale_f,
-                        );
-                        text.draw_label_centered(
-                            pixmap,
-                            "贴图",
-                            x + 24.0,
-                            y,
-                            w - 28.0,
-                            h,
-                            12.0,
-                            false,
-                            TEXT_PRIMARY,
-                            scale_f,
-                        );
-                    }
-                    ToolbarButton::Save => {
-                        theme::draw_icon(
-                            pixmap,
-                            IconKind::Save,
-                            x + 16.0,
-                            y + h * 0.5,
-                            13.0,
-                            TEXT_PRIMARY,
-                            scale_f,
-                        );
-                        text.draw_label_centered(
-                            pixmap,
-                            "保存",
-                            x + 24.0,
-                            y,
-                            w - 28.0,
-                            h,
-                            12.0,
-                            false,
-                            TEXT_PRIMARY,
-                            scale_f,
-                        );
-                    }
-                    ToolbarButton::Copy => {
-                        theme::draw_icon(
-                            pixmap,
-                            IconKind::CopyCheck,
-                            x + 17.0,
-                            y + h * 0.5,
-                            13.5,
-                            ON_ACCENT,
-                            scale_f,
-                        );
-                        text.draw_label_centered(
-                            pixmap,
-                            "复制",
-                            x + 25.0,
-                            y,
-                            w - 29.0,
-                            h,
-                            12.0,
-                            false,
-                            ON_ACCENT,
-                            scale_f,
-                        );
-                    }
-                    ToolbarButton::Cancel => {
-                        let color = if hovered {
-                            (255, 255, 255, 255)
-                        } else {
-                            STATUS_RED
-                        };
-                        theme::draw_icon(
-                            pixmap,
-                            IconKind::Cancel,
-                            x + w * 0.5,
-                            y + h * 0.5,
-                            12.5,
-                            color,
-                            scale_f,
-                        );
-                    }
-                }
-            }
+        // 3. Shared dual-capsule annotation & action toolbar in Selected state.
+        let cursor_on_toolbar = toolbar_layout
+            .as_ref()
+            .is_some_and(|l| l.contains_any_capsule(cursor_pos.0, cursor_pos.1));
+        if let Some(toolbar) = toolbar_layout.as_ref() {
+            toolbar.draw(pixmap, toolbar_state, hovered_toolbar, text, scale_f);
         }
 
-        // 4. 8x physical-pixel magnifier card near cursor (hidden when hovering the toolbar).
-        let show_magnifier = cursor_here && hovered_button.is_none();
+        // 4. 8x physical-pixel magnifier card near cursor (hidden during annotation or toolbar hover).
+        let show_magnifier = !standalone
+            && cursor_here
+            && !cursor_on_toolbar
+            && hovered_toolbar.is_none()
+            && self.editor.active_tool.is_none()
+            && !self.editor.is_text_editing();
         if show_magnifier {
             let cx = cursor_pos.0.round() as i32;
             let cy = cursor_pos.1.round() as i32;
@@ -1142,7 +1284,6 @@ impl CaptureOverlay {
                 scale_f,
             );
 
-            // Subtle crisp crosshair at cursor when picking in HoverSnap.
             if matches!(phase, OverlayPhase::HoverSnap { .. }) {
                 draw_cursor_crosshair(pixmap, cursor_pos.0 as f32, cursor_pos.1 as f32, scale_f);
             }

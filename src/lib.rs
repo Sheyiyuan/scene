@@ -1,7 +1,10 @@
 pub mod action;
+pub mod annotate;
 pub mod clipboard;
 pub mod geometry;
+pub mod history;
 pub mod image_io;
+pub mod ime;
 pub mod protocol;
 pub mod session;
 pub mod shortcuts;

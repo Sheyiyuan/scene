@@ -16,6 +16,7 @@ pub enum ActionScope {
     Global,
     Overlay,
     Pin,
+    Annotate,
     Scroll,
 }
 
@@ -29,6 +30,7 @@ pub enum Action {
     CaptureScreen,
     CaptureDelay3s,
     PinClipboard,
+    PinReopenLast,
     PinsToggle,
     PinsHide,
     PinsShow,
@@ -57,7 +59,23 @@ pub enum Action {
     PinResetZoom,
     PinFlipH,
     PinCollapseToggle,
+    PinAnnotateToggle,
     PinClose,
+
+    // Annotate (shared across Overlay & Pin annotation mode)
+    AnnotateToolSelect,
+    AnnotateToolRect,
+    AnnotateToolEllipse,
+    AnnotateToolArrow,
+    AnnotateToolPen,
+    AnnotateToolHighlighter,
+    AnnotateToolStep,
+    AnnotateToolMosaic,
+    AnnotateToolLoupe,
+    AnnotateToolText,
+    AnnotateUndo,
+    AnnotateRedo,
+    AnnotateDelete,
 
     // Scroll (reserved for M3)
     ScrollFinish,
@@ -70,6 +88,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::CaptureScreen,
     Action::CaptureDelay3s,
     Action::PinClipboard,
+    Action::PinReopenLast,
     Action::PinsToggle,
     Action::PinsHide,
     Action::PinsShow,
@@ -94,7 +113,21 @@ const ALL_ACTIONS: &[Action] = &[
     Action::PinResetZoom,
     Action::PinFlipH,
     Action::PinCollapseToggle,
+    Action::PinAnnotateToggle,
     Action::PinClose,
+    Action::AnnotateToolSelect,
+    Action::AnnotateToolRect,
+    Action::AnnotateToolEllipse,
+    Action::AnnotateToolArrow,
+    Action::AnnotateToolPen,
+    Action::AnnotateToolHighlighter,
+    Action::AnnotateToolStep,
+    Action::AnnotateToolMosaic,
+    Action::AnnotateToolLoupe,
+    Action::AnnotateToolText,
+    Action::AnnotateUndo,
+    Action::AnnotateRedo,
+    Action::AnnotateDelete,
     Action::ScrollFinish,
     Action::ScrollCancel,
 ];
@@ -108,6 +141,7 @@ impl Action {
             Self::CaptureScreen => "capture.screen",
             Self::CaptureDelay3s => "capture.delay_3s",
             Self::PinClipboard => "pin.clipboard",
+            Self::PinReopenLast => "pin.reopen_last",
             Self::PinsToggle => "pins.toggle",
             Self::PinsHide => "pins.hide",
             Self::PinsShow => "pins.show",
@@ -132,7 +166,21 @@ impl Action {
             Self::PinResetZoom => "pin.reset_zoom",
             Self::PinFlipH => "pin.flip_h",
             Self::PinCollapseToggle => "pin.collapse_toggle",
+            Self::PinAnnotateToggle => "pin.annotate_toggle",
             Self::PinClose => "pin.close",
+            Self::AnnotateToolSelect => "annotate.tool_select",
+            Self::AnnotateToolRect => "annotate.tool_rect",
+            Self::AnnotateToolEllipse => "annotate.tool_ellipse",
+            Self::AnnotateToolArrow => "annotate.tool_arrow",
+            Self::AnnotateToolPen => "annotate.tool_pen",
+            Self::AnnotateToolHighlighter => "annotate.tool_highlighter",
+            Self::AnnotateToolStep => "annotate.tool_step",
+            Self::AnnotateToolMosaic => "annotate.tool_mosaic",
+            Self::AnnotateToolLoupe => "annotate.tool_loupe",
+            Self::AnnotateToolText => "annotate.tool_text",
+            Self::AnnotateUndo => "annotate.undo",
+            Self::AnnotateRedo => "annotate.redo",
+            Self::AnnotateDelete => "annotate.delete",
             Self::ScrollFinish => "scroll.finish",
             Self::ScrollCancel => "scroll.cancel",
         }
@@ -152,6 +200,7 @@ impl Action {
             | Self::CaptureScreen
             | Self::CaptureDelay3s
             | Self::PinClipboard
+            | Self::PinReopenLast
             | Self::PinsToggle
             | Self::PinsHide
             | Self::PinsShow
@@ -178,7 +227,22 @@ impl Action {
             | Self::PinResetZoom
             | Self::PinFlipH
             | Self::PinCollapseToggle
+            | Self::PinAnnotateToggle
             | Self::PinClose => ActionScope::Pin,
+
+            Self::AnnotateToolSelect
+            | Self::AnnotateToolRect
+            | Self::AnnotateToolEllipse
+            | Self::AnnotateToolArrow
+            | Self::AnnotateToolPen
+            | Self::AnnotateToolHighlighter
+            | Self::AnnotateToolStep
+            | Self::AnnotateToolMosaic
+            | Self::AnnotateToolLoupe
+            | Self::AnnotateToolText
+            | Self::AnnotateUndo
+            | Self::AnnotateRedo
+            | Self::AnnotateDelete => ActionScope::Annotate,
 
             Self::ScrollFinish | Self::ScrollCancel => ActionScope::Scroll,
         }
@@ -192,6 +256,7 @@ impl Action {
             Self::CaptureScreen => "全屏截图",
             Self::CaptureDelay3s => "延时 3 秒截图",
             Self::PinClipboard => "剪贴板贴图",
+            Self::PinReopenLast => "恢复上一张截图/贴图",
             Self::PinsToggle => "隐藏/显示全部贴图",
             Self::PinsHide => "隐藏全部贴图",
             Self::PinsShow => "显示全部贴图",
@@ -216,7 +281,21 @@ impl Action {
             Self::PinResetZoom => "重置贴图缩放",
             Self::PinFlipH => "水平翻转贴图",
             Self::PinCollapseToggle => "折叠/展开贴图",
+            Self::PinAnnotateToggle => "切换原地二次批注",
             Self::PinClose => "关闭当前贴图",
+            Self::AnnotateToolSelect => "选择与移动批注",
+            Self::AnnotateToolRect => "矩形批注",
+            Self::AnnotateToolEllipse => "椭圆批注",
+            Self::AnnotateToolArrow => "箭头批注",
+            Self::AnnotateToolPen => "自由画笔",
+            Self::AnnotateToolHighlighter => "荧光笔",
+            Self::AnnotateToolStep => "序号气泡",
+            Self::AnnotateToolMosaic => "马赛克打码",
+            Self::AnnotateToolLoupe => "放大镜（支持引出）",
+            Self::AnnotateToolText => "文字批注",
+            Self::AnnotateUndo => "撤销批注",
+            Self::AnnotateRedo => "重做批注",
+            Self::AnnotateDelete => "删除选中批注",
             Self::ScrollFinish => "完成滚动长截图",
             Self::ScrollCancel => "取消滚动长截图",
         }
@@ -244,6 +323,7 @@ impl Action {
             Self::CaptureScreen => Some("Shift+F1"),
             Self::CaptureDelay3s => Some("Alt+F1"),
             Self::PinClipboard => Some("F3"),
+            Self::PinReopenLast => Some("Ctrl+Alt+F3"),
             Self::PinsToggle => Some("Shift+F3"),
             Self::PinsUnghost => Some("Ctrl+Shift+F3"),
             _ => None,
@@ -453,6 +533,7 @@ impl Keymap {
         bind(Action::CaptureScreen, &["Shift+F1"]);
         bind(Action::CaptureDelay3s, &["Alt+F1"]);
         bind(Action::PinClipboard, &["F3"]);
+        bind(Action::PinReopenLast, &["Ctrl+Alt+F3"]);
         bind(Action::PinsToggle, &["Shift+F3"]);
         bind(Action::PinsUnghost, &["Ctrl+Shift+F3"]);
 
@@ -477,7 +558,23 @@ impl Keymap {
         bind(Action::PinResetZoom, &["0"]);
         bind(Action::PinFlipH, &["H"]);
         bind(Action::PinCollapseToggle, &["Space"]);
+        bind(Action::PinAnnotateToggle, &["E"]);
         bind(Action::PinClose, &["Escape"]);
+
+        // Annotate
+        bind(Action::AnnotateToolSelect, &["V"]);
+        bind(Action::AnnotateToolRect, &["1"]);
+        bind(Action::AnnotateToolEllipse, &["2"]);
+        bind(Action::AnnotateToolArrow, &["3"]);
+        bind(Action::AnnotateToolPen, &["4"]);
+        bind(Action::AnnotateToolHighlighter, &["5"]);
+        bind(Action::AnnotateToolStep, &["6"]);
+        bind(Action::AnnotateToolMosaic, &["7"]);
+        bind(Action::AnnotateToolLoupe, &["8"]);
+        bind(Action::AnnotateToolText, &["9"]);
+        bind(Action::AnnotateUndo, &["Ctrl+Z"]);
+        bind(Action::AnnotateRedo, &["Ctrl+Shift+Z", "Ctrl+Y"]);
+        bind(Action::AnnotateDelete, &["Delete", "BackSpace"]);
 
         // Scroll
         bind(Action::ScrollFinish, &["Return"]);
@@ -847,6 +944,89 @@ mod tests {
         );
         assert_eq!(
             km.resolve(ActionScope::Pin, &KeyStroke::new("P"), false),
+            None
+        );
+    }
+
+    #[test]
+    fn m2_annotate_actions_and_ime_guard() {
+        let km = Keymap::default_map();
+        assert_eq!(
+            km.resolve(ActionScope::Annotate, &KeyStroke::new("V"), false),
+            Some(Action::AnnotateToolSelect)
+        );
+        assert_eq!(
+            km.resolve(ActionScope::Annotate, &KeyStroke::new("1"), false),
+            Some(Action::AnnotateToolRect)
+        );
+        assert_eq!(
+            km.resolve(ActionScope::Annotate, &KeyStroke::new("8"), false),
+            Some(Action::AnnotateToolLoupe)
+        );
+        assert_eq!(
+            km.resolve(ActionScope::Annotate, &KeyStroke::new("9"), false),
+            Some(Action::AnnotateToolText)
+        );
+        assert_eq!(
+            km.resolve(ActionScope::Pin, &KeyStroke::new("E"), false),
+            Some(Action::PinAnnotateToggle)
+        );
+        assert_eq!(
+            km.resolve(
+                ActionScope::Global,
+                &KeyStroke::parse("Ctrl+Alt+F3").unwrap(),
+                false
+            ),
+            Some(Action::PinReopenLast)
+        );
+        assert_eq!(
+            km.resolve(
+                ActionScope::Annotate,
+                &KeyStroke::parse("Ctrl+Z").unwrap(),
+                false
+            ),
+            Some(Action::AnnotateUndo)
+        );
+        assert_eq!(
+            km.resolve(
+                ActionScope::Annotate,
+                &KeyStroke::parse("Ctrl+Shift+Z").unwrap(),
+                false
+            ),
+            Some(Action::AnnotateRedo)
+        );
+        assert_eq!(
+            km.resolve(
+                ActionScope::Annotate,
+                &KeyStroke::parse("Ctrl+Y").unwrap(),
+                false
+            ),
+            Some(Action::AnnotateRedo)
+        );
+
+        // During text editing, single-char annotation tool keys & E must be suppressed for Fcitx5.
+        for key in [
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7",
+            "8",
+            "9",
+            "V",
+            "Delete",
+            "BackSpace",
+        ] {
+            assert_eq!(
+                km.resolve(ActionScope::Annotate, &KeyStroke::new(key), true),
+                None,
+                "expected {key} to be suppressed during text editing"
+            );
+        }
+        assert_eq!(
+            km.resolve(ActionScope::Pin, &KeyStroke::new("E"), true),
             None
         );
     }

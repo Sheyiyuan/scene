@@ -1,8 +1,12 @@
-//! Wayland daemon main loop, SCTK protocol dispatch, and unified semantic action router.
+//! Wayland daemon main loop, SCTK protocol dispatch, Fcitx5 `zwp_text_input_v3` IME bridge,
+//! in-memory history ring, and unified semantic action router.
 
+pub mod editor;
 pub mod overlay;
 pub mod pin;
+pub mod toolbar;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -58,6 +62,10 @@ use wayland_protocols::wp::{
         zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1,
         zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
     },
+    text_input::zv3::client::{
+        zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+        zwp_text_input_v3::{self, ChangeCause, ContentHint, ContentPurpose, ZwpTextInputV3},
+    },
     viewporter::client::{
         wp_viewport::{self, WpViewport},
         wp_viewporter::WpViewporter,
@@ -66,12 +74,16 @@ use wayland_protocols::wp::{
 
 use crate::{
     action::{Action, ActionScope, KeyStroke, Keymap},
+    annotate::{self, AnnotationDoc, AnnotationTool},
     clipboard::{self, ClipboardContent, WaylandClipboard},
     geometry::{LayerDragTarget, MonitorRect, RectI, resolve_layer_drag},
+    history::{HistoryKind, HistoryStore},
     image_io::{self, RgbaImage},
+    ime::CaretRectLogical,
     protocol::{
-        self, CaptureCommand, CaptureDelivery, CaptureMode, DaemonRequest, DaemonStatus,
-        ERR_INTERNAL_ERROR, IncomingRpc, PinSource, PinSummary, RpcResult,
+        self, AnnotateSource, CaptureCommand, CaptureDelivery, CaptureMode, DaemonRequest,
+        DaemonStatus, ERR_INTERNAL_ERROR, IncomingRpc, PinSource, PinSummary, RpcResult,
+        base64_decode,
     },
     session::CaptureSession,
     shortcuts,
@@ -80,15 +92,20 @@ use crate::{
 };
 
 use self::{
+    editor::{EditorPointerEvent, TextEditSession, TextKeyOutcome},
     overlay::{CaptureOverlay, OverlayMonitor, OverlayPointerOutcome},
-    pin::{ContextMenu, PIN_SHADOW_PAD, PinWindow, scroll_steps},
+    pin::{ContextMenu, PIN_SHADOW_PAD, PinToolbarSurface, PinWindow, scroll_steps},
+    toolbar::{ToolbarAction, ToolbarHit},
 };
+
+const CARET_TICK_INTERVAL: Duration = Duration::from_millis(150);
 
 /// User-data tag identifying which surface receives a `wp_fractional_scale_v1` event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScaleTarget {
     Overlay { session_id: u64, monitor_idx: usize },
     Pin(u64),
+    PinToolbar(u64),
     Menu(u64),
 }
 
@@ -96,6 +113,12 @@ pub enum ScaleTarget {
 #[derive(Debug, Clone, Copy)]
 pub struct DragSyncCallback {
     pub pin_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTextTarget {
+    Overlay(usize),
+    Pin(u64),
 }
 
 /// Start the resident `scene` Wayland daemon and run until `Action::Quit` or fatal error.
@@ -116,6 +139,7 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         SimpleGlobal::<WpFractionalScaleManagerV1, 1>::bind(&globals, &qh).ok();
     let relative_pointer_mgr =
         SimpleGlobal::<ZwpRelativePointerManagerV1, 1>::bind(&globals, &qh).ok();
+    let text_input_mgr = SimpleGlobal::<ZwpTextInputManagerV3, 2>::bind(&globals, &qh).ok();
 
     let mut event_loop: EventLoop<DaemonState> = EventLoop::try_new()?;
     let loop_handle = event_loop.handle();
@@ -155,6 +179,12 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         fractional_scale_mgr,
         relative_pointer_mgr,
         relative_pointer: None,
+        text_input_mgr,
+        text_input: None,
+        ime_entered_surface: None,
+        ime_enabled_surface: None,
+        last_sent_cursor_rect: None,
+        last_sent_surrounding: None,
 
         keyboard: None,
         pointer: None,
@@ -164,6 +194,8 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         session: CaptureSession::new(),
         clipboard: WaylandClipboard::new(),
         text_engine: TextEngine::new(),
+        history: HistoryStore::default(),
+        history_logical_sizes: HashMap::new(),
         tray,
 
         overlay: None,
@@ -175,6 +207,9 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         pins_hidden: false,
         focused_pin_id: None,
         active_pin_target: None,
+
+        pin_toolbar: None,
+        next_toolbar_id: 1,
 
         context_menu: None,
         next_menu_id: 1,
@@ -200,6 +235,11 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         if let ChannelEvent::Msg(action) = evt {
             app.dispatch_action(action, None);
         }
+    })?;
+
+    loop_handle.insert_source(Timer::from_duration(CARET_TICK_INTERVAL), |_, _, app| {
+        app.on_caret_tick();
+        TimeoutAction::ToDuration(CARET_TICK_INTERVAL)
     })?;
 
     state.sync_tray();
@@ -232,6 +272,12 @@ pub struct DaemonState {
     fractional_scale_mgr: Option<SimpleGlobal<WpFractionalScaleManagerV1, 1>>,
     relative_pointer_mgr: Option<SimpleGlobal<ZwpRelativePointerManagerV1, 1>>,
     relative_pointer: Option<ZwpRelativePointerV1>,
+    text_input_mgr: Option<SimpleGlobal<ZwpTextInputManagerV3, 2>>,
+    text_input: Option<ZwpTextInputV3>,
+    ime_entered_surface: Option<wl_surface::WlSurface>,
+    ime_enabled_surface: Option<wl_surface::WlSurface>,
+    last_sent_cursor_rect: Option<CaretRectLogical>,
+    last_sent_surrounding: Option<(String, i32, i32)>,
 
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
@@ -241,6 +287,8 @@ pub struct DaemonState {
     session: CaptureSession,
     clipboard: WaylandClipboard,
     text_engine: TextEngine,
+    history: HistoryStore,
+    history_logical_sizes: HashMap<u64, (u32, u32)>,
     tray: Option<TrayHandle>,
 
     overlay: Option<CaptureOverlay>,
@@ -252,6 +300,9 @@ pub struct DaemonState {
     pins_hidden: bool,
     focused_pin_id: Option<u64>,
     active_pin_target: Option<u64>,
+
+    pin_toolbar: Option<PinToolbarSurface>,
+    next_toolbar_id: u64,
 
     context_menu: Option<ContextMenu>,
     next_menu_id: u64,
@@ -271,12 +322,17 @@ impl DaemonState {
     }
 
     fn cleanup(&mut self) {
+        self.disable_ime();
         self.close_context_menu();
+        self.close_pin_toolbar();
         self.close_overlay();
         for pin in &mut self.pins {
             pin.destroy();
         }
         self.pins.clear();
+        if let Some(ti) = self.text_input.take() {
+            ti.destroy();
+        }
         if let Some(rp) = self.relative_pointer.take() {
             rp.destroy();
         }
@@ -298,6 +354,7 @@ impl DaemonState {
                 pin_count: self.pins.len(),
                 ghost_count,
                 pins_hidden: self.pins_hidden,
+                history_count: self.history.len(),
             });
         }
     }
@@ -310,10 +367,39 @@ impl DaemonState {
             ghost_count: self.pins.iter().filter(|p| p.transform.ghost).count(),
             hidden: self.pins_hidden,
             overlay_active: self.overlay.is_some(),
+            history_count: self.history.len(),
         }
     }
 
+    fn push_history(
+        &mut self,
+        kind: HistoryKind,
+        label: impl Into<String>,
+        image: RgbaImage,
+        doc: &AnnotationDoc,
+        logical_size: (u32, u32),
+    ) {
+        let annotations_json = if doc.is_empty() {
+            None
+        } else {
+            doc.to_json().ok()
+        };
+        let id = self.history.push(kind, label, image, annotations_json);
+        self.history_logical_sizes.insert(id, logical_size);
+        // Prune evicted IDs to keep the logical-size side-map bounded.
+        self.history_logical_sizes
+            .retain(|&k, _| self.history.get(k).is_some());
+        self.sync_tray();
+    }
+
     fn close_overlay(&mut self) {
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|ov| ov.editor.is_text_editing())
+        {
+            self.disable_ime();
+        }
         self.pending_close_overlay_on_pin = None;
         if let Some(mut ov) = self.overlay.take() {
             ov.destroy();
@@ -327,6 +413,278 @@ impl DaemonState {
             let _ = self.conn.flush();
         }
     }
+
+    fn close_pin_toolbar(&mut self) {
+        if let Some(mut tb) = self.pin_toolbar.take() {
+            tb.destroy();
+            let _ = self.conn.flush();
+        }
+    }
+
+    // ── Fcitx5 `zwp_text_input_v3` IME lifecycle ─────────────────────────────
+
+    fn active_text_target(&self) -> Option<ActiveTextTarget> {
+        if let Some(ov) = &self.overlay
+            && ov.editor.is_text_editing()
+            && let Some(mon_idx) = ov.selected_monitor_idx()
+        {
+            return Some(ActiveTextTarget::Overlay(mon_idx));
+        }
+        for pin in &self.pins {
+            if pin.annotating && pin.editor.is_text_editing() {
+                return Some(ActiveTextTarget::Pin(pin.id));
+            }
+        }
+        None
+    }
+
+    fn surface_for_text_target(&self, target: ActiveTextTarget) -> Option<wl_surface::WlSurface> {
+        match target {
+            ActiveTextTarget::Overlay(idx) => self
+                .overlay
+                .as_ref()
+                .and_then(|ov| ov.monitors.get(idx))
+                .map(|m| m.wl_surface().clone()),
+            ActiveTextTarget::Pin(pin_id) => self
+                .pins
+                .iter()
+                .find(|p| p.id == pin_id)
+                .and_then(|p| p.wl_surface().cloned()),
+        }
+    }
+
+    fn active_text_session(&self) -> Option<&TextEditSession> {
+        match self.active_text_target()? {
+            ActiveTextTarget::Overlay(_) => self
+                .overlay
+                .as_ref()
+                .and_then(|ov| ov.editor.text_session.as_ref()),
+            ActiveTextTarget::Pin(pin_id) => self
+                .pins
+                .iter()
+                .find(|p| p.id == pin_id)
+                .and_then(|p| p.editor.text_session.as_ref()),
+        }
+    }
+
+    fn active_text_session_mut(&mut self) -> Option<&mut TextEditSession> {
+        match self.active_text_target()? {
+            ActiveTextTarget::Overlay(_) => self
+                .overlay
+                .as_mut()
+                .and_then(|ov| ov.editor.text_session.as_mut()),
+            ActiveTextTarget::Pin(pin_id) => self
+                .pins
+                .iter_mut()
+                .find(|p| p.id == pin_id)
+                .and_then(|p| p.editor.text_session.as_mut()),
+        }
+    }
+
+    fn current_caret_rect_fallback(&self, target: ActiveTextTarget) -> CaretRectLogical {
+        if let Some(ts) = self.active_text_session()
+            && let Some(rect) = ts.last_caret_rect
+        {
+            return rect;
+        }
+        match target {
+            ActiveTextTarget::Overlay(_) => {
+                if let Some(ov) = &self.overlay
+                    && let Some((_, rect)) = ov.active_selection()
+                    && let Some(ts) = &ov.editor.text_session
+                {
+                    let h = (ts.style.font_size * 1.35).round().max(16.0) as i32;
+                    return CaretRectLogical::new(
+                        rect.x + ts.canvas_x.round() as i32,
+                        rect.y + ts.canvas_y.round() as i32,
+                        2,
+                        h,
+                    );
+                }
+            }
+            ActiveTextTarget::Pin(pin_id) => {
+                if let Some(pin) = self.pins.iter().find(|p| p.id == pin_id)
+                    && let Some(ts) = &pin.editor.text_session
+                {
+                    let pad = pin.transform.shadow_pad as f32;
+                    let zoom = pin.transform.zoom;
+                    let h = (ts.style.font_size * 1.35 * zoom).round().max(16.0) as i32;
+                    return CaretRectLogical::new(
+                        (pad + ts.canvas_x * zoom).round() as i32,
+                        (pad + ts.canvas_y * zoom).round() as i32,
+                        2,
+                        h,
+                    );
+                }
+            }
+        }
+        CaretRectLogical::new(16, 16, 2, 22)
+    }
+
+    fn enable_ime_for_active_editor(&mut self) {
+        let Some(target) = self.active_text_target() else {
+            return;
+        };
+        let Some(target_surface) = self.surface_for_text_target(target) else {
+            return;
+        };
+        if self.ime_entered_surface.as_ref() != Some(&target_surface) {
+            return;
+        }
+        let Some(ti) = self.text_input.clone() else {
+            return;
+        };
+
+        let caret = self.current_caret_rect_fallback(target);
+        let surrounding = match self.active_text_session_mut() {
+            Some(ts) => {
+                ts.ime.ime_entered = true;
+                ts.ime.ime_enabled = true;
+                ts.ime.surrounding_text_window()
+            }
+            None => return,
+        };
+
+        ti.enable();
+        ti.set_content_type(ContentHint::None, ContentPurpose::Normal);
+        ti.set_surrounding_text(surrounding.0.clone(), surrounding.1, surrounding.2);
+        ti.set_cursor_rectangle(caret.x, caret.y, caret.w, caret.h);
+        ti.commit();
+
+        if let Some(ts) = self.active_text_session_mut() {
+            ts.ime.record_client_commit();
+        }
+        self.ime_enabled_surface = Some(target_surface.clone());
+        self.last_sent_surrounding = Some(surrounding);
+        self.last_sent_cursor_rect = Some(caret);
+
+        // Required by text-input-v3 v2 so committed cursor_rectangle applies on the surface.
+        target_surface.commit();
+        let _ = self.conn.flush();
+    }
+
+    fn disable_ime(&mut self) {
+        if let Some(ts) = self.active_text_session_mut() {
+            let _ = ts.ime.on_disable();
+        }
+        self.last_sent_cursor_rect = None;
+        self.last_sent_surrounding = None;
+
+        if let Some(prev_surface) = self.ime_enabled_surface.take() {
+            if let Some(ti) = &self.text_input {
+                ti.disable();
+                ti.commit();
+                if let Some(ts) = self.active_text_session_mut() {
+                    ts.ime.record_client_commit();
+                }
+            }
+            prev_surface.commit();
+            let _ = self.conn.flush();
+        }
+    }
+
+    fn sync_ime_state(&mut self, change_cause: Option<ChangeCause>, force_surface_commit: bool) {
+        let Some(target) = self.active_text_target() else {
+            return;
+        };
+        let Some(target_surface) = self.surface_for_text_target(target) else {
+            return;
+        };
+        if self.ime_entered_surface.as_ref() != Some(&target_surface)
+            || self.ime_enabled_surface.as_ref() != Some(&target_surface)
+        {
+            return;
+        }
+        let Some(ti) = self.text_input.clone() else {
+            return;
+        };
+
+        let caret = self.current_caret_rect_fallback(target);
+        let surrounding = match self.active_text_session() {
+            Some(ts) if ts.ime.ime_enabled => ts.ime.surrounding_text_window(),
+            _ => return,
+        };
+
+        let surrounding_changed = self.last_sent_surrounding.as_ref() != Some(&surrounding);
+        let caret_changed = self.last_sent_cursor_rect != Some(caret);
+        if !surrounding_changed && !caret_changed && change_cause.is_none() {
+            return;
+        }
+
+        if surrounding_changed {
+            ti.set_surrounding_text(surrounding.0.clone(), surrounding.1, surrounding.2);
+            self.last_sent_surrounding = Some(surrounding);
+        }
+        if let Some(cause) = change_cause {
+            ti.set_text_change_cause(cause);
+        }
+        if caret_changed {
+            ti.set_cursor_rectangle(caret.x, caret.y, caret.w, caret.h);
+            self.last_sent_cursor_rect = Some(caret);
+        }
+        ti.commit();
+        if let Some(ts) = self.active_text_session_mut() {
+            ts.ime.record_client_commit();
+        }
+        if force_surface_commit {
+            target_surface.commit();
+            let _ = self.conn.flush();
+        }
+    }
+
+    fn on_caret_tick(&mut self) {
+        if let Some(ov) = &mut self.overlay
+            && let Some(ts) = &mut ov.editor.text_session
+        {
+            let vis = ts.caret_visible_now();
+            if vis != ts.last_caret_visible {
+                ts.last_caret_visible = vis;
+                if let Some(idx) = ov.selected_monitor_idx() {
+                    ov.mark_dirty(idx);
+                }
+            }
+        }
+        for pin in &mut self.pins {
+            if pin.annotating
+                && let Some(ts) = &mut pin.editor.text_session
+            {
+                let vis = ts.caret_visible_now();
+                if vis != ts.last_caret_visible {
+                    ts.last_caret_visible = vis;
+                    pin.mark_dirty();
+                }
+            }
+        }
+    }
+
+    fn redraw_active_text_surface_now(&mut self, target: ActiveTextTarget) {
+        match target {
+            ActiveTextTarget::Overlay(idx) => {
+                if let Some(ov) = &mut self.overlay
+                    && let Some(mon) = ov.monitors.get_mut(idx)
+                {
+                    mon.needs_redraw = true;
+                    if mon.configured && !mon.frame_pending {
+                        ov.draw_monitor(idx, &mut self.text_engine, &self.qh);
+                    }
+                }
+            }
+            ActiveTextTarget::Pin(pin_id) => {
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
+                    pin.mark_dirty();
+                    let can_draw = pin
+                        .surface
+                        .as_ref()
+                        .is_some_and(|s| s.configured && !s.frame_pending);
+                    if can_draw {
+                        pin.draw(&mut self.text_engine, &self.qh);
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Clipboard & File I/O ─────────────────────────────────────────────────
 
     fn write_clipboard(&mut self, content: ClipboardContent, serial: Option<u32>) {
         if let (Some(serial), Some(data_device)) = (serial, self.data_device.as_ref()) {
@@ -368,6 +726,8 @@ impl DaemonState {
             Err(err) => eprintln!("scene: failed to encode PNG for save-as: {err}"),
         }
     }
+
+    // ── Unified semantic action router ───────────────────────────────────────
 
     /// Unified semantic action router shared across tray, global shortcuts, CLI, overlay, and pins.
     pub fn dispatch_action(&mut self, action: Action, serial: Option<u32>) {
@@ -418,6 +778,11 @@ impl DaemonState {
                     eprintln!("scene: pin clipboard failed: {err}");
                 }
             }
+            Action::PinReopenLast => {
+                if let Err(err) = self.pin_from_source(PinSource::Last) {
+                    eprintln!("scene: reopen last failed: {err}");
+                }
+            }
             Action::PinsToggle => {
                 if self.pins_hidden {
                     self.show_all_pins();
@@ -437,17 +802,31 @@ impl DaemonState {
             Action::OverlayCopy => {
                 let selection = self
                     .overlay
-                    .as_ref()
+                    .as_mut()
                     .and_then(CaptureOverlay::extract_selection);
                 if let Some(sel) = selection {
-                    self.copy_image_to_clipboard(&sel.image, serial);
+                    let rendered = annotate::render_onto_rgba(
+                        &sel.image,
+                        sel.logical_rect.w as f32,
+                        sel.logical_rect.h as f32,
+                        &sel.doc,
+                        &mut self.text_engine,
+                    );
+                    self.copy_image_to_clipboard(&rendered, serial);
+                    self.push_history(
+                        HistoryKind::Capture,
+                        sel.label,
+                        sel.image,
+                        &sel.doc,
+                        (sel.logical_rect.w, sel.logical_rect.h),
+                    );
                     self.close_overlay();
                 }
             }
             Action::OverlayPin => {
                 let selection = self
                     .overlay
-                    .as_ref()
+                    .as_mut()
                     .and_then(CaptureOverlay::extract_selection);
                 if let Some(sel) = selection {
                     let scale = if sel.display.scale.is_finite() && sel.display.scale > 0.1 {
@@ -456,7 +835,9 @@ impl DaemonState {
                         None
                     };
                     match self.spawn_pin_exact(
+                        sel.label,
                         sel.image,
+                        sel.doc,
                         (sel.logical_rect.x - PIN_SHADOW_PAD) as f64,
                         (sel.logical_rect.y - PIN_SHADOW_PAD) as f64,
                         sel.logical_rect.w,
@@ -466,8 +847,6 @@ impl DaemonState {
                         scale,
                     ) {
                         Ok(pin_id) => {
-                            // Wait for the pin's first configure+commit before closing the overlay
-                            // so the transition is visually seamless with zero flicker or shift.
                             self.pending_close_overlay_on_pin = Some(pin_id);
                         }
                         Err(err) => {
@@ -478,24 +857,56 @@ impl DaemonState {
                 }
             }
             Action::OverlaySave => {
+                let explicit_path = self.overlay.as_ref().and_then(|ov| match &ov.delivery {
+                    CaptureDelivery::Save(p) => Some(p.clone()),
+                    _ => None,
+                });
                 let selection = self
                     .overlay
-                    .as_ref()
+                    .as_mut()
                     .and_then(CaptureOverlay::extract_selection);
                 if let Some(sel) = selection {
-                    if let Err(err) = self.save_image_silent(&sel.image, None) {
+                    let rendered = annotate::render_onto_rgba(
+                        &sel.image,
+                        sel.logical_rect.w as f32,
+                        sel.logical_rect.h as f32,
+                        &sel.doc,
+                        &mut self.text_engine,
+                    );
+                    if let Err(err) = self.save_image_silent(&rendered, explicit_path) {
                         eprintln!("scene: {err}");
                     }
+                    self.push_history(
+                        HistoryKind::Capture,
+                        sel.label,
+                        sel.image,
+                        &sel.doc,
+                        (sel.logical_rect.w, sel.logical_rect.h),
+                    );
                     self.close_overlay();
                 }
             }
             Action::OverlaySaveAs => {
                 let selection = self
                     .overlay
-                    .as_ref()
+                    .as_mut()
                     .and_then(CaptureOverlay::extract_selection);
                 if let Some(sel) = selection {
-                    self.save_image_as(&sel.image);
+                    let rendered = annotate::render_onto_rgba(
+                        &sel.image,
+                        sel.logical_rect.w as f32,
+                        sel.logical_rect.h as f32,
+                        &sel.doc,
+                        &mut self.text_engine,
+                    );
+                    self.save_image_as(&rendered);
+                    self.push_history(
+                        HistoryKind::Capture,
+                        sel.label,
+                        sel.image,
+                        &sel.doc,
+                        (sel.logical_rect.w, sel.logical_rect.h),
+                    );
                     self.close_overlay();
                 }
             }
@@ -540,24 +951,88 @@ impl DaemonState {
 
             // ── Pin actions ──────────────────────────────────────────────────
             Action::PinCopy => {
-                if let Some(img) = self.target_pin().map(PinWindow::export_image) {
-                    self.copy_image_to_clipboard(&img, serial);
+                if let Some(pin_id) = self.target_pin_id() {
+                    let committed =
+                        self.pins
+                            .iter_mut()
+                            .find(|p| p.id == pin_id)
+                            .is_some_and(|pin| {
+                                let c = pin.editor.commit_text_session();
+                                if c {
+                                    pin.mark_dirty();
+                                }
+                                c
+                            });
+                    if committed {
+                        self.disable_ime();
+                    }
+                    if let Some(idx) = self.pins.iter().position(|p| p.id == pin_id) {
+                        let img = self.pins[idx].export_image(&mut self.text_engine);
+                        self.copy_image_to_clipboard(&img, serial);
+                    }
                 }
             }
             Action::PinSave => {
-                if let Some(img) = self.target_pin().map(PinWindow::export_image)
-                    && let Err(err) = self.save_image_silent(&img, None)
-                {
-                    eprintln!("scene: {err}");
+                if let Some(pin_id) = self.target_pin_id() {
+                    let committed =
+                        self.pins
+                            .iter_mut()
+                            .find(|p| p.id == pin_id)
+                            .is_some_and(|pin| {
+                                let c = pin.editor.commit_text_session();
+                                if c {
+                                    pin.mark_dirty();
+                                }
+                                c
+                            });
+                    if committed {
+                        self.disable_ime();
+                    }
+                    if let Some(idx) = self.pins.iter().position(|p| p.id == pin_id) {
+                        let img = self.pins[idx].export_image(&mut self.text_engine);
+                        if let Err(err) = self.save_image_silent(&img, None) {
+                            eprintln!("scene: {err}");
+                        }
+                    }
                 }
             }
             Action::PinSaveAs => {
-                if let Some(img) = self.target_pin().map(PinWindow::export_image) {
-                    self.save_image_as(&img);
+                if let Some(pin_id) = self.target_pin_id() {
+                    let committed =
+                        self.pins
+                            .iter_mut()
+                            .find(|p| p.id == pin_id)
+                            .is_some_and(|pin| {
+                                let c = pin.editor.commit_text_session();
+                                if c {
+                                    pin.mark_dirty();
+                                }
+                                c
+                            });
+                    if committed {
+                        self.disable_ime();
+                    }
+                    if let Some(idx) = self.pins.iter().position(|p| p.id == pin_id) {
+                        let img = self.pins[idx].export_image(&mut self.text_engine);
+                        self.save_image_as(&img);
+                    }
+                }
+            }
+            Action::PinAnnotateToggle => {
+                if let Some(pin_id) = self.target_pin_id() {
+                    self.toggle_pin_annotate(pin_id);
                 }
             }
             Action::PinGhostToggle => {
                 if let Some(pin_id) = self.target_pin_id() {
+                    let is_ann = self
+                        .pins
+                        .iter()
+                        .find(|p| p.id == pin_id)
+                        .is_some_and(|p| p.annotating);
+                    if is_ann {
+                        self.exit_pin_annotate(pin_id);
+                    }
                     if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
                         let next = !pin.transform.ghost;
                         pin.set_ghost(next, &self.compositor_state);
@@ -566,10 +1041,11 @@ impl DaemonState {
                 }
             }
             Action::PinResetZoom => {
-                if let Some(pin_id) = self.target_pin_id()
-                    && let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id)
-                {
-                    pin.reset_zoom(&self.compositor_state);
+                if let Some(pin_id) = self.target_pin_id() {
+                    if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
+                        pin.reset_zoom(&self.compositor_state);
+                    }
+                    self.sync_pin_toolbar_if_active(pin_id);
                 }
             }
             Action::PinFlipH => {
@@ -580,10 +1056,18 @@ impl DaemonState {
                 }
             }
             Action::PinCollapseToggle => {
-                if let Some(pin_id) = self.target_pin_id()
-                    && let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id)
-                {
-                    pin.toggle_collapse(&self.compositor_state);
+                if let Some(pin_id) = self.target_pin_id() {
+                    let is_ann = self
+                        .pins
+                        .iter()
+                        .find(|p| p.id == pin_id)
+                        .is_some_and(|p| p.annotating);
+                    if is_ann {
+                        self.exit_pin_annotate(pin_id);
+                    }
+                    if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
+                        pin.toggle_collapse(&self.compositor_state);
+                    }
                 }
             }
             Action::PinClose => {
@@ -592,8 +1076,231 @@ impl DaemonState {
                 }
             }
 
+            // ── Shared Annotate actions ──────────────────────────────────────
+            Action::AnnotateToolSelect => self.dispatch_annotate_tool(AnnotationTool::Select),
+            Action::AnnotateToolRect => self.dispatch_annotate_tool(AnnotationTool::Rect),
+            Action::AnnotateToolEllipse => self.dispatch_annotate_tool(AnnotationTool::Ellipse),
+            Action::AnnotateToolArrow => self.dispatch_annotate_tool(AnnotationTool::Arrow),
+            Action::AnnotateToolPen => self.dispatch_annotate_tool(AnnotationTool::Freehand),
+            Action::AnnotateToolHighlighter => {
+                self.dispatch_annotate_tool(AnnotationTool::Highlighter)
+            }
+            Action::AnnotateToolStep => self.dispatch_annotate_tool(AnnotationTool::StepBadge),
+            Action::AnnotateToolMosaic => self.dispatch_annotate_tool(AnnotationTool::Mosaic),
+            Action::AnnotateToolLoupe => self.dispatch_annotate_tool(AnnotationTool::Loupe),
+            Action::AnnotateToolText => self.dispatch_annotate_tool(AnnotationTool::Text),
+            Action::AnnotateUndo => self.dispatch_annotate_undo(),
+            Action::AnnotateRedo => self.dispatch_annotate_redo(),
+            Action::AnnotateDelete => self.dispatch_annotate_delete(),
+
             // Reserved for M3 scrolling capture.
             Action::ScrollFinish | Action::ScrollCancel => {}
+        }
+    }
+
+    fn dispatch_annotate_tool(&mut self, tool: AnnotationTool) {
+        if let Some(ov) = &mut self.overlay {
+            if ov.select_tool(tool) {
+                self.disable_ime();
+            }
+            return;
+        }
+        if let Some(pin_id) = self.annotating_pin_id() {
+            let mut ended = false;
+            if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
+                ended = pin.editor.select_tool(tool, false);
+                pin.mark_dirty();
+            }
+            if ended {
+                self.disable_ime();
+            }
+            self.sync_pin_toolbar_if_active(pin_id);
+        }
+    }
+
+    fn dispatch_annotate_undo(&mut self) {
+        if let Some(ov) = &mut self.overlay {
+            let ended = ov.editor.commit_text_session();
+            if ov.editor.undo()
+                && let Some(idx) = ov.selected_monitor_idx()
+            {
+                ov.mark_dirty(idx);
+            }
+            if ended {
+                self.disable_ime();
+            }
+            return;
+        }
+        if let Some(pin_id) = self.annotating_pin_id() {
+            let mut ended = false;
+            if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
+                ended = pin.editor.commit_text_session();
+                if pin.editor.undo() {
+                    pin.mark_dirty();
+                }
+            }
+            if ended {
+                self.disable_ime();
+            }
+            self.sync_pin_toolbar_if_active(pin_id);
+        }
+    }
+
+    fn dispatch_annotate_redo(&mut self) {
+        if let Some(ov) = &mut self.overlay {
+            let ended = ov.editor.commit_text_session();
+            if ov.editor.redo()
+                && let Some(idx) = ov.selected_monitor_idx()
+            {
+                ov.mark_dirty(idx);
+            }
+            if ended {
+                self.disable_ime();
+            }
+            return;
+        }
+        if let Some(pin_id) = self.annotating_pin_id() {
+            let mut ended = false;
+            if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
+                ended = pin.editor.commit_text_session();
+                if pin.editor.redo() {
+                    pin.mark_dirty();
+                }
+            }
+            if ended {
+                self.disable_ime();
+            }
+            self.sync_pin_toolbar_if_active(pin_id);
+        }
+    }
+
+    fn dispatch_annotate_delete(&mut self) {
+        if let Some(ov) = &mut self.overlay {
+            if ov.editor.delete_selected()
+                && let Some(idx) = ov.selected_monitor_idx()
+            {
+                ov.mark_dirty(idx);
+            }
+            return;
+        }
+        if let Some(pin_id) = self.annotating_pin_id() {
+            if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id)
+                && pin.editor.delete_selected()
+            {
+                pin.mark_dirty();
+            }
+            self.sync_pin_toolbar_if_active(pin_id);
+        }
+    }
+
+    fn annotating_pin_id(&self) -> Option<u64> {
+        self.pins.iter().find(|p| p.annotating).map(|p| p.id)
+    }
+
+    fn toggle_pin_annotate(&mut self, pin_id: u64) {
+        let already = self
+            .pins
+            .iter()
+            .find(|p| p.id == pin_id)
+            .is_some_and(|p| p.annotating);
+        if already {
+            self.exit_pin_annotate(pin_id);
+        } else {
+            self.enter_pin_annotate(pin_id);
+        }
+    }
+
+    fn enter_pin_annotate(&mut self, pin_id: u64) {
+        self.close_context_menu();
+        if let Some(prev_id) = self.annotating_pin_id() {
+            if prev_id == pin_id {
+                return;
+            }
+            self.exit_pin_annotate(prev_id);
+        }
+
+        let Some(pin_idx) = self.pins.iter().position(|p| p.id == pin_id) else {
+            return;
+        };
+        {
+            let pin = &mut self.pins[pin_idx];
+            if pin.transform.ghost {
+                pin.set_ghost(false, &self.compositor_state);
+            }
+            if pin.transform.collapsed {
+                pin.toggle_collapse(&self.compositor_state);
+            }
+            pin.stop_drag();
+            pin.annotating = true;
+            if pin.editor.active_tool.is_none() {
+                pin.editor.active_tool = Some(AnnotationTool::Arrow);
+            }
+            pin.mark_dirty();
+        }
+        self.focused_pin_id = Some(pin_id);
+
+        let mon_bounds = self.monitor_for_output(self.pins[pin_idx].output.as_ref());
+        let tb_id = self.next_toolbar_id;
+        self.next_toolbar_id += 1;
+        let viewporter = self.viewporter_proxy().cloned();
+        let frac_mgr = self.fractional_scale_proxy().cloned();
+        match PinToolbarSurface::open_for_pin(
+            tb_id,
+            &self.pins[pin_idx],
+            mon_bounds,
+            &self.compositor_state,
+            &self.layer_shell,
+            &self.shm,
+            viewporter.as_ref(),
+            frac_mgr.as_ref(),
+            &self.qh,
+        ) {
+            Ok(tb) => {
+                self.pin_toolbar = Some(tb);
+                let _ = self.conn.flush();
+            }
+            Err(err) => eprintln!("scene: failed to open pin annotation toolbar: {err}"),
+        }
+        self.sync_tray();
+    }
+
+    fn exit_pin_annotate(&mut self, pin_id: u64) {
+        let mut ended_text = false;
+        if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
+            ended_text = pin.editor.commit_text_session();
+            pin.annotating = false;
+            pin.editor.draft = None;
+            pin.editor.selected_item = None;
+            pin.mark_dirty();
+        }
+        if ended_text {
+            self.disable_ime();
+        }
+        if self
+            .pin_toolbar
+            .as_ref()
+            .is_some_and(|tb| tb.pin_id == pin_id)
+        {
+            self.close_pin_toolbar();
+        }
+    }
+
+    fn sync_pin_toolbar_if_active(&mut self, pin_id: u64) {
+        if !self
+            .pin_toolbar
+            .as_ref()
+            .is_some_and(|tb| tb.pin_id == pin_id)
+        {
+            return;
+        }
+        let Some(pin_idx) = self.pins.iter().position(|p| p.id == pin_id) else {
+            self.close_pin_toolbar();
+            return;
+        };
+        let mon_bounds = self.monitor_for_output(self.pins[pin_idx].output.as_ref());
+        if let Some(tb) = &mut self.pin_toolbar {
+            tb.sync_geometry(&self.pins[pin_idx], mon_bounds);
+            let _ = self.conn.flush();
         }
     }
 
@@ -603,10 +1310,7 @@ impl DaemonState {
             .or_else(|| self.pins.last().map(|p| p.id))
     }
 
-    fn target_pin(&self) -> Option<&PinWindow> {
-        let id = self.target_pin_id()?;
-        self.pins.iter().find(|p| p.id == id)
-    }
+    // ── Capture & Standalone Annotate workflows ──────────────────────────────
 
     fn start_capture(
         &mut self,
@@ -639,6 +1343,9 @@ impl DaemonState {
         serial: Option<u32>,
     ) -> Result<serde_json::Value, String> {
         self.close_context_menu();
+        if let Some(ann_id) = self.annotating_pin_id() {
+            self.exit_pin_annotate(ann_id);
+        }
         self.close_overlay();
 
         let captures = self
@@ -649,7 +1356,6 @@ impl DaemonState {
         let window_rects: Vec<ScreenRect> =
             visible_windows.iter().filter_map(|w| w.bounds).collect();
 
-        // Direct non-interactive delivery for Screen and Window modes.
         if cmd.delivery != CaptureDelivery::Interactive && cmd.mode != CaptureMode::Region {
             return match cmd.mode {
                 CaptureMode::Screen => {
@@ -692,7 +1398,6 @@ impl DaemonState {
                             serial,
                         );
                     }
-                    // Fallback to primary screen if no visible window bounds were reported.
                     let cap = captures
                         .iter()
                         .find(|c| c.display.primary)
@@ -707,7 +1412,6 @@ impl DaemonState {
             };
         }
 
-        // Interactive overlay (or Region mode with custom delivery like --pin / --copy / --save).
         let session_id = self.next_overlay_session_id;
         self.next_overlay_session_id += 1;
 
@@ -744,6 +1448,7 @@ impl DaemonState {
                 cap.display,
                 output,
                 img,
+                false,
                 &self.compositor_state,
                 &self.layer_shell,
                 &self.shm,
@@ -765,6 +1470,129 @@ impl DaemonState {
         Ok(json!({ "overlay_active": true }))
     }
 
+    fn start_annotate(
+        &mut self,
+        source: AnnotateSource,
+        delivery: CaptureDelivery,
+    ) -> Result<serde_json::Value, String> {
+        self.close_context_menu();
+        if let Some(ann_id) = self.annotating_pin_id() {
+            self.exit_pin_annotate(ann_id);
+        }
+        self.close_overlay();
+
+        let (image, initial_doc, preferred_logical, label) = match source {
+            AnnotateSource::File(path) => {
+                let bytes = fs::read(&path)
+                    .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+                let img = RgbaImage::decode_png(&bytes)
+                    .map_err(|e| format!("failed to decode PNG {}: {e}", path.display()))?;
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image.png");
+                (img, AnnotationDoc::new(), None, format!("Annotate {name}"))
+            }
+            AnnotateSource::PngBase64(b64) => {
+                let bytes =
+                    base64_decode(&b64).map_err(|e| format!("invalid base64 PNG payload: {e}"))?;
+                let img = RgbaImage::decode_png(&bytes)
+                    .map_err(|e| format!("failed to decode piped PNG: {e}"))?;
+                (img, AnnotationDoc::new(), None, "Annotate stdin".to_owned())
+            }
+            AnnotateSource::History(id) => {
+                let entry = self
+                    .history
+                    .get(id)
+                    .ok_or_else(|| format!("history entry #{id} not found"))?;
+                let doc = entry
+                    .annotations_json
+                    .as_deref()
+                    .and_then(|s| AnnotationDoc::from_json(s).ok())
+                    .unwrap_or_default();
+                let logical = self.history_logical_sizes.get(&id).copied();
+                (entry.image.clone(), doc, logical, entry.label.clone())
+            }
+        };
+
+        let monitors = self.collect_monitors();
+        let (output, mon_rect, mon_scale) = monitors
+            .first()
+            .map(|(o, r, s)| (Some(o.clone()), *r, *s))
+            .unwrap_or((None, MonitorRect::new(0, 0, 1920, 1080), Some(1.0)));
+
+        let mon_w = mon_rect.width.max(320) as u32;
+        let mon_h = mon_rect.height.max(240) as u32;
+        let max_w = ((mon_w as f32) * 0.84).max(240.0);
+        let max_h = (((mon_h as f32) - 140.0).max(180.0) * 0.88).max(180.0);
+
+        let (disp_w, disp_h) = if let Some((lw, lh)) = preferred_logical
+            && !initial_doc.is_empty()
+            && (lw as f32) <= max_w
+            && (lh as f32) <= max_h
+        {
+            (lw.max(1), lh.max(1))
+        } else {
+            let base_w = preferred_logical.map_or(image.width, |(w, _)| w).max(1) as f32;
+            let base_h = preferred_logical.map_or(image.height, |(_, h)| h).max(1) as f32;
+            let fit = (max_w / base_w).min(max_h / base_h).min(1.0);
+            (
+                (base_w * fit).round().max(1.0) as u32,
+                (base_h * fit).round().max(1.0) as u32,
+            )
+        };
+
+        let cx = ((mon_w as i32 - disp_w as i32) / 2).max(16);
+        let cy = (((mon_h as i32 - 96) - disp_h as i32) / 2).max(36);
+        let canvas_rect = RectI::new(cx, cy, disp_w, disp_h);
+
+        let eff_scale = mon_scale.unwrap_or(1.0);
+        let display = DisplayInfo {
+            index: 0,
+            rect: ScreenRect {
+                x: mon_rect.x,
+                y: mon_rect.y,
+                width: mon_w,
+                height: mon_h,
+            },
+            pixel_width: ((mon_w as f64) * eff_scale).round().max(1.0) as u32,
+            pixel_height: ((mon_h as f64) * eff_scale).round().max(1.0) as u32,
+            scale: eff_scale,
+            primary: true,
+        };
+
+        let session_id = self.next_overlay_session_id;
+        self.next_overlay_session_id += 1;
+
+        let viewporter = self.viewporter_proxy().cloned();
+        let frac_mgr = self.fractional_scale_proxy().cloned();
+        let mon = OverlayMonitor::new(
+            session_id,
+            0,
+            display,
+            output,
+            image,
+            true,
+            &self.compositor_state,
+            &self.layer_shell,
+            &self.shm,
+            viewporter.as_ref(),
+            frac_mgr.as_ref(),
+            &self.qh,
+        )?;
+
+        self.overlay = Some(CaptureOverlay::new_standalone(
+            session_id,
+            delivery,
+            mon,
+            canvas_rect,
+            initial_doc,
+            label,
+        ));
+        let _ = self.conn.flush();
+        Ok(json!({ "overlay_active": true, "mode": "annotate" }))
+    }
+
     fn deliver_direct(
         &mut self,
         image: RgbaImage,
@@ -774,10 +1602,20 @@ impl DaemonState {
         delivery: CaptureDelivery,
         serial: Option<u32>,
     ) -> Result<serde_json::Value, String> {
+        let label = format!("Capture {}×{}", image.width, image.height);
+        let empty_doc = AnnotationDoc::new();
         match delivery {
             CaptureDelivery::Copy => {
                 self.copy_image_to_clipboard(&image, serial);
-                Ok(json!({ "delivered": "copy", "width": image.width, "height": image.height }))
+                let (w, h) = (image.width, image.height);
+                self.push_history(
+                    HistoryKind::Capture,
+                    label,
+                    image,
+                    &empty_doc,
+                    (logical_rect.w, logical_rect.h),
+                );
+                Ok(json!({ "delivered": "copy", "width": w, "height": h }))
             }
             CaptureDelivery::Pin => {
                 let scale = if display.scale.is_finite() && display.scale > 0.1 {
@@ -786,7 +1624,9 @@ impl DaemonState {
                     None
                 };
                 let pin_id = self.spawn_pin_exact(
+                    label,
                     image,
+                    empty_doc,
                     (logical_rect.x - PIN_SHADOW_PAD) as f64,
                     (logical_rect.y - PIN_SHADOW_PAD) as f64,
                     logical_rect.w,
@@ -799,6 +1639,13 @@ impl DaemonState {
             }
             CaptureDelivery::Save(path) => {
                 let saved = self.save_image_silent(&image, Some(path))?;
+                self.push_history(
+                    HistoryKind::Capture,
+                    label,
+                    image,
+                    &empty_doc,
+                    (logical_rect.w, logical_rect.h),
+                );
                 Ok(json!({ "delivered": "save", "path": saved }))
             }
             CaptureDelivery::Interactive => Ok(json!({ "ok": true })),
@@ -819,20 +1666,36 @@ impl DaemonState {
             CaptureDelivery::Save(path) => {
                 let selection = self
                     .overlay
-                    .as_ref()
+                    .as_mut()
                     .and_then(CaptureOverlay::extract_selection);
                 if let Some(sel) = selection {
-                    if let Err(err) = self.save_image_silent(&sel.image, Some(path)) {
+                    let rendered = annotate::render_onto_rgba(
+                        &sel.image,
+                        sel.logical_rect.w as f32,
+                        sel.logical_rect.h as f32,
+                        &sel.doc,
+                        &mut self.text_engine,
+                    );
+                    if let Err(err) = self.save_image_silent(&rendered, Some(path)) {
                         eprintln!("scene: {err}");
                     }
+                    self.push_history(
+                        HistoryKind::Capture,
+                        sel.label,
+                        sel.image,
+                        &sel.doc,
+                        (sel.logical_rect.w, sel.logical_rect.h),
+                    );
                     self.close_overlay();
                 }
             }
         }
     }
 
+    // ── Pin creation & management ────────────────────────────────────────────
+
     fn pin_from_source(&mut self, source: PinSource) -> Result<u64, String> {
-        let (image, logical_size) = match source {
+        let (label, image, logical_size, initial_doc) = match source {
             PinSource::Clipboard => {
                 let content = clipboard::read_external_or_local(Some(&self.clipboard))
                     .map_err(|e| format!("failed to read clipboard: {e}"))?
@@ -842,13 +1705,23 @@ impl DaemonState {
                         let img = RgbaImage::decode_png(&bytes)
                             .map_err(|e| format!("failed to decode clipboard PNG: {e}"))?;
                         let dims = (img.width, img.height);
-                        (img, dims)
+                        (
+                            format!("Clipboard {}×{}", img.width, img.height),
+                            img,
+                            dims,
+                            AnnotationDoc::new(),
+                        )
                     }
                     ClipboardContent::Text(text) => {
                         let (w, h, pixels) = self.text_engine.render_text_pin_card(&text, 520);
                         let img = RgbaImage::new(w, h, pixels)
                             .map_err(|e| format!("failed to build text card image: {e}"))?;
-                        (img, (w, h))
+                        (
+                            "Clipboard text".to_owned(),
+                            img,
+                            (w, h),
+                            AnnotationDoc::new(),
+                        )
                     }
                 }
             }
@@ -858,13 +1731,51 @@ impl DaemonState {
                 let img = RgbaImage::decode_png(&bytes)
                     .map_err(|e| format!("failed to decode PNG {}: {e}", path.display()))?;
                 let dims = (img.width, img.height);
-                (img, dims)
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image.png");
+                (name.to_owned(), img, dims, AnnotationDoc::new())
             }
             PinSource::Text(text) => {
                 let (w, h, pixels) = self.text_engine.render_text_pin_card(&text, 520);
                 let img = RgbaImage::new(w, h, pixels)
                     .map_err(|e| format!("failed to build text card image: {e}"))?;
-                (img, (w, h))
+                ("Text pin".to_owned(), img, (w, h), AnnotationDoc::new())
+            }
+            PinSource::Last => {
+                let entry = self
+                    .history
+                    .latest()
+                    .ok_or_else(|| "history is empty".to_owned())?;
+                let doc = entry
+                    .annotations_json
+                    .as_deref()
+                    .and_then(|s| AnnotationDoc::from_json(s).ok())
+                    .unwrap_or_default();
+                let dims = self
+                    .history_logical_sizes
+                    .get(&entry.id)
+                    .copied()
+                    .unwrap_or((entry.image.width, entry.image.height));
+                (entry.label.clone(), entry.image.clone(), dims, doc)
+            }
+            PinSource::History(id) => {
+                let entry = self
+                    .history
+                    .get(id)
+                    .ok_or_else(|| format!("history entry #{id} not found"))?;
+                let doc = entry
+                    .annotations_json
+                    .as_deref()
+                    .and_then(|s| AnnotationDoc::from_json(s).ok())
+                    .unwrap_or_default();
+                let dims = self
+                    .history_logical_sizes
+                    .get(&id)
+                    .copied()
+                    .unwrap_or((entry.image.width, entry.image.height));
+                (entry.label.clone(), entry.image.clone(), dims, doc)
             }
         };
 
@@ -874,7 +1785,6 @@ impl DaemonState {
             .map(|(o, r, s)| (Some(o.clone()), *r, *s))
             .unwrap_or((None, MonitorRect::new(0, 0, 1920, 1080), None));
 
-        // Fit large external images cleanly inside 75% of monitor bounds while keeping lossless pixels.
         let max_w = (mon_rect.width as f32 * 0.75).max(160.0);
         let max_h = (mon_rect.height as f32 * 0.75).max(120.0);
         let fit_zoom = (max_w / logical_size.0.max(1) as f32)
@@ -889,7 +1799,9 @@ impl DaemonState {
         let y = ((mon_rect.height - disp_h) / 2 + cascade).max(20) - PIN_SHADOW_PAD;
 
         self.spawn_pin_exact(
+            label,
             image,
+            initial_doc,
             x as f64,
             y as f64,
             logical_size.0,
@@ -903,7 +1815,9 @@ impl DaemonState {
     #[allow(clippy::too_many_arguments)]
     fn spawn_pin_exact(
         &mut self,
+        label: String,
         image: RgbaImage,
+        initial_doc: AnnotationDoc,
         margin_x: f64,
         margin_y: f64,
         base_w: u32,
@@ -922,7 +1836,9 @@ impl DaemonState {
         let frac_mgr = self.fractional_scale_proxy().cloned();
         let pin = PinWindow::new(
             pin_id,
+            label,
             image,
+            initial_doc,
             margin_x,
             margin_y,
             base_w,
@@ -952,9 +1868,25 @@ impl DaemonState {
         {
             self.close_context_menu();
         }
+        if self
+            .pin_toolbar
+            .as_ref()
+            .is_some_and(|tb| tb.pin_id == pin_id)
+        {
+            self.exit_pin_annotate(pin_id);
+        }
         if let Some(idx) = self.pins.iter().position(|p| p.id == pin_id) {
             let mut pin = self.pins.remove(idx);
+            let _ = pin.editor.commit_text_session();
+            let logical = (pin.transform.base_w, pin.transform.base_h);
             pin.destroy();
+            self.push_history(
+                HistoryKind::ClosedPin,
+                pin.label,
+                pin.image,
+                &pin.editor.doc,
+                logical,
+            );
         }
         if self.focused_pin_id == Some(pin_id) {
             self.focused_pin_id = self.pins.last().map(|p| p.id);
@@ -968,6 +1900,9 @@ impl DaemonState {
 
     fn hide_all_pins(&mut self) {
         self.close_context_menu();
+        if let Some(ann_id) = self.annotating_pin_id() {
+            self.exit_pin_annotate(ann_id);
+        }
         self.pins_hidden = true;
         for pin in &mut self.pins {
             pin.visible = false;
@@ -1014,10 +1949,22 @@ impl DaemonState {
 
     fn clear_all_pins(&mut self) {
         self.close_context_menu();
-        for pin in &mut self.pins {
-            pin.destroy();
+        if let Some(ann_id) = self.annotating_pin_id() {
+            self.exit_pin_annotate(ann_id);
         }
-        self.pins.clear();
+        let drained: Vec<PinWindow> = std::mem::take(&mut self.pins);
+        for mut pin in drained {
+            let _ = pin.editor.commit_text_session();
+            let logical = (pin.transform.base_w, pin.transform.base_h);
+            pin.destroy();
+            self.push_history(
+                HistoryKind::ClosedPin,
+                pin.label,
+                pin.image,
+                &pin.editor.doc,
+                logical,
+            );
+        }
         self.pins_hidden = false;
         self.focused_pin_id = None;
         self.active_pin_target = None;
@@ -1060,6 +2007,13 @@ impl DaemonState {
                 Ok(pin_id) => RpcResult::ok(json!({ "pin_id": pin_id })),
                 Err(msg) => RpcResult::err(ERR_INTERNAL_ERROR, msg),
             },
+            DaemonRequest::Annotate { source, delivery } => {
+                match self.start_annotate(source, delivery) {
+                    Ok(v) => RpcResult::ok(v),
+                    Err(msg) => RpcResult::err(ERR_INTERNAL_ERROR, msg),
+                }
+            }
+            DaemonRequest::HistoryList => RpcResult::ok(self.history.list_summaries()),
             DaemonRequest::PinsList => {
                 let list: Vec<PinSummary> = self.pins.iter().map(PinWindow::summary).collect();
                 RpcResult::ok(list)
@@ -1233,6 +2187,9 @@ impl DaemonState {
     }
 
     fn redraw_dirty_surfaces(&mut self) {
+        let mut drew_active_text = false;
+        let active_text = self.active_text_target();
+
         if let Some(ov) = &mut self.overlay {
             for idx in 0..ov.monitors.len() {
                 if ov.monitors[idx].configured
@@ -1240,6 +2197,9 @@ impl DaemonState {
                     && !ov.monitors[idx].frame_pending
                 {
                     ov.draw_monitor(idx, &mut self.text_engine, &self.qh);
+                    if active_text == Some(ActiveTextTarget::Overlay(idx)) {
+                        drew_active_text = true;
+                    }
                 }
             }
         }
@@ -1251,7 +2211,20 @@ impl DaemonState {
                 .is_some_and(|s| s.configured && s.needs_redraw && !s.frame_pending);
             if should_draw {
                 pin.draw(&mut self.text_engine, &self.qh);
+                if active_text == Some(ActiveTextTarget::Pin(pin.id)) {
+                    drew_active_text = true;
+                }
             }
+        }
+
+        if let Some(tb) = &mut self.pin_toolbar
+            && tb.configured
+            && tb.needs_redraw
+            && !tb.frame_pending
+            && let Some(pin) = self.pins.iter().find(|p| p.id == tb.pin_id)
+        {
+            let tb_state = pin.editor.toolbar_state();
+            tb.draw(tb_state, &mut self.text_engine, &self.qh);
         }
 
         if let Some(menu) = &mut self.context_menu
@@ -1260,6 +2233,10 @@ impl DaemonState {
             && !menu.frame_pending
         {
             menu.draw(&mut self.text_engine, &self.qh);
+        }
+
+        if drew_active_text {
+            self.sync_ime_state(None, true);
         }
     }
 
@@ -1272,18 +2249,53 @@ impl DaemonState {
             return;
         }
 
-        // 2. Active capture overlay handles all keyboard input exclusively.
+        // 2. Active capture overlay / standalone annotate window handles keyboard input.
         if self.overlay.is_some() {
-            // Standalone Shift press toggles HEX/RGB readout on the magnifier card.
-            if matches!(event.keysym, Keysym::Shift_L | Keysym::Shift_R) {
+            let text_editing = self
+                .overlay
+                .as_ref()
+                .is_some_and(|ov| ov.editor.is_text_editing());
+            if text_editing {
+                let outcome = self.overlay.as_mut().map_or(TextKeyOutcome::Ignored, |ov| {
+                    ov.editor.handle_text_key(event, &self.modifiers)
+                });
+                match outcome {
+                    TextKeyOutcome::Edited => {
+                        if let Some(idx) =
+                            self.overlay.as_ref().and_then(|o| o.selected_monitor_idx())
+                        {
+                            self.redraw_active_text_surface_now(ActiveTextTarget::Overlay(idx));
+                            self.sync_ime_state(Some(ChangeCause::Other), true);
+                        }
+                    }
+                    TextKeyOutcome::Committed | TextKeyOutcome::Cancelled => {
+                        self.disable_ime();
+                        if let Some(ov) = &mut self.overlay {
+                            ov.mark_all_dirty();
+                        }
+                    }
+                    TextKeyOutcome::Ignored => {}
+                }
+                return;
+            }
+
+            let standalone = self.overlay.as_ref().is_some_and(|ov| ov.standalone);
+            let in_selected = self
+                .overlay
+                .as_ref()
+                .is_some_and(|ov| ov.selected_monitor_idx().is_some());
+
+            // Standalone Shift press toggles HEX/RGB readout on the magnifier card (capture mode).
+            if !standalone && matches!(event.keysym, Keysym::Shift_L | Keysym::Shift_R) {
                 if let Some(ov) = &mut self.overlay {
                     ov.toggle_color_format();
                 }
                 return;
             }
 
-            // Shift + Arrow keys resize selection by 1px.
-            if self.modifiers.shift
+            // Shift + Arrow keys resize selection by 1px in capture mode.
+            if !standalone
+                && self.modifiers.shift
                 && !self.modifiers.ctrl
                 && !self.modifiers.alt
                 && !self.modifiers.logo
@@ -1303,30 +2315,79 @@ impl DaemonState {
                 }
             }
 
-            if let Some(stroke) = key_event_to_stroke(event, &self.modifiers)
-                && let Some(action) = self.keymap.resolve(ActionScope::Overlay, &stroke, false)
-            {
-                // If user pressed Return/Copy while a non-interactive delivery (like --pin) is active,
-                // honor the requested delivery for Return, and explicit action for others.
-                if action == Action::OverlayCopy
-                    && matches!(event.keysym, Keysym::Return | Keysym::KP_Enter)
+            if let Some(stroke) = key_event_to_stroke(event, &self.modifiers) {
+                if in_selected
+                    && let Some(action) = self.keymap.resolve(ActionScope::Annotate, &stroke, false)
                 {
-                    self.deliver_overlay_selection(Some(serial));
-                } else {
                     self.dispatch_action(action, Some(serial));
+                    return;
+                }
+                if let Some(action) = self.keymap.resolve(ActionScope::Overlay, &stroke, false) {
+                    if action == Action::OverlayCopy
+                        && matches!(event.keysym, Keysym::Return | Keysym::KP_Enter)
+                    {
+                        self.deliver_overlay_selection(Some(serial));
+                    } else {
+                        self.dispatch_action(action, Some(serial));
+                    }
                 }
             }
             return;
         }
 
-        // 3. Focused pin window routes shortcuts through Keymap (ActionScope::Pin).
-        if let Some(pin_id) = self.focused_pin_id
-            && let Some(stroke) = key_event_to_stroke(event, &self.modifiers)
-            && let Some(action) = self.keymap.resolve(ActionScope::Pin, &stroke, false)
-        {
-            self.active_pin_target = Some(pin_id);
-            self.dispatch_action(action, Some(serial));
-            self.active_pin_target = None;
+        // 3. Focused pin window routes IME text editing, Annotate tools, and Pin shortcuts.
+        if let Some(pin_id) = self.focused_pin_id {
+            let (annotating, text_editing) = self
+                .pins
+                .iter()
+                .find(|p| p.id == pin_id)
+                .map_or((false, false), |p| {
+                    (p.annotating, p.editor.is_text_editing())
+                });
+
+            if annotating && text_editing {
+                let outcome = self
+                    .pins
+                    .iter_mut()
+                    .find(|p| p.id == pin_id)
+                    .map_or(TextKeyOutcome::Ignored, |p| {
+                        p.editor.handle_text_key(event, &self.modifiers)
+                    });
+                match outcome {
+                    TextKeyOutcome::Edited => {
+                        self.redraw_active_text_surface_now(ActiveTextTarget::Pin(pin_id));
+                        self.sync_ime_state(Some(ChangeCause::Other), true);
+                    }
+                    TextKeyOutcome::Committed | TextKeyOutcome::Cancelled => {
+                        self.disable_ime();
+                        if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
+                            pin.mark_dirty();
+                        }
+                        self.sync_pin_toolbar_if_active(pin_id);
+                    }
+                    TextKeyOutcome::Ignored => {}
+                }
+                return;
+            }
+
+            if let Some(stroke) = key_event_to_stroke(event, &self.modifiers) {
+                if annotating {
+                    if event.keysym == Keysym::Escape {
+                        self.exit_pin_annotate(pin_id);
+                        return;
+                    }
+                    if let Some(action) = self.keymap.resolve(ActionScope::Annotate, &stroke, false)
+                    {
+                        self.dispatch_action(action, Some(serial));
+                        return;
+                    }
+                }
+                if let Some(action) = self.keymap.resolve(ActionScope::Pin, &stroke, false) {
+                    self.active_pin_target = Some(pin_id);
+                    self.dispatch_action(action, Some(serial));
+                    self.active_pin_target = None;
+                }
+            }
         }
     }
 }
@@ -1357,6 +2418,13 @@ impl CompositorHandler for DaemonState {
                 surf.needs_redraw = true;
                 return;
             }
+        }
+        if let Some(tb) = &mut self.pin_toolbar
+            && tb.wl_surface() == surface
+        {
+            tb.integer_scale = scale;
+            tb.needs_redraw = true;
+            return;
         }
         if let Some(menu) = &mut self.context_menu
             && menu.wl_surface() == surface
@@ -1401,6 +2469,19 @@ impl CompositorHandler for DaemonState {
                 }
                 return;
             }
+        }
+        if let Some(tb) = &mut self.pin_toolbar
+            && tb.wl_surface() == surface
+        {
+            tb.frame_pending = false;
+            if tb.configured
+                && tb.needs_redraw
+                && let Some(pin) = self.pins.iter().find(|p| p.id == tb.pin_id)
+            {
+                let st = pin.editor.toolbar_state();
+                tb.draw(st, &mut self.text_engine, &self.qh);
+            }
+            return;
         }
         if let Some(menu) = &mut self.context_menu
             && menu.wl_surface() == surface
@@ -1484,6 +2565,18 @@ impl LayerShellHandler for DaemonState {
             return;
         }
         if self
+            .pin_toolbar
+            .as_ref()
+            .is_some_and(|tb| tb.wl_surface() == surface)
+        {
+            if let Some(pin_id) = self.pin_toolbar.as_ref().map(|tb| tb.pin_id) {
+                self.exit_pin_annotate(pin_id);
+            } else {
+                self.close_pin_toolbar();
+            }
+            return;
+        }
+        if self
             .context_menu
             .as_ref()
             .is_some_and(|m| m.wl_surface() == surface)
@@ -1528,7 +2621,22 @@ impl LayerShellHandler for DaemonState {
             return;
         }
 
-        // 2. Context menu configure.
+        // 2. Pin floating annotation toolbar configure.
+        if let Some(tb) = &mut self.pin_toolbar
+            && tb.wl_surface() == surface
+        {
+            tb.configured = true;
+            tb.needs_redraw = true;
+            if !tb.frame_pending
+                && let Some(pin) = self.pins.iter().find(|p| p.id == tb.pin_id)
+            {
+                let st = pin.editor.toolbar_state();
+                tb.draw(st, &mut self.text_engine, &self.qh);
+            }
+            return;
+        }
+
+        // 3. Context menu configure.
         if let Some(menu) = &mut self.context_menu
             && menu.wl_surface() == surface
         {
@@ -1540,7 +2648,7 @@ impl LayerShellHandler for DaemonState {
             return;
         }
 
-        // 3. Pin window configure.
+        // 4. Pin window configure.
         let mut handoff_done = false;
         for pin in &mut self.pins {
             if pin.matches_surface(surface) {
@@ -1576,6 +2684,11 @@ impl SeatHandler for DaemonState {
     fn new_seat(&mut self, _conn: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
         if self.data_device.is_none() {
             self.data_device = Some(self.data_device_mgr.get_data_device(qh, &seat));
+        }
+        if self.text_input.is_none()
+            && let Some(mgr) = self.text_input_mgr.as_ref().and_then(|g| g.get().ok())
+        {
+            self.text_input = Some(mgr.get_text_input(&seat, qh, ()));
         }
     }
 
@@ -1619,6 +2732,12 @@ impl SeatHandler for DaemonState {
                 }
                 Err(err) => eprintln!("scene: failed to create wl_pointer: {err}"),
             }
+        }
+
+        if self.text_input.is_none()
+            && let Some(mgr) = self.text_input_mgr.as_ref().and_then(|g| g.get().ok())
+        {
+            self.text_input = Some(mgr.get_text_input(&seat, qh, ()));
         }
     }
 
@@ -1693,7 +2812,6 @@ impl KeyboardHandler for DaemonState {
             if self.focused_pin_id == Some(pin_id) {
                 self.focused_pin_id = None;
             }
-            // If user clicked an external app while context menu was open on this pin, close menu.
             if self
                 .context_menu
                 .as_ref()
@@ -1763,7 +2881,7 @@ impl PointerHandler for DaemonState {
         for event in events {
             let surface = &event.surface;
 
-            // 1. Capture overlay pointer handling.
+            // 1. Capture overlay / standalone annotate pointer handling.
             if let Some(mon_idx) = self
                 .overlay
                 .as_ref()
@@ -1815,7 +2933,53 @@ impl PointerHandler for DaemonState {
                 continue;
             }
 
-            // 2. Context menu pointer handling.
+            // 2. Pin floating annotation toolbar pointer handling.
+            if self
+                .pin_toolbar
+                .as_ref()
+                .is_some_and(|tb| tb.wl_surface() == surface)
+            {
+                let pin_id = self.pin_toolbar.as_ref().map(|tb| tb.pin_id);
+                let tb_state = pin_id.and_then(|id| {
+                    self.pins
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| p.editor.toolbar_state())
+                });
+                match event.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        if let (Some(tb), Some(st)) = (&mut self.pin_toolbar, tb_state) {
+                            let hit = tb.hit_test(st, event.position);
+                            if tb.hovered != hit {
+                                tb.hovered = hit;
+                                tb.needs_redraw = true;
+                            }
+                        }
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        if let Some(tb) = &mut self.pin_toolbar
+                            && tb.hovered.is_some()
+                        {
+                            tb.hovered = None;
+                            tb.needs_redraw = true;
+                        }
+                    }
+                    PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
+                        if let (Some(id), Some(st)) = (pin_id, tb_state)
+                            && let Some(hit) = self
+                                .pin_toolbar
+                                .as_ref()
+                                .and_then(|tb| tb.hit_test(st, event.position))
+                        {
+                            self.handle_pin_toolbar_hit(id, hit, Some(serial));
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            // 3. Context menu pointer handling.
             if self
                 .context_menu
                 .as_ref()
@@ -1859,9 +3023,101 @@ impl PointerHandler for DaemonState {
                 continue;
             }
 
-            // 3. Pin window pointer handling.
+            // 4. Pin window pointer handling.
             if let Some(pin_idx) = self.pins.iter().position(|p| p.matches_surface(surface)) {
                 let pin_id = self.pins[pin_idx].id;
+                let annotating = self.pins[pin_idx].annotating;
+
+                if annotating {
+                    match event.kind {
+                        PointerEventKind::Enter { .. } => {
+                            let pin = &mut self.pins[pin_idx];
+                            pin.latest_pointer_pos = event.position;
+                            if !pin.hovered {
+                                pin.hovered = true;
+                                pin.mark_dirty();
+                            }
+                        }
+                        PointerEventKind::Leave { .. } => {
+                            let pin = &mut self.pins[pin_idx];
+                            if pin.hovered {
+                                pin.hovered = false;
+                                pin.mark_dirty();
+                            }
+                        }
+                        PointerEventKind::Motion { .. } => {
+                            let pin = &mut self.pins[pin_idx];
+                            pin.latest_pointer_pos = event.position;
+                            if pin.editor.is_dragging() {
+                                let (cx, cy) = pin.surface_to_canvas(event.position);
+                                if pin.editor.on_motion(cx, cy) {
+                                    pin.mark_dirty();
+                                }
+                            }
+                        }
+                        PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                            self.close_context_menu();
+                            self.focused_pin_id = Some(pin_id);
+                            let (cx, cy) = self.pins[pin_idx].surface_to_canvas(event.position);
+                            let bw = self.pins[pin_idx].transform.base_w as f32;
+                            let bh = self.pins[pin_idx].transform.base_h as f32;
+                            let evt = self.pins[pin_idx].editor.on_press(cx, cy, bw, bh);
+                            self.pins[pin_idx].mark_dirty();
+                            match evt {
+                                EditorPointerEvent::StartedTextEdit => {
+                                    self.redraw_active_text_surface_now(ActiveTextTarget::Pin(
+                                        pin_id,
+                                    ));
+                                    self.enable_ime_for_active_editor();
+                                }
+                                EditorPointerEvent::EndedTextEdit => {
+                                    self.disable_ime();
+                                }
+                                _ => {}
+                            }
+                            self.sync_pin_toolbar_if_active(pin_id);
+                        }
+                        PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                            if self.pins[pin_idx].editor.is_dragging()
+                                && self.pins[pin_idx].editor.on_release()
+                            {
+                                self.pins[pin_idx].mark_dirty();
+                                self.sync_pin_toolbar_if_active(pin_id);
+                            }
+                        }
+                        PointerEventKind::Press { button, .. } if button == BTN_RIGHT => {
+                            self.focused_pin_id = Some(pin_id);
+                            if self.pins[pin_idx].editor.cancel_text_session() {
+                                self.disable_ime();
+                                self.pins[pin_idx].mark_dirty();
+                            } else {
+                                self.open_pin_context_menu(pin_idx, event.position);
+                            }
+                        }
+                        PointerEventKind::Axis { vertical, .. } => {
+                            if let Some(steps) = scroll_steps(
+                                vertical.value120,
+                                vertical.discrete,
+                                vertical.absolute,
+                            ) {
+                                if self.modifiers.ctrl {
+                                    self.pins[pin_idx].adjust_alpha(steps * 0.08);
+                                } else {
+                                    let factor = 1.10_f32.powf(steps);
+                                    if self.pins[pin_idx]
+                                        .apply_center_zoom(factor, &self.compositor_state)
+                                    {
+                                        self.sync_pin_toolbar_if_active(pin_id);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                // Non-annotating normal pin mode (preserves smooth zwp_relative_pointer_v1 drag).
                 match event.kind {
                     PointerEventKind::Enter { .. } => {
                         let pin = &mut self.pins[pin_idx];
@@ -1977,6 +3233,46 @@ impl DaemonState {
             }
             OverlayPointerOutcome::AutoDeliver => {
                 self.deliver_overlay_selection(serial);
+            }
+            OverlayPointerOutcome::ImeEnable(mon_idx) => {
+                self.redraw_active_text_surface_now(ActiveTextTarget::Overlay(mon_idx));
+                self.enable_ime_for_active_editor();
+            }
+            OverlayPointerOutcome::ImeDisable => {
+                self.disable_ime();
+            }
+        }
+    }
+
+    fn handle_pin_toolbar_hit(&mut self, pin_id: u64, hit: ToolbarHit, serial: Option<u32>) {
+        match hit {
+            ToolbarHit::Action(act) => match act {
+                ToolbarAction::Save => {
+                    self.active_pin_target = Some(pin_id);
+                    self.dispatch_action(Action::PinSave, serial);
+                    self.active_pin_target = None;
+                }
+                ToolbarAction::Copy => {
+                    self.active_pin_target = Some(pin_id);
+                    self.dispatch_action(Action::PinCopy, serial);
+                    self.active_pin_target = None;
+                }
+                ToolbarAction::Done | ToolbarAction::Cancel => {
+                    self.exit_pin_annotate(pin_id);
+                }
+                ToolbarAction::Pin => {}
+            },
+            other => {
+                let mut ended_text = false;
+                if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
+                    let (_, ended) = pin.editor.apply_toolbar_hit(other);
+                    ended_text = ended;
+                    pin.mark_dirty();
+                }
+                if ended_text {
+                    self.disable_ime();
+                }
+                self.sync_pin_toolbar_if_active(pin_id);
             }
         }
     }
@@ -2155,6 +3451,99 @@ impl Dispatch<ZwpRelativePointerV1, ()> for DaemonState {
     }
 }
 
+impl Dispatch<ZwpTextInputV3, ()> for DaemonState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                state.ime_entered_surface = Some(surface);
+                state.last_sent_cursor_rect = None;
+                state.last_sent_surrounding = None;
+                if let Some(ts) = state.active_text_session_mut() {
+                    ts.ime.on_enter();
+                }
+                state.enable_ime_for_active_editor();
+            }
+            zwp_text_input_v3::Event::Leave { surface } => {
+                if state.ime_entered_surface.as_ref() == Some(&surface) {
+                    state.ime_entered_surface = None;
+                    state.ime_enabled_surface = None;
+                    state.last_sent_cursor_rect = None;
+                    state.last_sent_surrounding = None;
+                    let target = state.active_text_target();
+                    if let Some(ts) = state.active_text_session_mut() {
+                        let _ = ts.ime.on_leave();
+                    }
+                    if let Some(t) = target {
+                        match t {
+                            ActiveTextTarget::Overlay(idx) => {
+                                if let Some(ov) = &mut state.overlay {
+                                    ov.mark_dirty(idx);
+                                }
+                            }
+                            ActiveTextTarget::Pin(pin_id) => {
+                                if let Some(pin) = state.pins.iter_mut().find(|p| p.id == pin_id) {
+                                    pin.mark_dirty();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            zwp_text_input_v3::Event::PreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                if let Some(ts) = state.active_text_session_mut() {
+                    ts.ime.queue_preedit(text, cursor_begin, cursor_end);
+                }
+            }
+            zwp_text_input_v3::Event::CommitString { text } => {
+                if let Some(ts) = state.active_text_session_mut() {
+                    ts.ime.queue_commit(text);
+                }
+            }
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                if let Some(ts) = state.active_text_session_mut() {
+                    ts.ime.queue_delete_surrounding(before_length, after_length);
+                }
+            }
+            zwp_text_input_v3::Event::Done { serial } => {
+                let Some(target) = state.active_text_target() else {
+                    return;
+                };
+                let outcome = match state.active_text_session_mut() {
+                    Some(ts) => {
+                        let out = ts.ime.on_done(serial);
+                        if out.changed {
+                            ts.reset_caret_blink();
+                        }
+                        out
+                    }
+                    None => return,
+                };
+                if outcome.changed {
+                    state.redraw_active_text_surface_now(target);
+                    state.sync_ime_state(None, true);
+                } else if outcome.serial_matched {
+                    state.sync_ime_state(None, true);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<wl_callback::WlCallback, DragSyncCallback> for DaemonState {
     fn event(
         state: &mut Self,
@@ -2227,6 +3616,17 @@ impl Dispatch<WpFractionalScaleV1, ScaleTarget> for DaemonState {
                     surf.needs_redraw = true;
                 }
             }
+            ScaleTarget::PinToolbar(tb_id) => {
+                if let Some(tb) = &mut state.pin_toolbar
+                    && tb.id == tb_id
+                    && tb
+                        .fractional_scale
+                        .is_none_or(|old| (old - new_scale).abs() > 1e-4)
+                {
+                    tb.fractional_scale = Some(new_scale);
+                    tb.needs_redraw = true;
+                }
+            }
             ScaleTarget::Menu(menu_id) => {
                 if let Some(menu) = &mut state.context_menu
                     && menu.id == menu_id
@@ -2255,6 +3655,7 @@ delegate_registry!(DaemonState);
 delegate_simple!(DaemonState, WpViewporter, 1);
 delegate_simple!(DaemonState, WpFractionalScaleManagerV1, 1);
 delegate_simple!(DaemonState, ZwpRelativePointerManagerV1, 1);
+delegate_simple!(DaemonState, ZwpTextInputManagerV3, 2);
 
 impl ProvidesRegistryState for DaemonState {
     fn registry(&mut self) -> &mut RegistryState {
@@ -2275,7 +3676,6 @@ fn match_wl_output(
         return None;
     }
 
-    // 1. Exact logical position + logical size match.
     for o in &outputs {
         if let Some(info) = output_state.info(o)
             && info.logical_position == Some((display.rect.x, display.rect.y))
@@ -2285,7 +3685,6 @@ fn match_wl_output(
         }
     }
 
-    // 2. Logical position match.
     for o in &outputs {
         if let Some(info) = output_state.info(o)
             && (info.logical_position == Some((display.rect.x, display.rect.y))
@@ -2295,7 +3694,6 @@ fn match_wl_output(
         }
     }
 
-    // 3. Fallback by index or first output.
     outputs
         .get(fallback_idx)
         .or_else(|| outputs.first())
