@@ -3,6 +3,7 @@ pub mod annotate;
 pub mod clipboard;
 pub mod geometry;
 pub mod history;
+pub mod icons;
 pub mod image_io;
 pub mod ime;
 pub mod protocol;

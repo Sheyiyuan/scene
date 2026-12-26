@@ -51,12 +51,13 @@ pub const MAGNIFIER_CARD_W: f32 = 148.0;
 /// Standard logical height of [`draw_magnifier_card`].
 pub const MAGNIFIER_CARD_H: f32 = 168.0;
 
-/// Crisp geometric vector icon set used across toolbar pills and pin controls.
+/// Official Lucide vector icon set used across toolbar pills, context menus, and pin controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IconKind {
     Pin,
     Save,
     CopyCheck,
+    Copy,
     Cancel,
     Close,
     Ghost,
@@ -80,6 +81,51 @@ pub enum IconKind {
     Link,
     Unlink,
     Eyedropper,
+    Collapse,
+    Expand,
+    ScrollCapture,
+    Ocr,
+    QrCode,
+    Record,
+}
+
+impl IconKind {
+    /// Complete list of all [`IconKind`] variants (used for verification and contact-sheet tests).
+    pub const ALL: &'static [Self] = &[
+        Self::Pin,
+        Self::Save,
+        Self::CopyCheck,
+        Self::Copy,
+        Self::Cancel,
+        Self::Close,
+        Self::Ghost,
+        Self::FlipH,
+        Self::ResetZoom,
+        Self::Delay,
+        Self::Select,
+        Self::Rect,
+        Self::Ellipse,
+        Self::Line,
+        Self::Arrow,
+        Self::Pen,
+        Self::Highlighter,
+        Self::StepBadge,
+        Self::Mosaic,
+        Self::Loupe,
+        Self::Text,
+        Self::Undo,
+        Self::Redo,
+        Self::Annotate,
+        Self::Link,
+        Self::Unlink,
+        Self::Eyedropper,
+        Self::Collapse,
+        Self::Expand,
+        Self::ScrollCapture,
+        Self::Ocr,
+        Self::QrCode,
+        Self::Record,
+    ];
 }
 
 #[inline]
@@ -540,7 +586,7 @@ pub fn draw_selection_chrome(
     }
 }
 
-/// Draw a crisp geometric vector icon centered at `(cx, cy)` with logical box `size`.
+/// Draw a crisp official Lucide vector icon centered at `(cx, cy)` with logical box `size`.
 pub fn draw_icon(
     pixmap: &mut Pixmap,
     kind: IconKind,
@@ -550,518 +596,7 @@ pub fn draw_icon(
     color: (u8, u8, u8, u8),
     scale: f32,
 ) {
-    if size <= 1.0 {
-        return;
-    }
-    let s = safe_scale(scale);
-    let xf = Transform::from_scale(s, s);
-    let r = size * 0.5;
-    let stroke_w = (size * 0.115).clamp(1.2, 2.4);
-    let paint = aa_paint(color);
-    let stroke = Stroke {
-        width: stroke_w,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        ..Stroke::default()
-    };
-
-    match kind {
-        IconKind::Close | IconKind::Cancel => {
-            let arm = if kind == IconKind::Close {
-                r * 0.56
-            } else {
-                r * 0.64
-            };
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - arm, cy - arm);
-            pb.line_to(cx + arm, cy + arm);
-            pb.move_to(cx + arm, cy - arm);
-            pb.line_to(cx - arm, cy + arm);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::CopyCheck => {
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - r * 0.68, cy + r * 0.04);
-            pb.line_to(cx - r * 0.18, cy + r * 0.54);
-            pb.line_to(cx + r * 0.72, cy - r * 0.48);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Pin => {
-            // Diagonal pushpin: top head bar, flared collar, needle pointing down-left.
-            let mut pb = PathBuilder::new();
-            // Head bar (top-right).
-            pb.move_to(cx + r * 0.06, cy - r * 0.78);
-            pb.line_to(cx + r * 0.78, cy - r * 0.06);
-            // Tapered body to collar.
-            pb.move_to(cx + r * 0.22, cy - r * 0.62);
-            pb.line_to(cx - r * 0.28, cy - r * 0.14);
-            pb.move_to(cx + r * 0.62, cy - r * 0.22);
-            pb.line_to(cx + r * 0.14, cy + r * 0.28);
-            // Collar bar.
-            pb.move_to(cx - r * 0.46, cy - r * 0.26);
-            pb.line_to(cx + r * 0.26, cy + r * 0.46);
-            // Needle to bottom-left.
-            pb.move_to(cx - r * 0.10, cy + r * 0.10);
-            pb.line_to(cx - r * 0.72, cy + r * 0.72);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Save => {
-            // Clean downward arrow into bottom tray.
-            let mut pb = PathBuilder::new();
-            // Vertical shaft.
-            pb.move_to(cx, cy - r * 0.72);
-            pb.line_to(cx, cy + r * 0.28);
-            // Arrowhead.
-            pb.move_to(cx - r * 0.36, cy - r * 0.06);
-            pb.line_to(cx, cy + r * 0.30);
-            pb.line_to(cx + r * 0.36, cy - r * 0.06);
-            // Tray bracket.
-            pb.move_to(cx - r * 0.72, cy + r * 0.32);
-            pb.line_to(cx - r * 0.72, cy + r * 0.68);
-            pb.line_to(cx + r * 0.72, cy + r * 0.68);
-            pb.line_to(cx + r * 0.72, cy + r * 0.32);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Ghost => {
-            // Minimalist ghost silhouette (dome top + 3-wave bottom + two dot eyes).
-            let w = r * 0.62;
-            let top = cy - r * 0.74;
-            let mid = cy - r * 0.08;
-            let bot = cy + r * 0.72;
-            let k = w * 0.552_284_8;
-
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - w, bot);
-            pb.line_to(cx - w, mid);
-            pb.cubic_to(cx - w, mid - k, cx - k, top, cx, top);
-            pb.cubic_to(cx + k, top, cx + w, mid - k, cx + w, mid);
-            pb.line_to(cx + w, bot);
-            // Wavy bottom hem.
-            pb.line_to(cx + w * 0.5, bot - r * 0.24);
-            pb.line_to(cx, bot);
-            pb.line_to(cx - w * 0.5, bot - r * 0.24);
-            pb.close();
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-            let eye_r = (size * 0.08).clamp(0.9, 2.0);
-            for ex in [cx - w * 0.36, cx + w * 0.36] {
-                if let Some(eye) = PathBuilder::from_circle(ex, cy - r * 0.14, eye_r) {
-                    pixmap.fill_path(&eye, &paint, FillRule::Winding, xf, None);
-                }
-            }
-        }
-        IconKind::FlipH => {
-            // Vertical center divider + mirrored left/right triangles.
-            let mut axis = PathBuilder::new();
-            axis.move_to(cx, cy - r * 0.78);
-            axis.line_to(cx, cy + r * 0.78);
-            if let Some(path) = axis.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-
-            // Left solid triangle.
-            let mut left = PathBuilder::new();
-            left.move_to(cx - r * 0.24, cy - r * 0.52);
-            left.line_to(cx - r * 0.76, cy + r * 0.52);
-            left.line_to(cx - r * 0.24, cy + r * 0.52);
-            left.close();
-            if let Some(path) = left.finish() {
-                pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
-            }
-
-            // Right outlined triangle.
-            let mut right = PathBuilder::new();
-            right.move_to(cx + r * 0.24, cy - r * 0.52);
-            right.line_to(cx + r * 0.76, cy + r * 0.52);
-            right.line_to(cx + r * 0.24, cy + r * 0.52);
-            right.close();
-            if let Some(path) = right.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::ResetZoom => {
-            // Circular ~275-degree reset arrow + crisp arrowhead.
-            let ar = r * 0.66;
-            let segments = 18_usize;
-            let start_angle = -std::f32::consts::FRAC_PI_2 + 0.45;
-            let sweep = std::f32::consts::TAU * 0.76;
-
-            let mut pb = PathBuilder::new();
-            for i in 0..=segments {
-                let t = i as f32 / segments as f32;
-                let a = start_angle + sweep * t;
-                let px = cx + ar * a.cos();
-                let py = cy + ar * a.sin();
-                if i == 0 {
-                    pb.move_to(px, py);
-                } else {
-                    pb.line_to(px, py);
-                }
-            }
-            // Arrowhead at the start of the arc pointing counter-clockwise / clockwise.
-            let end_a = start_angle + sweep;
-            let tip_x = cx + ar * end_a.cos();
-            let tip_y = cy + ar * end_a.sin();
-            pb.move_to(tip_x - r * 0.34, tip_y - r * 0.04);
-            pb.line_to(tip_x, tip_y);
-            pb.line_to(tip_x - r * 0.04, tip_y - r * 0.36);
-
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Delay => {
-            // Minimalist stopwatch: circular face + top crown + hands.
-            let face_r = r * 0.64;
-            let face_cy = cy + r * 0.08;
-            if let Some(circle) = PathBuilder::from_circle(cx, face_cy, face_r) {
-                pixmap.stroke_path(&circle, &paint, &stroke, xf, None);
-            }
-            let mut pb = PathBuilder::new();
-            // Top crown bar.
-            pb.move_to(cx - r * 0.24, cy - r * 0.78);
-            pb.line_to(cx + r * 0.24, cy - r * 0.78);
-            pb.move_to(cx, cy - r * 0.78);
-            pb.line_to(cx, face_cy - face_r);
-            // Hands (12 o'clock and ~2 o'clock).
-            pb.move_to(cx, face_cy - face_r * 0.56);
-            pb.line_to(cx, face_cy);
-            pb.line_to(cx + face_r * 0.44, face_cy + face_r * 0.22);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Select => {
-            // Crisp pointer arrow with subtle diagonal tail.
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - r * 0.48, cy - r * 0.74);
-            pb.line_to(cx - r * 0.48, cy + r * 0.56);
-            pb.line_to(cx - r * 0.12, cy + r * 0.24);
-            pb.line_to(cx + r * 0.50, cy + r * 0.20);
-            pb.close();
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-            let mut tail = PathBuilder::new();
-            tail.move_to(cx + r * 0.04, cy + r * 0.26);
-            tail.line_to(cx + r * 0.30, cy + r * 0.74);
-            if let Some(path) = tail.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Rect => {
-            if let Some(path) =
-                rounded_rect_path(cx - r * 0.70, cy - r * 0.56, r * 1.40, r * 1.12, r * 0.24)
-            {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Ellipse => {
-            if let Some(circle) = PathBuilder::from_circle(cx, cy, r * 0.66) {
-                pixmap.stroke_path(&circle, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Line => {
-            // Clean 45° diagonal line with rounded caps (distinct from Arrow).
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - r * 0.64, cy + r * 0.64);
-            pb.line_to(cx + r * 0.64, cy - r * 0.64);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Arrow => {
-            // Diagonal vector arrow pointing top-right.
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - r * 0.64, cy + r * 0.64);
-            pb.line_to(cx + r * 0.62, cy - r * 0.62);
-            pb.move_to(cx + r * 0.06, cy - r * 0.62);
-            pb.line_to(cx + r * 0.62, cy - r * 0.62);
-            pb.line_to(cx + r * 0.62, cy - r * 0.06);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Pen => {
-            // Smooth freehand S-curve stroke.
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - r * 0.72, cy + r * 0.42);
-            pb.cubic_to(
-                cx - r * 0.34,
-                cy - r * 0.88,
-                cx + r * 0.18,
-                cy + r * 0.88,
-                cx + r * 0.72,
-                cy - r * 0.42,
-            );
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Highlighter => {
-            // Angled chisel highlighter body + broad bottom highlight bar.
-            let mut body = PathBuilder::new();
-            body.move_to(cx - r * 0.54, cy + r * 0.24);
-            body.line_to(cx + r * 0.22, cy - r * 0.68);
-            body.line_to(cx + r * 0.68, cy - r * 0.22);
-            body.line_to(cx - r * 0.14, cy + r * 0.52);
-            body.close();
-            if let Some(path) = body.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-
-            let mut band = PathBuilder::new();
-            band.move_to(cx - r * 0.70, cy + r * 0.70);
-            band.line_to(cx + r * 0.68, cy + r * 0.70);
-            if let Some(path) = band.finish() {
-                let wide_stroke = Stroke {
-                    width: (stroke_w * 1.55).clamp(1.8, 3.6),
-                    line_cap: LineCap::Round,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(&path, &paint, &wide_stroke, xf, None);
-            }
-        }
-        IconKind::StepBadge => {
-            // Circular step-badge ring with centered dot.
-            if let Some(ring) = PathBuilder::from_circle(cx, cy, r * 0.68) {
-                pixmap.stroke_path(&ring, &paint, &stroke, xf, None);
-            }
-            if let Some(dot) = PathBuilder::from_circle(cx, cy, (r * 0.27).max(1.2)) {
-                pixmap.fill_path(&dot, &paint, FillRule::Winding, xf, None);
-            }
-        }
-        IconKind::Mosaic => {
-            // 2x2 checkerboard mosaic squares.
-            let gap = (r * 0.10).max(0.8);
-            let cell = r * 0.64;
-            let corner = (r * 0.14).max(1.0);
-            let x_l = cx - gap * 0.5 - cell;
-            let x_r = cx + gap * 0.5;
-            let y_t = cy - gap * 0.5 - cell;
-            let y_b = cy + gap * 0.5;
-
-            for (bx, by) in [(x_l, y_t), (x_r, y_b)] {
-                if let Some(sq) = rounded_rect_path(bx, by, cell, cell, corner) {
-                    pixmap.fill_path(&sq, &paint, FillRule::Winding, xf, None);
-                }
-            }
-
-            let soft_alpha = ((u16::from(color.3) * 96) / 255) as u8;
-            let soft_paint = aa_paint((color.0, color.1, color.2, soft_alpha));
-            let thin_stroke = Stroke {
-                width: (stroke_w * 0.72).clamp(0.9, 1.6),
-                ..Stroke::default()
-            };
-            for (bx, by) in [(x_r, y_t), (x_l, y_b)] {
-                if let Some(sq) = rounded_rect_path(bx, by, cell, cell, corner) {
-                    pixmap.fill_path(&sq, &soft_paint, FillRule::Winding, xf, None);
-                    pixmap.stroke_path(&sq, &paint, &thin_stroke, xf, None);
-                }
-            }
-        }
-        IconKind::Loupe => {
-            // Magnifying glass ring + diagonal handle.
-            let lcx = cx - r * 0.14;
-            let lcy = cy - r * 0.14;
-            let lr = r * 0.52;
-            if let Some(ring) = PathBuilder::from_circle(lcx, lcy, lr) {
-                pixmap.stroke_path(&ring, &paint, &stroke, xf, None);
-            }
-            let diag = lr * std::f32::consts::FRAC_1_SQRT_2;
-            let mut handle = PathBuilder::new();
-            handle.move_to(lcx + diag, lcy + diag);
-            handle.line_to(cx + r * 0.72, cy + r * 0.72);
-            if let Some(path) = handle.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Text => {
-            // Refined vector 'T' glyph with crisp top and bottom serifs.
-            let mut pb = PathBuilder::new();
-            // Top bar + end serifs.
-            pb.move_to(cx - r * 0.64, cy - r * 0.44);
-            pb.line_to(cx - r * 0.64, cy - r * 0.64);
-            pb.line_to(cx + r * 0.64, cy - r * 0.64);
-            pb.line_to(cx + r * 0.64, cy - r * 0.44);
-            // Stem.
-            pb.move_to(cx, cy - r * 0.64);
-            pb.line_to(cx, cy + r * 0.66);
-            // Foot serif.
-            pb.move_to(cx - r * 0.28, cy + r * 0.66);
-            pb.line_to(cx + r * 0.28, cy + r * 0.66);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Undo => {
-            // Curved left-returning undo arrow.
-            let mut pb = PathBuilder::new();
-            // Left arrowhead.
-            pb.move_to(cx - r * 0.26, cy - r * 0.58);
-            pb.line_to(cx - r * 0.66, cy - r * 0.22);
-            pb.line_to(cx - r * 0.26, cy + r * 0.14);
-            // Curved return shaft.
-            pb.move_to(cx - r * 0.62, cy - r * 0.22);
-            pb.line_to(cx + r * 0.18, cy - r * 0.22);
-            pb.cubic_to(
-                cx + r * 0.74,
-                cy - r * 0.22,
-                cx + r * 0.74,
-                cy + r * 0.58,
-                cx + r * 0.18,
-                cy + r * 0.58,
-            );
-            pb.line_to(cx - r * 0.26, cy + r * 0.58);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Redo => {
-            // Curved right-returning redo arrow (mirror of Undo).
-            let mut pb = PathBuilder::new();
-            // Right arrowhead.
-            pb.move_to(cx + r * 0.26, cy - r * 0.58);
-            pb.line_to(cx + r * 0.66, cy - r * 0.22);
-            pb.line_to(cx + r * 0.26, cy + r * 0.14);
-            // Curved return shaft.
-            pb.move_to(cx + r * 0.62, cy - r * 0.22);
-            pb.line_to(cx - r * 0.18, cy - r * 0.22);
-            pb.cubic_to(
-                cx - r * 0.74,
-                cy - r * 0.22,
-                cx - r * 0.74,
-                cy + r * 0.58,
-                cx - r * 0.18,
-                cy + r * 0.58,
-            );
-            pb.line_to(cx + r * 0.26, cy + r * 0.58);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Annotate => {
-            // Diagonal pencil pointing down-left for in-place annotation entry.
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - r * 0.68, cy + r * 0.68);
-            pb.line_to(cx - r * 0.54, cy + r * 0.24);
-            pb.line_to(cx + r * 0.28, cy - r * 0.58);
-            pb.line_to(cx + r * 0.60, cy - r * 0.26);
-            pb.line_to(cx - r * 0.22, cy + r * 0.56);
-            pb.close();
-            // Collar line near eraser cap.
-            pb.move_to(cx + r * 0.10, cy - r * 0.40);
-            pb.line_to(cx + r * 0.42, cy - r * 0.08);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Link => {
-            // Two interlocked 45° chain loops.
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - r * 0.08, cy + r * 0.36);
-            pb.line_to(cx - r * 0.34, cy + r * 0.62);
-            pb.cubic_to(
-                cx - r * 0.56,
-                cy + r * 0.84,
-                cx - r * 0.84,
-                cy + r * 0.56,
-                cx - r * 0.62,
-                cy + r * 0.34,
-            );
-            pb.line_to(cx - r * 0.36, cy + r * 0.08);
-
-            pb.move_to(cx + r * 0.08, cy - r * 0.36);
-            pb.line_to(cx + r * 0.34, cy - r * 0.62);
-            pb.cubic_to(
-                cx + r * 0.56,
-                cy - r * 0.84,
-                cx + r * 0.84,
-                cy - r * 0.56,
-                cx + r * 0.62,
-                cy - r * 0.34,
-            );
-            pb.line_to(cx + r * 0.36, cy - r * 0.08);
-
-            pb.move_to(cx - r * 0.28, cy + r * 0.28);
-            pb.line_to(cx + r * 0.28, cy - r * 0.28);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Unlink => {
-            // Two separated diagonal chain loops with a clean center break.
-            let mut pb = PathBuilder::new();
-            pb.move_to(cx - r * 0.12, cy + r * 0.40);
-            pb.line_to(cx - r * 0.36, cy + r * 0.64);
-            pb.cubic_to(
-                cx - r * 0.58,
-                cy + r * 0.86,
-                cx - r * 0.86,
-                cy + r * 0.58,
-                cx - r * 0.64,
-                cy + r * 0.36,
-            );
-            pb.line_to(cx - r * 0.40, cy + r * 0.12);
-
-            pb.move_to(cx + r * 0.12, cy - r * 0.40);
-            pb.line_to(cx + r * 0.36, cy - r * 0.64);
-            pb.cubic_to(
-                cx + r * 0.58,
-                cy - r * 0.86,
-                cx + r * 0.86,
-                cy - r * 0.58,
-                cx + r * 0.64,
-                cy - r * 0.36,
-            );
-            pb.line_to(cx + r * 0.40, cy - r * 0.12);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-        IconKind::Eyedropper => {
-            // 45° diagonal pipette: filled rubber bulb at top-right, collar bar, tapered glass tube & tip at bottom-left.
-            let mut bulb = PathBuilder::new();
-            bulb.move_to(cx + r * 0.10, cy - r * 0.46);
-            bulb.line_to(cx + r * 0.36, cy - r * 0.72);
-            bulb.cubic_to(
-                cx + r * 0.56,
-                cy - r * 0.90,
-                cx + r * 0.90,
-                cy - r * 0.56,
-                cx + r * 0.72,
-                cy - r * 0.36,
-            );
-            bulb.line_to(cx + r * 0.46, cy - r * 0.10);
-            bulb.close();
-            if let Some(path) = bulb.finish() {
-                pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
-            }
-
-            let mut pb = PathBuilder::new();
-            // Collar bar separating bulb and barrel.
-            pb.move_to(cx - r * 0.02, cy - r * 0.48);
-            pb.line_to(cx + r * 0.48, cy + r * 0.02);
-            // Tapered glass tube down to fine tip.
-            pb.move_to(cx + r * 0.08, cy - r * 0.36);
-            pb.line_to(cx - r * 0.50, cy + r * 0.22);
-            pb.line_to(cx - r * 0.68, cy + r * 0.68);
-            pb.line_to(cx - r * 0.22, cy + r * 0.50);
-            pb.line_to(cx + r * 0.36, cy - r * 0.08);
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, xf, None);
-            }
-        }
-    }
+    crate::icons::draw_lucide_icon(pixmap, kind, cx, cy, size, color, scale);
 }
 
 /// Draw a square rounded annotation toolbar button inside an Apple Modern Dark capsule.
@@ -1858,40 +1393,12 @@ mod tests {
         );
         draw_selection_chrome(&mut pixmap, 40.0, 30.0, 120.0, 80.0, 1.25);
 
-        let all_icons = [
-            IconKind::Pin,
-            IconKind::Save,
-            IconKind::CopyCheck,
-            IconKind::Cancel,
-            IconKind::Close,
-            IconKind::Ghost,
-            IconKind::FlipH,
-            IconKind::ResetZoom,
-            IconKind::Delay,
-            IconKind::Select,
-            IconKind::Rect,
-            IconKind::Ellipse,
-            IconKind::Line,
-            IconKind::Arrow,
-            IconKind::Pen,
-            IconKind::Highlighter,
-            IconKind::StepBadge,
-            IconKind::Mosaic,
-            IconKind::Loupe,
-            IconKind::Text,
-            IconKind::Undo,
-            IconKind::Redo,
-            IconKind::Annotate,
-            IconKind::Link,
-            IconKind::Unlink,
-            IconKind::Eyedropper,
-        ];
-        for (i, icon) in all_icons.into_iter().enumerate() {
+        for (i, &icon) in IconKind::ALL.iter().enumerate() {
             draw_icon(
                 &mut pixmap,
                 icon,
                 14.0 + (i % 11) as f32 * 26.0,
-                140.0 + (i / 11) as f32 * 26.0,
+                110.0 + (i / 11) as f32 * 26.0,
                 16.0,
                 TEXT_PRIMARY,
                 1.5,

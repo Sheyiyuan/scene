@@ -1284,17 +1284,17 @@ impl ContextMenu {
         } else {
             "开启鼠标穿透"
         };
-        let collapse_label = if pin.transform.collapsed {
-            "展开原图"
+        let (collapse_label, collapse_icon) = if pin.transform.collapsed {
+            ("展开原图", IconKind::Expand)
         } else {
-            "折叠为缩略图"
+            ("折叠为缩略图", IconKind::Collapse)
         };
 
         let entries = vec![
             entry(
                 Action::PinCopy,
                 "复制图片",
-                Some(IconKind::CopyCheck),
+                Some(IconKind::Copy),
                 false,
                 false,
             ),
@@ -1343,7 +1343,7 @@ impl ContextMenu {
             entry(
                 Action::PinCollapseToggle,
                 collapse_label,
-                None,
+                Some(collapse_icon),
                 false,
                 false,
             ),
