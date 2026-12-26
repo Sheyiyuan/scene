@@ -1,0 +1,30 @@
+[package]
+name = "scene"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Wayland-native screenshot, screen-pinning, and annotation tool built on skypath-core"
+
+[dependencies]
+skypath-core = { path = "../skypath-core", default-features = false, features = ["capture", "stream", "windows"] }
+
+# Wayland native UI stack (zero GTK/Qt dependencies)
+smithay-client-toolkit = "0.20"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+calloop = "0.14"
+calloop-wayland-source = "0.4"
+tiny-skia = "0.12"
+cosmic-text = "0.15"
+
+# System tray (KDE StatusNotifierItem), PNG I/O, CLI, Keymap & Portals
+ksni = "0.3"
+png = "0.17"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+ashpd = { version = "0.13", default-features = false, features = ["tokio", "global_shortcuts", "file_chooser"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+futures-util = "0.3"

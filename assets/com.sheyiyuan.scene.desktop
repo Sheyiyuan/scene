@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=Scene
+GenericName=Screenshot & Screen Pinning
+GenericName[zh_CN]=截图与贴图工具
+Comment=Wayland-native screenshot, screen-pinning, and annotation tool
+Comment[zh_CN]=Wayland 原生截图、贴图与标注工具
+Exec=scene daemon
+Icon=com.sheyiyuan.scene
+Terminal=false
+Categories=Utility;Graphics;
+StartupNotify=false
+Actions=Capture;
+
+[Desktop Action Capture]
+Name=Capture Region
+Name[zh_CN]=区域截图
+Exec=scene capture

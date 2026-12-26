@@ -1,0 +1,532 @@
+//! Native KDE / freedesktop StatusNotifierItem system tray built on `ksni`.
+
+use std::sync::mpsc as std_mpsc;
+use std::thread::{self, JoinHandle};
+
+use ksni::menu::StandardItem;
+use ksni::{Icon, MenuItem, ToolTip, Tray, TrayMethods};
+use tiny_skia::{FillRule, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use tokio::sync::mpsc as tokio_mpsc;
+
+use crate::action::Action;
+use crate::theme::ACCENT_LIME;
+
+/// Dynamic state reflected in the system tray menu and tooltip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TraySnapshot {
+    pub pin_count: usize,
+    pub ghost_count: usize,
+    pub pins_hidden: bool,
+}
+
+enum TrayCommand {
+    Update(TraySnapshot),
+    Shutdown,
+}
+
+struct SceneTray {
+    tx: calloop::channel::Sender<Action>,
+    snapshot: TraySnapshot,
+    icon: Icon,
+}
+
+impl SceneTray {
+    fn emit(&self, action: Action) {
+        let _ = self.tx.send(action);
+    }
+}
+
+impl Tray for SceneTray {
+    fn id(&self) -> String {
+        "com.sheyiyuan.scene".into()
+    }
+
+    fn title(&self) -> String {
+        "Scene".into()
+    }
+
+    fn icon_pixmap(&self) -> Vec<Icon> {
+        vec![self.icon.clone()]
+    }
+
+    fn tool_tip(&self) -> ToolTip {
+        let description = match (
+            self.snapshot.pin_count,
+            self.snapshot.ghost_count,
+            self.snapshot.pins_hidden,
+        ) {
+            (0, _, _) => "左键区域截图 · 中键切换贴图显示".to_owned(),
+            (pins, 0, true) => format!("当前 {pins} 张贴图（已隐藏）"),
+            (pins, 0, false) => format!("当前 {pins} 张贴图"),
+            (pins, ghosts, true) => format!("当前 {pins} 张贴图（已隐藏，{ghosts} 张鼠标穿透）"),
+            (pins, ghosts, false) => format!("当前 {pins} 张贴图（{ghosts} 张鼠标穿透）"),
+        };
+        ToolTip {
+            icon_name: String::new(),
+            icon_pixmap: vec![self.icon.clone()],
+            title: "Scene".into(),
+            description,
+        }
+    }
+
+    fn activate(&mut self, _x: i32, _y: i32) {
+        self.emit(Action::CaptureRegion);
+    }
+
+    fn secondary_activate(&mut self, _x: i32, _y: i32) {
+        self.emit(Action::PinsToggle);
+    }
+
+    fn menu(&self) -> Vec<MenuItem<Self>> {
+        let toggle_label = if self.snapshot.pins_hidden {
+            format!("显示全部贴图 ({})", self.snapshot.pin_count)
+        } else {
+            format!("隐藏全部贴图 ({})", self.snapshot.pin_count)
+        };
+        let toggle_action = if self.snapshot.pins_hidden {
+            Action::PinsShow
+        } else {
+            Action::PinsHide
+        };
+
+        let mut items: Vec<MenuItem<Self>> = vec![
+            StandardItem {
+                label: "区域截图".into(),
+                activate: Box::new(|tray: &mut Self| tray.emit(Action::CaptureRegion)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "延时 3 秒截图".into(),
+                activate: Box::new(|tray: &mut Self| tray.emit(Action::CaptureDelay3s)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "剪贴板贴图".into(),
+                activate: Box::new(|tray: &mut Self| tray.emit(Action::PinClipboard)),
+                ..Default::default()
+            }
+            .into(),
+            MenuItem::Separator,
+            StandardItem {
+                label: toggle_label,
+                enabled: self.snapshot.pin_count > 0,
+                activate: Box::new(move |tray: &mut Self| tray.emit(toggle_action)),
+                ..Default::default()
+            }
+            .into(),
+        ];
+
+        if self.snapshot.ghost_count > 0 {
+            items.push(
+                StandardItem {
+                    label: format!("解除全部鼠标穿透 ({})", self.snapshot.ghost_count),
+                    activate: Box::new(|tray: &mut Self| tray.emit(Action::PinsUnghost)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        items.push(
+            StandardItem {
+                label: "清空全部贴图".into(),
+                enabled: self.snapshot.pin_count > 0,
+                activate: Box::new(|tray: &mut Self| tray.emit(Action::PinsClear)),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(MenuItem::Separator);
+        items.push(
+            StandardItem {
+                label: "退出 Scene".into(),
+                activate: Box::new(|tray: &mut Self| tray.emit(Action::Quit)),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        items
+    }
+}
+
+/// Handle to the running system tray background service.
+pub struct TrayHandle {
+    cmd_tx: tokio_mpsc::UnboundedSender<TrayCommand>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl TrayHandle {
+    /// Spawn the SNI tray service on a dedicated lightweight tokio thread.
+    pub fn spawn(tx: calloop::channel::Sender<Action>) -> Result<Self, ksni::Error> {
+        let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<TrayCommand>();
+        let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<(), ksni::Error>>(1);
+
+        let thread = thread::Builder::new()
+            .name("scene-tray".into())
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                rt.block_on(async move {
+                    let tray = SceneTray {
+                        tx,
+                        snapshot: TraySnapshot::default(),
+                        icon: render_tray_icon(),
+                    };
+                    let handle = match tray.spawn().await {
+                        Ok(h) => {
+                            let _ = init_tx.send(Ok(()));
+                            h
+                        }
+                        Err(err) => {
+                            let _ = init_tx.send(Err(err));
+                            return;
+                        }
+                    };
+
+                    while let Some(cmd) = cmd_rx.recv().await {
+                        match cmd {
+                            TrayCommand::Update(snapshot) => {
+                                let _ = handle
+                                    .update(move |tray: &mut SceneTray| {
+                                        tray.snapshot = snapshot;
+                                    })
+                                    .await;
+                            }
+                            TrayCommand::Shutdown => {
+                                handle.shutdown().await;
+                                break;
+                            }
+                        }
+                    }
+                });
+            })
+            .map_err(|_| ksni::Error::WontShow)?;
+
+        match init_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                cmd_tx,
+                thread: Some(thread),
+            }),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(ksni::Error::WontShow)
+            }
+        }
+    }
+
+    /// Push updated pin/ghost/visibility counts to the tray menu and tooltip.
+    pub fn update(&self, snapshot: TraySnapshot) {
+        let _ = self.cmd_tx.send(TrayCommand::Update(snapshot));
+    }
+
+    /// Shut down the system tray cleanly.
+    pub fn shutdown(&mut self) {
+        let _ = self.cmd_tx.send(TrayCommand::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for TrayHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Render the 32x32 Scene unified 11-hole 5-petal hairpin emblem (matching `assets/scene.svg`)
+/// on a transparent canvas as big-endian straight-alpha ARGB32 (`[A, R, G, B]`).
+pub fn render_tray_icon() -> Icon {
+    const SIZE: u32 = 32;
+    const CENTER_SRC: f32 = 256.0;
+    const CENTER_DST: f32 = 16.0;
+    // Outer petal tips reach radius ~169.3 in 512x512 SVG space; map to ~14.5 px radius in 32x32.
+    const SCALE: f32 = 14.5 / 170.0;
+    const OFFSET: f32 = CENTER_DST - CENTER_SRC * SCALE;
+    // Ivory white body (#f4f3ec) matching `assets/scene.svg`.
+    const IVORY_WHITE: (u8, u8, u8, u8) = (244, 243, 236, 255);
+
+    let mut pixmap = Pixmap::new(SIZE, SIZE).expect("32x32 tray pixmap allocation");
+    let xf = Transform::from_row(SCALE, 0.0, 0.0, SCALE, OFFSET, OFFSET);
+
+    // 1. Subtle dark charcoal outer rim so ivory petals stay crisp on both dark and light panels,
+    //    without encroaching on the 11 transparent cutouts.
+    if let Some(outer_path) = build_hairpin_outer_path() {
+        let mut rim_paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        rim_paint.set_color_rgba8(20, 22, 26, 92);
+        let rim_stroke = Stroke {
+            width: 0.9 / SCALE,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&outer_path, &rim_paint, &rim_stroke, xf, None);
+    }
+
+    // 2. Unified 5-petal silhouette minus 5 outer almond holes, 5 inner 36°-offset almond holes,
+    //    and 1 center circular hole using EvenOdd single-pass anti-aliasing.
+    if let Some(body_path) = build_hairpin_body_with_holes_path() {
+        let mut ivory_paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        ivory_paint.set_color_rgba8(IVORY_WHITE.0, IVORY_WHITE.1, IVORY_WHITE.2, IVORY_WHITE.3);
+        pixmap.fill_path(&body_path, &ivory_paint, FillRule::EvenOdd, xf, None);
+    }
+
+    // 3. Fluorescent Scene lime stamen dot (#c8f526) centered in the hub hole.
+    if let Some(stamen) = PathBuilder::from_circle(CENTER_SRC, CENTER_SRC, 11.5) {
+        let mut stamen_paint = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        stamen_paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, ACCENT_LIME.3);
+        pixmap.fill_path(&stamen, &stamen_paint, FillRule::Winding, xf, None);
+    }
+
+    Icon {
+        width: SIZE as i32,
+        height: SIZE as i32,
+        data: premul_rgba_to_straight_argb32_be(pixmap.data()),
+    }
+}
+
+/// Push the continuous 5-petal rounded silhouette (`-96°` rotated, `512x512` space from `assets/scene.svg`).
+fn push_hairpin_outer_contour(pb: &mut PathBuilder) {
+    pb.move_to(198.67, 192.33);
+    pb.cubic_to(185.64, 151.68, 206.87, 100.17, 238.30, 87.61);
+    pb.cubic_to(271.66, 93.36, 303.14, 139.34, 298.84, 181.80);
+    pb.cubic_to(333.47, 156.85, 389.02, 161.12, 410.68, 187.13);
+    pb.cubic_to(415.52, 220.64, 381.52, 264.78, 339.81, 273.81);
+    pb.cubic_to(374.24, 299.04, 387.35, 353.19, 369.30, 381.83);
+    pb.cubic_to(338.93, 396.78, 286.44, 378.09, 264.96, 341.21);
+    pb.cubic_to(251.61, 381.75, 204.15, 410.95, 171.34, 402.64);
+    pb.cubic_to(147.73, 378.37, 149.29, 322.68, 177.73, 290.85);
+    pb.cubic_to(135.05, 290.68, 92.61, 254.57, 90.38, 220.80);
+    pb.cubic_to(106.16, 190.85, 159.61, 175.12, 198.67, 192.33);
+    pb.close();
+}
+
+fn build_hairpin_outer_path() -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    push_hairpin_outer_contour(&mut pb);
+    pb.finish()
+}
+
+fn build_hairpin_body_with_holes_path() -> Option<Path> {
+    const OUTER_ALMONDS: [[(f32, f32); 7]; 5] = [
+        [
+            (250.03, 199.19),
+            (215.94, 168.10),
+            (220.89, 136.38),
+            (240.86, 111.95),
+            (265.48, 131.70),
+            (276.91, 161.70),
+            (250.03, 199.19),
+        ],
+        [
+            (308.18, 232.77),
+            (327.22, 190.74),
+            (358.91, 185.64),
+            (388.32, 197.09),
+            (377.15, 226.60),
+            (352.15, 246.74),
+            (308.18, 232.77),
+        ],
+        [
+            (294.22, 298.45),
+            (340.07, 303.57),
+            (354.72, 332.13),
+            (352.92, 363.64),
+            (321.40, 362.13),
+            (294.52, 344.58),
+            (294.22, 298.45),
+        ],
+        [
+            (227.44, 305.47),
+            (236.74, 350.65),
+            (214.10, 373.41),
+            (183.58, 381.44),
+            (175.27, 350.99),
+            (183.66, 320.01),
+            (227.44, 305.47),
+        ],
+        [
+            (200.13, 244.12),
+            (160.03, 266.93),
+            (131.39, 252.43),
+            (114.33, 225.89),
+            (140.71, 208.57),
+            (172.77, 206.97),
+            (200.13, 244.12),
+        ],
+    ];
+
+    const INNER_ALMONDS: [[(f32, f32); 7]; 5] = [
+        [
+            (268.75, 233.92),
+            (269.11, 210.29),
+            (279.36, 198.64),
+            (292.72, 192.40),
+            (293.99, 207.09),
+            (289.03, 221.79),
+            (268.75, 233.92),
+        ],
+        [
+            (280.94, 261.30),
+            (303.52, 254.34),
+            (317.77, 260.49),
+            (327.84, 271.27),
+            (314.26, 277.02),
+            (298.74, 276.85),
+            (280.94, 261.30),
+        ],
+        [
+            (258.67, 281.36),
+            (272.26, 300.68),
+            (270.82, 316.14),
+            (263.68, 329.04),
+            (254.01, 317.90),
+            (249.38, 303.09),
+            (258.67, 281.36),
+        ],
+        [
+            (232.70, 266.37),
+            (218.53, 285.28),
+            (203.39, 288.67),
+            (188.91, 285.87),
+            (196.51, 273.24),
+            (209.17, 264.26),
+            (232.70, 266.37),
+        ],
+        [
+            (238.94, 237.05),
+            (216.58, 229.41),
+            (208.67, 216.06),
+            (206.86, 201.42),
+            (221.22, 204.75),
+            (233.68, 214.01),
+            (238.94, 237.05),
+        ],
+    ];
+
+    let mut pb = PathBuilder::new();
+    push_hairpin_outer_contour(&mut pb);
+
+    for pts in OUTER_ALMONDS.into_iter().chain(INNER_ALMONDS) {
+        pb.move_to(pts[0].0, pts[0].1);
+        pb.cubic_to(pts[1].0, pts[1].1, pts[2].0, pts[2].1, pts[3].0, pts[3].1);
+        pb.cubic_to(pts[4].0, pts[4].1, pts[5].0, pts[5].1, pts[6].0, pts[6].1);
+        pb.close();
+    }
+
+    // Center circular hole (slightly opened to r=15.0 in 512-space for crisp 32x32 stamen contrast
+    // while keeping a clean ivory bridge before the inner almond tips at r=25.5).
+    pb.push_circle(256.0, 256.0, 15.0);
+    pb.finish()
+}
+
+/// Convert `tiny-skia` premultiplied RGBA8 bytes to straight-alpha big-endian ARGB32 (`[A, R, G, B]`)
+/// required by freedesktop StatusNotifierItem (`ksni::Icon`).
+fn premul_rgba_to_straight_argb32_be(premul_rgba: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; premul_rgba.len()];
+    let (src_chunks, _) = premul_rgba.as_chunks::<4>();
+    let (dst_chunks, _) = out.as_chunks_mut::<4>();
+    for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+        let a = s[3];
+        if a == 0 {
+            *d = [0, 0, 0, 0];
+        } else if a == 255 {
+            *d = [255, s[0], s[1], s[2]];
+        } else {
+            let a_u32 = u32::from(a);
+            let half = a_u32 / 2;
+            let r = ((u32::from(s[0]) * 255 + half) / a_u32).min(255) as u8;
+            let g = ((u32::from(s[1]) * 255 + half) / a_u32).min(255) as u8;
+            let b = ((u32::from(s[2]) * 255 + half) / a_u32).min(255) as u8;
+            *d = [a, r, g, b];
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn premul_rgba_to_straight_argb32_be_unpremultiplies_and_reorders_cleanly() {
+        // [R_premul, G_premul, B_premul, A]
+        let input = [
+            0, 0, 0, 0, // transparent
+            200, 245, 38, 255, // opaque Scene lime
+            100, 123, 19, 128, // ~50% premultiplied lime
+        ];
+        let out = premul_rgba_to_straight_argb32_be(&input);
+        assert_eq!(&out[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&out[4..8], &[255, 200, 245, 38]);
+        assert_eq!(out[8], 128);
+        assert!((i16::from(out[9]) - 199).abs() <= 2);
+        assert!((i16::from(out[10]) - 245).abs() <= 2);
+        assert!((i16::from(out[11]) - 38).abs() <= 2);
+    }
+
+    #[test]
+    fn tray_icon_is_valid_32x32_argb32() {
+        let icon = render_tray_icon();
+        assert_eq!(icon.width, 32);
+        assert_eq!(icon.height, 32);
+        assert_eq!(icon.data.len(), 32 * 32 * 4);
+
+        // All 4 outer corners must remain fully transparent (A == 0).
+        for (x, y) in [(0, 0), (31, 0), (0, 31), (31, 31)] {
+            let off = (y * 32 + x) * 4;
+            assert_eq!(icon.data[off], 0, "corner ({x}, {y}) should be transparent");
+        }
+
+        // Non-transparent coverage should match a hollow 5-petal emblem (not empty, not solid box).
+        let (pixels, _) = icon.data.as_chunks::<4>();
+        let non_transparent = pixels.iter().filter(|p| p[0] > 0).count();
+        assert!(
+            (250..=750).contains(&non_transparent),
+            "unexpected non-transparent pixel count: {non_transparent}"
+        );
+
+        // Ivory white petal pixels must be present.
+        let ivory_pixels = pixels
+            .iter()
+            .filter(|p| p[0] >= 220 && p[1] >= 220 && p[2] >= 220 && p[3] >= 210)
+            .count();
+        assert!(
+            ivory_pixels >= 120,
+            "expected substantial ivory petal body, got {ivory_pixels}"
+        );
+
+        // Center pixel (16, 16) must display the fluorescent Scene lime stamen (#c8f526).
+        let center = (16 * 32 + 16) * 4;
+        let [ca, cr, cg, cb] = [
+            icon.data[center],
+            icon.data[center + 1],
+            icon.data[center + 2],
+            icon.data[center + 3],
+        ];
+        assert!(ca >= 150, "center stamen alpha too low: {ca}");
+        assert!(
+            cg > cr && cr > cb && cb < 100,
+            "center stamen should be fluorescent lime, got ARGB=[{ca}, {cr}, {cg}, {cb}]"
+        );
+    }
+}
