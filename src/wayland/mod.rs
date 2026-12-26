@@ -477,7 +477,11 @@ impl DaemonState {
             && tb.wl_surface() == surface
         {
             if let Some(pin) = self.pins.iter().find(|p| p.id == tb.pin_id) {
-                return tb.cursor_shape_at(pin.editor.toolbar_state(), pos);
+                return tb.cursor_shape_at(
+                    pin.editor.toolbar_state(),
+                    pin.editor.toolbar_drag,
+                    pos,
+                );
             }
             return Shape::Default;
         }
@@ -3084,7 +3088,25 @@ impl PointerHandler for DaemonState {
                 });
                 match event.kind {
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                        if let (Some(tb), Some(st)) = (&mut self.pin_toolbar, tb_state) {
+                        let is_tb_dragging = pin_id.is_some_and(|id| {
+                            self.pins
+                                .iter()
+                                .find(|p| p.id == id)
+                                .is_some_and(|p| p.editor.is_toolbar_dragging())
+                        });
+                        if is_tb_dragging {
+                            if let (Some(id), Some(st), Some(tb)) =
+                                (pin_id, tb_state, &mut self.pin_toolbar)
+                            {
+                                let layout = tb.layout(st);
+                                if let Some(pin) = self.pins.iter_mut().find(|p| p.id == id)
+                                    && pin.editor.update_toolbar_drag(&layout, event.position)
+                                {
+                                    pin.mark_dirty();
+                                    tb.needs_redraw = true;
+                                }
+                            }
+                        } else if let (Some(tb), Some(st)) = (&mut self.pin_toolbar, tb_state) {
                             let hit = tb.hit_test(st, event.position);
                             if tb.hovered != hit {
                                 tb.hovered = hit;
@@ -3102,12 +3124,35 @@ impl PointerHandler for DaemonState {
                     }
                     PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
                         if let (Some(id), Some(st)) = (pin_id, tb_state)
-                            && let Some(hit) = self
-                                .pin_toolbar
-                                .as_ref()
-                                .and_then(|tb| tb.hit_test(st, event.position))
+                            && let Some(layout) = self.pin_toolbar.as_ref().map(|tb| tb.layout(st))
+                            && let Some(hit) = layout.hit_test(event.position.0, event.position.1)
                         {
-                            self.handle_pin_toolbar_hit(id, hit, Some(serial));
+                            if matches!(
+                                hit,
+                                ToolbarHit::Slider(_)
+                                    | ToolbarHit::PickerSv
+                                    | ToolbarHit::PickerHue
+                            ) {
+                                if let Some(pin) = self.pins.iter_mut().find(|p| p.id == id)
+                                    && pin.editor.begin_toolbar_drag(&layout, hit, event.position)
+                                {
+                                    pin.mark_dirty();
+                                }
+                                if let Some(tb) = &mut self.pin_toolbar {
+                                    tb.needs_redraw = true;
+                                }
+                            } else {
+                                self.handle_pin_toolbar_hit(id, hit, Some(serial));
+                            }
+                        }
+                    }
+                    PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                        if let Some(id) = pin_id
+                            && let Some(pin) = self.pins.iter_mut().find(|p| p.id == id)
+                            && pin.editor.end_toolbar_drag()
+                            && let Some(tb) = &mut self.pin_toolbar
+                        {
+                            tb.needs_redraw = true;
                         }
                     }
                     _ => {}

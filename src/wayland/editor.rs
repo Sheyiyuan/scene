@@ -12,8 +12,8 @@ use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Rect, Stroke, Tra
 use crate::{
     annotate::{
         self, Annotation, AnnotationDoc, AnnotationKind, AnnotationStyle, AnnotationTool,
-        LOUPE_MAX_HALF, LOUPE_MIN_HALF, LoupePart, LoupeShape, PALETTE, PreviewViewport, ShapeFill,
-        StrokePreset,
+        LOUPE_SRC_MAX_HALF, LOUPE_SRC_MIN_HALF, LoupePart, LoupeShape, PICKER_PRESETS,
+        PreviewViewport, StrokePreset,
     },
     image_io::RgbaImage,
     ime::{CaretRectLogical, TextInputState},
@@ -21,14 +21,17 @@ use crate::{
     theme::{self, ACCENT_LIME},
 };
 
-use super::toolbar::{ToolbarHit, ToolbarState};
+use super::toolbar::{
+    ColorChannel, SliderKind, ToolbarDrag, ToolbarHit, ToolbarLayout, ToolbarState, hsv_to_rgb,
+    rgb_to_hsv,
+};
 
 const DOUBLE_CLICK_MAX_MS: u64 = 320;
 const DOUBLE_CLICK_MAX_DIST: f32 = 8.0;
-const DEFAULT_LOUPE_CIRCLE_RADIUS: f32 = 68.0;
-const DEFAULT_LOUPE_RECT_HALF_W: f32 = 80.0;
-const DEFAULT_LOUPE_RECT_HALF_H: f32 = 50.0;
-const LOUPE_CLICK_DRAG_THRESHOLD: f32 = 8.0;
+const DEFAULT_LOUPE_CIRCLE_SRC_R: f32 = 28.0;
+const DEFAULT_LOUPE_RECT_SRC_RX: f32 = 36.0;
+const DEFAULT_LOUPE_RECT_SRC_RY: f32 = 22.0;
+const LOUPE_CLICK_DRAG_THRESHOLD: f32 = 6.0;
 
 /// Live multiline text editing session backed by [`TextInputState`] (`zwp_text_input_v3`).
 #[derive(Debug, Clone)]
@@ -373,6 +376,11 @@ pub struct CanvasEditor {
     pub draft: Option<Annotation>,
     pub selected_item: Option<usize>,
     pub text_session: Option<TextEditSession>,
+    pub active_color_channel: ColorChannel,
+    pub color_picker_open: bool,
+    pub picker_hsv: (f32, f32, f32),
+    pub toolbar_drag: Option<ToolbarDrag>,
+    toolbar_drag_snapshot_pushed: bool,
     allow_none_tool: bool,
     drag: Option<EditorDrag>,
     last_click: Option<(Instant, f32, f32)>,
@@ -384,13 +392,20 @@ impl CanvasEditor {
     /// - `allow_none_tool = true`: used in `CaptureOverlay` screenshot mode (`None` = selection adjust).
     /// - `allow_none_tool = false`: used in `PinWindow` annotation mode and standalone `scene annotate`.
     pub fn new(allow_none_tool: bool, initial_tool: Option<AnnotationTool>) -> Self {
+        let style = AnnotationStyle::default();
+        let picker_hsv = rgb_to_hsv(style.color[0], style.color[1], style.color[2]);
         Self {
             doc: AnnotationDoc::new(),
             active_tool: initial_tool,
-            style: AnnotationStyle::default(),
+            style,
             draft: None,
             selected_item: None,
             text_session: None,
+            active_color_channel: ColorChannel::Stroke,
+            color_picker_open: false,
+            picker_hsv,
+            toolbar_drag: None,
+            toolbar_drag_snapshot_pushed: false,
             allow_none_tool,
             drag: None,
             last_click: None,
@@ -432,29 +447,44 @@ impl CanvasEditor {
         )
     }
 
+    /// Return `true` when actively dragging a toolbar slider or HSV color picker widget.
+    pub fn is_toolbar_dragging(&self) -> bool {
+        self.toolbar_drag.is_some()
+    }
+
     pub fn toolbar_state(&self) -> ToolbarState {
         let selected_item = self.selected_item.and_then(|idx| self.doc.get(idx));
-        let selected_item_is_shape = matches!(
-            selected_item.map(|a| &a.kind),
-            Some(AnnotationKind::Rect { .. } | AnnotationKind::Ellipse { .. })
-        );
-        let selected_item_is_loupe = matches!(
-            selected_item.map(|a| &a.kind),
-            Some(AnnotationKind::Loupe { .. })
-        );
+        let selected_item_tool = selected_item.map(|a| annotation_tool_for_kind(&a.kind));
         let style = selected_item
             .map(|a| a.style)
             .or_else(|| self.text_session.as_ref().map(|t| t.style))
             .unwrap_or(self.style);
         ToolbarState {
             active_tool: self.active_tool,
+            selected_item_tool,
             style,
             can_undo: self.doc.can_undo(),
             can_redo: self.doc.can_redo(),
-            selected_item_active: selected_item.is_some(),
-            selected_item_is_shape,
-            selected_item_is_loupe,
+            active_color_channel: self.active_color_channel,
+            color_picker_open: self.color_picker_open,
+            picker_hsv: self.picker_hsv,
         }
+    }
+
+    fn effective_color_channel(&self) -> ColorChannel {
+        if self.toolbar_state().has_dual_color_slots() {
+            self.active_color_channel
+        } else {
+            ColorChannel::Stroke
+        }
+    }
+
+    fn sync_picker_hsv_from_current_channel(&mut self) {
+        let rgba = self.toolbar_state().active_channel_rgba();
+        let (h, s, v) = rgb_to_hsv(rgba[0], rgba[1], rgba[2]);
+        // Preserve previous hue when color is near achromatic so the Hue slider doesn't jump.
+        let keep_h = if s < 0.01 { self.picker_hsv.0 } else { h };
+        self.picker_hsv = (keep_h, s, v);
     }
 
     /// Select a tool. Clicking an already-active drawing tool toggles back to `Select` (or `None`
@@ -464,6 +494,9 @@ impl CanvasEditor {
         let ended_text = self.commit_text_session();
         self.draft = None;
         self.drag = None;
+        self.toolbar_drag = None;
+        self.toolbar_drag_snapshot_pushed = false;
+        self.color_picker_open = false;
 
         if toggle_off && self.active_tool == Some(tool) {
             if self.allow_none_tool {
@@ -482,12 +515,80 @@ impl CanvasEditor {
         if self.active_tool != Some(AnnotationTool::Select) {
             self.selected_item = None;
         }
+        if !self.toolbar_state().has_dual_color_slots() {
+            self.active_color_channel = ColorChannel::Stroke;
+        }
+        self.sync_picker_hsv_from_current_channel();
         ended_text
     }
 
-    /// Apply a toolbar click hit (tool/undo/redo/color/stroke/loupe-zoom).
+    /// Begin a continuous drag on a [`SnapSlider`], HSV SV square, or Hue bar.
     ///
-    /// Returns `(handled, ended_text_session)`. Action buttons are left for the host to execute.
+    /// Returns `true` if `hit` started a toolbar drag and immediately updated state.
+    pub fn begin_toolbar_drag(
+        &mut self,
+        layout: &ToolbarLayout,
+        hit: ToolbarHit,
+        pos: (f64, f64),
+    ) -> bool {
+        let drag = match hit {
+            ToolbarHit::Slider(kind) => ToolbarDrag::Slider(kind),
+            ToolbarHit::PickerSv => ToolbarDrag::SvSquare,
+            ToolbarHit::PickerHue => ToolbarDrag::HueBar,
+            _ => return false,
+        };
+        self.toolbar_drag = Some(drag);
+        self.toolbar_drag_snapshot_pushed = false;
+        let _ = self.update_toolbar_drag(layout, pos);
+        true
+    }
+
+    /// Continue an active toolbar slider or HSV picker drag at surface-local `pos`.
+    pub fn update_toolbar_drag(&mut self, layout: &ToolbarLayout, pos: (f64, f64)) -> bool {
+        let Some(drag) = self.toolbar_drag else {
+            return false;
+        };
+        match drag {
+            ToolbarDrag::Slider(kind) => {
+                let Some(slider) = layout.slider(kind) else {
+                    return false;
+                };
+                let value = slider.value_from_x(pos.0 as f32);
+                self.apply_slider_value(kind, value, true)
+            }
+            ToolbarDrag::SvSquare => {
+                let Some((rx, ry, rw, rh)) = layout.sv_rect() else {
+                    return false;
+                };
+                let s = ((pos.0 as f32 - rx) / rw.max(1.0)).clamp(0.0, 1.0);
+                let v = (1.0 - (pos.1 as f32 - ry) / rh.max(1.0)).clamp(0.0, 1.0);
+                self.picker_hsv.1 = s;
+                self.picker_hsv.2 = v;
+                let rgb = hsv_to_rgb(self.picker_hsv.0, s, v);
+                self.apply_active_channel_rgb(rgb, true)
+            }
+            ToolbarDrag::HueBar => {
+                let Some((rx, _ry, rw, _rh)) = layout.hue_rect() else {
+                    return false;
+                };
+                let h = (((pos.0 as f32 - rx) / rw.max(1.0)).clamp(0.0, 1.0)) * 360.0;
+                self.picker_hsv.0 = h;
+                let rgb = hsv_to_rgb(h, self.picker_hsv.1, self.picker_hsv.2);
+                self.apply_active_channel_rgb(rgb, true)
+            }
+        }
+    }
+
+    /// End an active toolbar slider or HSV picker drag. Returns `true` if a drag was active.
+    pub fn end_toolbar_drag(&mut self) -> bool {
+        self.toolbar_drag_snapshot_pushed = false;
+        self.toolbar_drag.take().is_some()
+    }
+
+    /// Apply a discrete toolbar click hit (tool/undo/redo/color-slot/picker-toggle/preset/loupe-shape).
+    ///
+    /// Returns `(handled, ended_text_session)`. Action buttons are left for the host to execute;
+    /// slider/SV/Hue drags should be routed via [`Self::begin_toolbar_drag`].
     pub fn apply_toolbar_hit(&mut self, hit: ToolbarHit) -> (bool, bool) {
         match hit {
             ToolbarHit::Tool(tool) => {
@@ -497,41 +598,135 @@ impl CanvasEditor {
             ToolbarHit::Undo => {
                 let ended = self.commit_text_session();
                 self.undo();
+                self.sync_picker_hsv_from_current_channel();
                 (true, ended)
             }
             ToolbarHit::Redo => {
                 let ended = self.commit_text_session();
                 self.redo();
+                self.sync_picker_hsv_from_current_channel();
                 (true, ended)
             }
-            ToolbarHit::Color(idx) => {
-                if let Some(&color) = PALETTE.get(idx) {
-                    self.set_color(color);
+            ToolbarHit::ColorSlot(channel) => {
+                if self.effective_color_channel() == channel {
+                    self.color_picker_open = !self.color_picker_open;
+                } else {
+                    self.active_color_channel = channel;
+                }
+                self.sync_picker_hsv_from_current_channel();
+                (true, false)
+            }
+            ToolbarHit::ColorPickerToggle => {
+                self.color_picker_open = !self.color_picker_open;
+                if self.color_picker_open {
+                    self.sync_picker_hsv_from_current_channel();
                 }
                 (true, false)
             }
-            ToolbarHit::Stroke(preset) => {
-                self.set_stroke_preset(preset);
-                (true, false)
-            }
-            ToolbarHit::ShapeFill(fill) => {
-                self.set_shape_fill(fill);
+            ToolbarHit::PickerPreset(idx) => {
+                if let Some(&preset) = PICKER_PRESETS.get(idx) {
+                    let (h, s, v) = rgb_to_hsv(preset[0], preset[1], preset[2]);
+                    self.picker_hsv = (h, s, v);
+                    let _ = self.apply_active_channel_rgb([preset[0], preset[1], preset[2]], false);
+                }
                 (true, false)
             }
             ToolbarHit::LoupeShape(shape) => {
                 self.set_loupe_shape(shape);
                 (true, false)
             }
-            ToolbarHit::LoupeZoom(zoom) => {
-                self.set_loupe_zoom(zoom);
-                (true, false)
-            }
+            ToolbarHit::Slider(_) | ToolbarHit::PickerSv | ToolbarHit::PickerHue => (true, false),
             ToolbarHit::Action(_) => (false, false),
         }
     }
 
+    fn apply_style_change(
+        &mut self,
+        is_drag: bool,
+        mutator: impl Fn(&mut AnnotationStyle),
+    ) -> bool {
+        let mut next_default = self.style;
+        mutator(&mut next_default);
+        let default_changed = next_default != self.style;
+        self.style = next_default;
+
+        if let Some(ts) = &mut self.text_session {
+            mutator(&mut ts.style);
+        }
+
+        let mut item_changed = false;
+        if let Some(idx) = self.selected_item
+            && let Some(item) = self.doc.get(idx)
+        {
+            let mut next_item = item.style;
+            mutator(&mut next_item);
+            if next_item != item.style {
+                let push = if is_drag {
+                    if !self.toolbar_drag_snapshot_pushed {
+                        self.toolbar_drag_snapshot_pushed = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                };
+                self.doc.set_item_style_with_snapshot(idx, next_item, push);
+                item_changed = true;
+            }
+        }
+        default_changed || item_changed
+    }
+
+    fn apply_active_channel_rgb(&mut self, rgb: [u8; 3], is_drag: bool) -> bool {
+        let channel = self.effective_color_channel();
+        self.apply_style_change(is_drag, |st| match channel {
+            ColorChannel::Stroke => {
+                let alpha = if st.color[3] == 0 { 255 } else { st.color[3] };
+                st.color = [rgb[0], rgb[1], rgb[2], alpha];
+            }
+            ColorChannel::Fill => {
+                // When picking a fill color while fill was completely transparent, auto-raise
+                // opacity to ~50% (128) so the user immediately sees the chosen fill color.
+                let alpha = if st.fill_color[3] == 0 {
+                    128
+                } else {
+                    st.fill_color[3]
+                };
+                st.fill_color = [rgb[0], rgb[1], rgb[2], alpha];
+            }
+        })
+    }
+
+    fn apply_slider_value(&mut self, kind: SliderKind, value: f32, is_drag: bool) -> bool {
+        let channel = self.effective_color_channel();
+        self.apply_style_change(is_drag, |st| match kind {
+            SliderKind::StrokeWidth => {
+                *st = st.with_stroke_width(value);
+            }
+            SliderKind::Opacity => {
+                let alpha = (value.clamp(0.0, 100.0) * 255.0 / 100.0).round() as u8;
+                match channel {
+                    ColorChannel::Stroke => st.color[3] = alpha,
+                    ColorChannel::Fill => st.fill_color[3] = alpha,
+                }
+            }
+            SliderKind::FontSize => {
+                *st = st.with_font_size(value);
+            }
+            SliderKind::MosaicBlock => {
+                *st = st.with_mosaic_block(value.round().max(4.0) as u32);
+            }
+            SliderKind::LoupeZoom => {
+                *st = st.with_loupe_zoom(value);
+            }
+        })
+    }
+
     pub fn set_color(&mut self, color: [u8; 4]) {
         self.style.color = color;
+        let (h, s, v) = rgb_to_hsv(color[0], color[1], color[2]);
+        self.picker_hsv = (h, s, v);
         if let Some(ts) = &mut self.text_session {
             ts.style.color = color;
         }
@@ -540,6 +735,17 @@ impl CanvasEditor {
         {
             let mut next = item.style;
             next.color = color;
+            self.doc.set_item_style(idx, next);
+        }
+    }
+
+    pub fn set_fill_color(&mut self, fill_color: [u8; 4]) {
+        self.style.fill_color = fill_color;
+        if let Some(idx) = self.selected_item
+            && let Some(item) = self.doc.get(idx)
+        {
+            let mut next = item.style;
+            next.fill_color = fill_color;
             self.doc.set_item_style(idx, next);
         }
     }
@@ -560,16 +766,6 @@ impl CanvasEditor {
             let mut next = item.style;
             next.apply_preset(preset);
             next.mosaic_block = self.style.mosaic_block;
-            self.doc.set_item_style(idx, next);
-        }
-    }
-
-    pub fn set_shape_fill(&mut self, fill: ShapeFill) {
-        self.style = self.style.with_shape_fill(fill);
-        if let Some(idx) = self.selected_item
-            && let Some(item) = self.doc.get(idx)
-        {
-            let next = item.style.with_shape_fill(fill);
             self.doc.set_item_style(idx, next);
         }
     }
@@ -664,6 +860,9 @@ impl CanvasEditor {
         canvas_w: f32,
         canvas_h: f32,
     ) -> EditorPointerEvent {
+        // Close any open HSV picker popover as soon as the user interacts with the canvas.
+        self.color_picker_open = false;
+
         // 1. If currently editing text, clicking elsewhere commits the text first.
         if self.text_session.is_some() {
             self.commit_text_session();
@@ -712,6 +911,7 @@ impl CanvasEditor {
                         return EditorPointerEvent::StartedTextEdit;
                     }
                     self.selected_item = Some(idx);
+                    self.sync_picker_hsv_from_current_channel();
                     self.drag = Some(EditorDrag::MoveItem {
                         idx,
                         loupe_part,
@@ -896,16 +1096,16 @@ impl CanvasEditor {
                     if dx.max(dy) < 1.0 {
                         return false;
                     }
-                    let vcx = (sx + cx) * 0.5;
-                    let vcy = (sy + cy) * 0.5;
-                    let (vrx, vry) = match self.style.loupe_shape {
+                    let scx = (sx + cx) * 0.5;
+                    let scy = (sy + cy) * 0.5;
+                    let (srx, sry) = match self.style.loupe_shape {
                         LoupeShape::Circle => {
-                            let r = (dx.max(dy) * 0.5).clamp(4.0, LOUPE_MAX_HALF);
+                            let r = (dx.max(dy) * 0.5).clamp(2.0, LOUPE_SRC_MAX_HALF);
                             (r, r)
                         }
                         LoupeShape::RoundedRect => (
-                            (dx * 0.5).clamp(4.0, LOUPE_MAX_HALF),
-                            (dy * 0.5).clamp(4.0, LOUPE_MAX_HALF),
+                            (dx * 0.5).clamp(2.0, LOUPE_SRC_MAX_HALF),
+                            (dy * 0.5).clamp(2.0, LOUPE_SRC_MAX_HALF),
                         ),
                     };
                     self.draft = Some(Annotation {
@@ -913,12 +1113,12 @@ impl CanvasEditor {
                         style: self.style,
                         kind: AnnotationKind::Loupe {
                             shape: self.style.loupe_shape,
-                            src_cx: vcx,
-                            src_cy: vcy,
-                            view_cx: vcx,
-                            view_cy: vcy,
-                            view_rx: vrx,
-                            view_ry: vry,
+                            src_cx: scx,
+                            src_cy: scy,
+                            src_rx: srx,
+                            src_ry: sry,
+                            view_cx: scx,
+                            view_cy: scy,
                             zoom: self.style.loupe_zoom,
                         },
                     });
@@ -1004,43 +1204,44 @@ impl CanvasEditor {
                 let diag = (cur_x - start_x).hypot(cur_y - start_y);
                 let shape = self.style.loupe_shape;
                 let kind = if diag < LOUPE_CLICK_DRAG_THRESHOLD {
-                    let (vrx, vry) = match shape {
+                    let (srx, sry) = match shape {
                         LoupeShape::Circle => {
-                            (DEFAULT_LOUPE_CIRCLE_RADIUS, DEFAULT_LOUPE_CIRCLE_RADIUS)
+                            (DEFAULT_LOUPE_CIRCLE_SRC_R, DEFAULT_LOUPE_CIRCLE_SRC_R)
                         }
                         LoupeShape::RoundedRect => {
-                            (DEFAULT_LOUPE_RECT_HALF_W, DEFAULT_LOUPE_RECT_HALF_H)
+                            (DEFAULT_LOUPE_RECT_SRC_RX, DEFAULT_LOUPE_RECT_SRC_RY)
                         }
                     };
                     AnnotationKind::loupe_in_place_shaped(
                         shape,
                         start_x,
                         start_y,
-                        vrx,
-                        vry,
+                        srx,
+                        sry,
                         self.style.loupe_zoom,
                     )
                 } else {
-                    let vcx = (start_x + cur_x) * 0.5;
-                    let vcy = (start_y + cur_y) * 0.5;
+                    let scx = (start_x + cur_x) * 0.5;
+                    let scy = (start_y + cur_y) * 0.5;
                     let dx = (cur_x - start_x).abs();
                     let dy = (cur_y - start_y).abs();
-                    let (vrx, vry) = match shape {
+                    let (srx, sry) = match shape {
                         LoupeShape::Circle => {
-                            let r = (dx.max(dy) * 0.5).clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
+                            let r =
+                                (dx.max(dy) * 0.5).clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
                             (r, r)
                         }
                         LoupeShape::RoundedRect => (
-                            (dx * 0.5).clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF),
-                            (dy * 0.5).clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF),
+                            (dx * 0.5).clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF),
+                            (dy * 0.5).clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF),
                         ),
                     };
                     AnnotationKind::loupe_in_place_shaped(
                         shape,
-                        vcx,
-                        vcy,
-                        vrx,
-                        vry,
+                        scx,
+                        scy,
+                        srx,
+                        sry,
                         self.style.loupe_zoom,
                     )
                 };
@@ -1170,6 +1371,20 @@ impl CanvasEditor {
         self.text_session
             .as_mut()
             .map(|session| session.draw_on_pixmap(pixmap, vp, text))
+    }
+}
+
+fn annotation_tool_for_kind(kind: &AnnotationKind) -> AnnotationTool {
+    match kind {
+        AnnotationKind::Rect { .. } => AnnotationTool::Rect,
+        AnnotationKind::Ellipse { .. } => AnnotationTool::Ellipse,
+        AnnotationKind::Arrow { .. } => AnnotationTool::Arrow,
+        AnnotationKind::Freehand { .. } => AnnotationTool::Freehand,
+        AnnotationKind::Highlighter { .. } => AnnotationTool::Highlighter,
+        AnnotationKind::StepBadge { .. } => AnnotationTool::StepBadge,
+        AnnotationKind::Mosaic { .. } => AnnotationTool::Mosaic,
+        AnnotationKind::Loupe { .. } => AnnotationTool::Loupe,
+        AnnotationKind::Text { .. } => AnnotationTool::Text,
     }
 }
 
@@ -1316,7 +1531,9 @@ mod tests {
     }
 
     #[test]
-    fn loupe_rounded_rect_drag_create_quick_click_and_large_resize() {
+    fn loupe_source_first_drag_create_quick_click_zoom_and_resize() {
+        use crate::annotate::loupe_view_radii;
+
         let mut ed = CanvasEditor::new(false, Some(AnnotationTool::Loupe));
         ed.set_loupe_shape(LoupeShape::RoundedRect);
 
@@ -1327,8 +1544,9 @@ mod tests {
         );
         assert!(ed.draft.is_none());
 
-        // 2. Dragging grows a RoundedRect Loupe smoothly across the diagonal box.
-        assert!(ed.on_motion(360.0, 220.0));
+        // 2. Dragging across (100,80)..(180,140) defines the exact SOURCE region:
+        //    src_cx=140, src_cy=110, src_rx=40, src_ry=30 -> at 2.5x, view=(100, 75)!
+        assert!(ed.on_motion(180.0, 140.0));
         assert!(matches!(
             ed.draft.as_ref().map(|a| &a.kind),
             Some(AnnotationKind::Loupe {
@@ -1342,83 +1560,134 @@ mod tests {
 
         let AnnotationKind::Loupe {
             shape,
+            src_cx,
+            src_cy,
+            src_rx,
+            src_ry,
             view_cx,
             view_cy,
-            view_rx,
-            view_ry,
-            ..
+            zoom,
         } = ed.doc.get(0).unwrap().kind
         else {
             panic!("expected loupe");
         };
         assert_eq!(shape, LoupeShape::RoundedRect);
-        assert!((view_cx - 230.0).abs() < 0.1);
-        assert!((view_cy - 150.0).abs() < 0.1);
-        assert!((view_rx - 130.0).abs() < 0.1);
-        assert!((view_ry - 70.0).abs() < 0.1);
+        assert!((src_cx - 140.0).abs() < 0.1);
+        assert!((src_cy - 110.0).abs() < 0.1);
+        assert!((src_rx - 40.0).abs() < 0.1);
+        assert!((src_ry - 30.0).abs() < 0.1);
+        assert!((view_cx - 140.0).abs() < 0.1);
+        assert!((view_cy - 110.0).abs() < 0.1);
+        let (vx, vy) = loupe_view_radii(src_rx, src_ry, zoom);
+        assert!((vx - 100.0).abs() < 0.1);
+        assert!((vy - 75.0).abs() < 0.1);
 
-        // 3. Grab the bottom-right ResizeHandle at (360, 220) and stretch past 500px half-width!
-        assert_eq!(
-            ed.on_press(360.0, 220.0, 2000.0, 1200.0),
-            EditorPointerEvent::Handled
-        );
-        assert!(ed.is_resizing_loupe());
-        assert!(ed.on_motion(830.0, 510.0));
-        assert!(ed.on_release());
-        assert!(!ed.is_resizing_loupe());
-
+        // 3. Changing zoom to 4.0x keeps src_rx/src_ry untouched while scaling view to (160, 120).
+        ed.set_loupe_zoom(4.0);
         let AnnotationKind::Loupe {
-            view_rx: rx2,
-            view_ry: ry2,
+            src_rx: srx_after_zoom,
+            src_ry: sry_after_zoom,
+            zoom: z2,
             ..
         } = ed.doc.get(0).unwrap().kind
         else {
             panic!("expected loupe");
         };
-        assert!((rx2 - 600.0).abs() < 0.5);
-        assert!((ry2 - 360.0).abs() < 0.5);
+        assert!((srx_after_zoom - 40.0).abs() < 0.1);
+        assert!((sry_after_zoom - 30.0).abs() < 0.1);
+        let (vx2, vy2) = loupe_view_radii(srx_after_zoom, sry_after_zoom, z2);
+        assert!((vx2 - 160.0).abs() < 0.1);
+        assert!((vy2 - 120.0).abs() < 0.1);
 
-        // 4. Quick click without drag creates a 160x100 default RoundedRect loupe.
+        // 4. Grab the bottom-right ResizeHandle at (140+160, 110+120) = (300, 230) and drag to (740, 510):
+        //    view half-extents become (600, 400) -> src half-extents become (150, 100) at 4x!
+        assert_eq!(
+            ed.on_press(300.0, 230.0, 2000.0, 1200.0),
+            EditorPointerEvent::Handled
+        );
+        assert!(ed.is_resizing_loupe());
+        assert!(ed.on_motion(740.0, 510.0));
+        assert!(ed.on_release());
+        assert!(!ed.is_resizing_loupe());
+
+        let AnnotationKind::Loupe {
+            src_rx: srx3,
+            src_ry: sry3,
+            ..
+        } = ed.doc.get(0).unwrap().kind
+        else {
+            panic!("expected loupe");
+        };
+        assert!((srx3 - 150.0).abs() < 0.5);
+        assert!((sry3 - 100.0).abs() < 0.5);
+
+        // 5. Quick click without drag creates default RoundedRect source (36, 22) -> 180x110 view at 2.5x.
         let mut ed2 = CanvasEditor::new(false, Some(AnnotationTool::Loupe));
         ed2.set_loupe_shape(LoupeShape::RoundedRect);
         ed2.on_press(400.0, 300.0, 1000.0, 800.0);
         ed2.on_release();
         let AnnotationKind::Loupe {
             shape: s2,
-            view_rx: qrx,
-            view_ry: qry,
+            src_rx: qrx,
+            src_ry: qry,
             ..
         } = ed2.doc.get(0).unwrap().kind
         else {
             panic!("expected loupe");
         };
         assert_eq!(s2, LoupeShape::RoundedRect);
-        assert!((qrx - 80.0).abs() < 0.1);
-        assert!((qry - 50.0).abs() < 0.1);
+        assert!((qrx - 36.0).abs() < 0.1);
+        assert!((qry - 22.0).abs() < 0.1);
     }
 
     #[test]
-    fn shape_fill_toolbar_hit_updates_selected_rect_with_undo() {
+    fn independent_stroke_fill_channel_and_picker_drag_collapse_to_single_undo() {
+        use crate::geometry::RectI;
+        use crate::wayland::toolbar::{ToolbarLayout, ToolbarMode};
+
         let mut ed = CanvasEditor::new(false, Some(AnnotationTool::Rect));
         ed.on_press(20.0, 20.0, 400.0, 300.0);
         ed.on_motion(120.0, 90.0);
         ed.on_release();
         assert_eq!(ed.doc.len(), 1);
-        assert_eq!(ed.doc.get(0).unwrap().style.shape_fill, ShapeFill::Outline);
+        assert_eq!(ed.doc.get(0).unwrap().style.fill_color[3], 0);
 
         ed.select_tool(AnnotationTool::Select, false);
-        // Click on top edge of outline rect to select it.
         ed.on_press(70.0, 20.0, 400.0, 300.0);
         ed.on_release();
         assert_eq!(ed.selected_item, Some(0));
-        assert!(ed.toolbar_state().show_shape_fill());
 
-        let (handled, _) = ed.apply_toolbar_hit(ToolbarHit::ShapeFill(ShapeFill::Solid));
-        assert!(handled);
-        assert_eq!(ed.doc.get(0).unwrap().style.shape_fill, ShapeFill::Solid);
+        // Switch to Fill channel, open HSV picker, and pick a preset color -> auto-raises fill alpha!
+        ed.apply_toolbar_hit(ToolbarHit::ColorSlot(ColorChannel::Fill));
+        assert_eq!(ed.active_color_channel, ColorChannel::Fill);
+        ed.apply_toolbar_hit(ToolbarHit::ColorSlot(ColorChannel::Fill));
+        assert!(ed.color_picker_open);
+        ed.apply_toolbar_hit(ToolbarHit::PickerPreset(4)); // Cyan
+        let fill_after = ed.doc.get(0).unwrap().style.fill_color;
+        assert_eq!(&fill_after[..3], &[56, 189, 248]);
+        assert!(fill_after[3] > 0);
 
-        // Undo reverts fill mode back to Outline.
+        // Dragging the StrokeWidth slider across multiple motion steps collapses into a single undo!
+        let layout = ToolbarLayout::compute_for_overlay(
+            RectI::new(20, 20, 400, 300),
+            1280,
+            720,
+            ToolbarMode::Overlay,
+            ed.toolbar_state(),
+        );
+        let sl = layout.slider(SliderKind::StrokeWidth).unwrap();
+        let x0 = sl.x_from_value(0.0);
+        assert!(ed.begin_toolbar_drag(
+            &layout,
+            ToolbarHit::Slider(SliderKind::StrokeWidth),
+            (sl.x_from_value(8.0) as f64, sl.center_y as f64),
+        ));
+        assert!(ed.update_toolbar_drag(&layout, (x0 as f64, sl.center_y as f64)));
+        assert!(ed.end_toolbar_drag());
+        assert_eq!(ed.doc.get(0).unwrap().style.stroke_width, 0.0);
+
+        // Single undo restores stroke_width from before the entire slider drag.
         assert!(ed.undo());
-        assert_eq!(ed.doc.get(0).unwrap().style.shape_fill, ShapeFill::Outline);
+        assert!((ed.doc.get(0).unwrap().style.stroke_width - 3.5).abs() < 0.01);
     }
 }

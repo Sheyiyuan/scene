@@ -42,8 +42,8 @@ use super::{
     DaemonState, ScaleTarget,
     editor::CanvasEditor,
     toolbar::{
-        ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState, cursor_shape_for_toolbar_hit,
-        draw_tooltip,
+        ToolbarDrag, ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState,
+        cursor_shape_for_toolbar_drag, cursor_shape_for_toolbar_hit, draw_tooltip,
     },
 };
 
@@ -1001,6 +1001,14 @@ impl PinToolbarSurface {
                 ah.ceil() as i32,
             );
         }
+        if let Some((px, py, pw, ph)) = layout.picker_rect {
+            region.add(
+                px.floor() as i32,
+                py.floor() as i32,
+                pw.ceil() as i32,
+                ph.ceil() as i32,
+            );
+        }
         self.layer
             .wl_surface()
             .set_input_region(Some(region.wl_region()));
@@ -1049,7 +1057,15 @@ impl PinToolbarSurface {
         self.layout(state).hit_test(pos.0, pos.1)
     }
 
-    pub fn cursor_shape_at(&self, state: ToolbarState, pos: (f64, f64)) -> Shape {
+    pub fn cursor_shape_at(
+        &self,
+        state: ToolbarState,
+        drag: Option<ToolbarDrag>,
+        pos: (f64, f64),
+    ) -> Shape {
+        if let Some(td) = drag {
+            return cursor_shape_for_toolbar_drag(td);
+        }
         if let Some(hit) = self.hit_test(state, pos) {
             cursor_shape_for_toolbar_hit(hit, state.can_undo, state.can_redo)
         } else {

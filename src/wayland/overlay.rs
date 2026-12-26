@@ -43,7 +43,8 @@ use super::{
     DaemonState, ScaleTarget,
     editor::{CanvasEditor, EditorPointerEvent},
     toolbar::{
-        ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode, cursor_shape_for_toolbar_hit,
+        ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode, cursor_shape_for_toolbar_drag,
+        cursor_shape_for_toolbar_hit,
     },
 };
 
@@ -576,6 +577,20 @@ impl CaptureOverlay {
             rect,
         } = self.phase
             && sel_mon == monitor_idx
+            && self.editor.is_toolbar_dragging()
+        {
+            let layout = self.toolbar_layout(monitor_idx, rect);
+            if self.editor.update_toolbar_drag(&layout, pos) {
+                self.mark_dirty(monitor_idx);
+            }
+            return;
+        }
+
+        if let OverlayPhase::Selected {
+            monitor_idx: sel_mon,
+            rect,
+        } = self.phase
+            && sel_mon == monitor_idx
             && self.editor.is_dragging()
         {
             let cx = pos.0 as f32 - rect.x as f32;
@@ -669,6 +684,13 @@ impl CaptureOverlay {
                         };
                         return OverlayPointerOutcome::TriggerAction(action);
                     }
+                    ToolbarHit::Slider(_) | ToolbarHit::PickerSv | ToolbarHit::PickerHue => {
+                        if self.editor.begin_toolbar_drag(&layout, hit, pos) {
+                            self.update_hover_state(monitor_idx, pos);
+                            self.mark_dirty(monitor_idx);
+                        }
+                        return OverlayPointerOutcome::None;
+                    }
                     other => {
                         let (_, ended_text) = self.editor.apply_toolbar_hit(other);
                         self.update_hover_state(monitor_idx, pos);
@@ -682,6 +704,12 @@ impl CaptureOverlay {
                 }
             }
             if layout.contains_any_capsule(pos.0, pos.1) {
+                return OverlayPointerOutcome::None;
+            }
+            if self.editor.color_picker_open {
+                self.editor.color_picker_open = false;
+                self.update_hover_state(monitor_idx, pos);
+                self.mark_dirty(monitor_idx);
                 return OverlayPointerOutcome::None;
             }
 
@@ -814,6 +842,12 @@ impl CaptureOverlay {
         self.cursor_monitor = Some(monitor_idx);
         self.cursor_pos = pos;
 
+        if self.editor.end_toolbar_drag() {
+            self.update_hover_state(monitor_idx, pos);
+            self.mark_dirty(monitor_idx);
+            return OverlayPointerOutcome::None;
+        }
+
         if self.editor.is_dragging() {
             if self.editor.on_release() {
                 self.mark_dirty(monitor_idx);
@@ -879,6 +913,11 @@ impl CaptureOverlay {
     }
 
     pub fn on_right_press(&mut self) -> OverlayPointerOutcome {
+        if self.editor.color_picker_open {
+            self.editor.color_picker_open = false;
+            self.mark_all_dirty();
+            return OverlayPointerOutcome::None;
+        }
         if self.editor.cancel_text_session() {
             self.mark_all_dirty();
             return OverlayPointerOutcome::ImeDisable;
@@ -993,6 +1032,9 @@ impl CaptureOverlay {
             } => {
                 if sel_mon != monitor_idx {
                     return Shape::Default;
+                }
+                if let Some(td) = self.editor.toolbar_drag {
+                    return cursor_shape_for_toolbar_drag(td);
                 }
                 if self.editor.is_dragging() {
                     return if self.editor.is_resizing_loupe() {

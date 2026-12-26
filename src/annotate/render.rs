@@ -10,9 +10,9 @@ use tiny_skia::{
 
 use crate::annotate::{
     Annotation, AnnotationDoc, AnnotationKind, AnnotationStyle, COLOR_IVORY, COLOR_LIME,
-    LOUPE_MAX_HALF, LOUPE_MIN_HALF, LoupeShape, ShapeFill, annotation_bounding_box,
-    highlighter_stroke_width, is_loupe_callout, loupe_resize_handle_pos, loupe_src_radii,
-    normalize_rect, step_badge_radius,
+    LOUPE_SRC_MAX_HALF, LOUPE_SRC_MIN_HALF, LOUPE_VIEW_MAX_HALF, LOUPE_ZOOM_MAX, LOUPE_ZOOM_MIN,
+    LoupeShape, annotation_bounding_box, highlighter_stroke_width, is_loupe_callout,
+    loupe_resize_handle_pos, loupe_view_radii, normalize_rect, step_badge_radius,
 };
 use crate::image_io::RgbaImage;
 use crate::text::TextEngine;
@@ -138,10 +138,10 @@ pub fn render_doc_on_pixmap(
     };
 
     for item in doc.items() {
-        render_annotation(pixmap, base, &xf, item, text);
+        render_annotation(pixmap, base, &xf, item, false, text);
     }
     if let Some(draft_item) = draft {
-        render_annotation(pixmap, base, &xf, draft_item, text);
+        render_annotation(pixmap, base, &xf, draft_item, true, text);
     }
     if let Some(sel_idx) = selected
         && let Some(item) = doc.get(sel_idx)
@@ -171,7 +171,7 @@ pub fn render_onto_rgba(
     };
 
     for item in doc.items() {
-        render_annotation(&mut pixmap, base, &xf, item, text);
+        render_annotation(&mut pixmap, base, &xf, item, false, text);
     }
 
     premul_pixmap_to_straight_rgba(&pixmap)
@@ -182,6 +182,7 @@ fn render_annotation(
     base: &RgbaImage,
     xf: &CanvasTransform,
     item: &Annotation,
+    is_draft: bool,
     text: &mut TextEngine,
 ) {
     match &item.kind {
@@ -216,10 +217,10 @@ fn render_annotation(
             shape,
             src_cx,
             src_cy,
+            src_rx,
+            src_ry,
             view_cx,
             view_cy,
-            view_rx,
-            view_ry,
             zoom,
         } => {
             draw_loupe(
@@ -230,12 +231,13 @@ fn render_annotation(
                     shape: *shape,
                     src_cx: *src_cx,
                     src_cy: *src_cy,
+                    src_rx: *src_rx,
+                    src_ry: *src_ry,
                     view_cx: *view_cx,
                     view_cy: *view_cy,
-                    view_rx: *view_rx,
-                    view_ry: *view_ry,
                     zoom: *zoom,
                     accent_color: item.style.color,
+                    is_draft,
                 },
                 text,
             );
@@ -259,52 +261,40 @@ fn draw_rect(
     if !px.is_finite() || !py.is_finite() || pw <= 0.5 || ph <= 0.5 {
         return;
     }
-    let sw = (style.stroke_width.max(1.0) * xf.stroke_scale).max(1.0);
-    let radius = (sw * 0.65).min(pw * 0.25).min(ph * 0.25);
+    let has_stroke = style.stroke_width > 0.05 && style.color[3] > 0;
+    let has_fill = style.fill_color[3] > 0;
+    if !has_stroke && !has_fill {
+        return;
+    }
+    let radius = if has_stroke {
+        let sw = (style.stroke_width * xf.stroke_scale).max(1.0);
+        (sw * 0.65).min(pw * 0.25).min(ph * 0.25)
+    } else {
+        (3.0 * xf.stroke_scale).min(pw * 0.25).min(ph * 0.25)
+    };
     let Some(path) = rounded_rect_path(px, py, pw, ph, radius) else {
         return;
     };
-    match style.shape_fill {
-        ShapeFill::Outline => {
-            let paint = aa_paint(style.color);
-            let stroke = Stroke {
-                width: sw,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-        }
-        ShapeFill::Translucent => {
-            let fill_alpha = ((u16::from(style.color[3]) * 62 + 127) / 255) as u8;
-            let fill_paint = aa_paint([style.color[0], style.color[1], style.color[2], fill_alpha]);
-            pixmap.fill_path(
-                &path,
-                &fill_paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-
-            let stroke_paint = aa_paint(style.color);
-            let stroke = Stroke {
-                width: sw,
-                line_cap: LineCap::Round,
-                line_join: LineJoin::Round,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
-        }
-        ShapeFill::Solid => {
-            let fill_paint = aa_paint(style.color);
-            pixmap.fill_path(
-                &path,
-                &fill_paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
+    if has_fill {
+        let fill_paint = aa_paint(style.fill_color);
+        pixmap.fill_path(
+            &path,
+            &fill_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    if has_stroke {
+        let sw = (style.stroke_width * xf.stroke_scale).max(1.0);
+        let paint = aa_paint(style.color);
+        let stroke = Stroke {
+            width: sw,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
 }
 
@@ -321,47 +311,32 @@ fn draw_ellipse(
     if !px.is_finite() || !py.is_finite() || pw <= 0.5 || ph <= 0.5 {
         return;
     }
+    let has_stroke = style.stroke_width > 0.05 && style.color[3] > 0;
+    let has_fill = style.fill_color[3] > 0;
+    if !has_stroke && !has_fill {
+        return;
+    }
     let Some(path) = ellipse_path(px + pw * 0.5, py + ph * 0.5, pw * 0.5, ph * 0.5) else {
         return;
     };
-    let sw = (style.stroke_width.max(1.0) * xf.stroke_scale).max(1.0);
-    match style.shape_fill {
-        ShapeFill::Outline => {
-            let paint = aa_paint(style.color);
-            let stroke = Stroke {
-                width: sw,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-        }
-        ShapeFill::Translucent => {
-            let fill_alpha = ((u16::from(style.color[3]) * 62 + 127) / 255) as u8;
-            let fill_paint = aa_paint([style.color[0], style.color[1], style.color[2], fill_alpha]);
-            pixmap.fill_path(
-                &path,
-                &fill_paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-
-            let stroke_paint = aa_paint(style.color);
-            let stroke = Stroke {
-                width: sw,
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&path, &stroke_paint, &stroke, Transform::identity(), None);
-        }
-        ShapeFill::Solid => {
-            let fill_paint = aa_paint(style.color);
-            pixmap.fill_path(
-                &path,
-                &fill_paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
-        }
+    if has_fill {
+        let fill_paint = aa_paint(style.fill_color);
+        pixmap.fill_path(
+            &path,
+            &fill_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+    if has_stroke {
+        let sw = (style.stroke_width * xf.stroke_scale).max(1.0);
+        let paint = aa_paint(style.color);
+        let stroke = Stroke {
+            width: sw,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
     }
 }
 
@@ -698,12 +673,13 @@ struct LoupeSpec {
     shape: LoupeShape,
     src_cx: f32,
     src_cy: f32,
+    src_rx: f32,
+    src_ry: f32,
     view_cx: f32,
     view_cy: f32,
-    view_rx: f32,
-    view_ry: f32,
     zoom: f32,
     accent_color: [u8; 4],
+    is_draft: bool,
 }
 
 #[inline]
@@ -763,12 +739,13 @@ fn draw_loupe(
         shape,
         src_cx,
         src_cy,
+        src_rx,
+        src_ry,
         view_cx,
         view_cy,
-        view_rx,
-        view_ry,
         zoom,
         accent_color,
+        is_draft,
     } = spec;
     let (spx, spy) = xf.to_phys(src_cx, src_cy);
     let (vpx, vpy) = xf.to_phys(view_cx, view_cy);
@@ -778,16 +755,18 @@ fn draw_loupe(
 
     let s = xf.stroke_scale.max(0.05);
     let z = if zoom.is_finite() {
-        zoom.clamp(1.0, 8.0)
+        zoom.clamp(LOUPE_ZOOM_MIN, LOUPE_ZOOM_MAX)
     } else {
         2.5
     };
-    let vx_log = view_rx.clamp(4.0, LOUPE_MAX_HALF);
-    let vy_log = match shape {
-        LoupeShape::Circle => vx_log,
-        LoupeShape::RoundedRect => view_ry.clamp(4.0, LOUPE_MAX_HALF),
+    let min_src = if is_draft { 2.0 } else { LOUPE_SRC_MIN_HALF };
+    let srx_log = src_rx.clamp(min_src, LOUPE_SRC_MAX_HALF);
+    let sry_log = match shape {
+        LoupeShape::Circle => srx_log,
+        LoupeShape::RoundedRect => src_ry.clamp(min_src, LOUPE_SRC_MAX_HALF),
     };
-    let (srx_log, sry_log) = loupe_src_radii(vx_log, vy_log, z);
+    let vx_log = (srx_log * z).min(LOUPE_VIEW_MAX_HALF);
+    let vy_log = (sry_log * z).min(LOUPE_VIEW_MAX_HALF);
 
     let vx_phys = vx_log * s;
     let vy_phys = vy_log * s;
@@ -980,7 +959,39 @@ fn draw_loupe(
         pixmap.stroke_path(&outer, &rim, &st, Transform::identity(), None);
     }
 
-    // 5. Compact charcoal magnification pill centered at the bottom rim of the loupe.
+    // 5. While actively dragging to create a Loupe, overlay the crisp dashed source sampling box
+    // so the user sees the exact source pixels/text being framed alongside the live magnified preview.
+    if is_draft
+        && !callout
+        && let Some(src_path) =
+            loupe_shape_path(shape, spx, spy, srx_phys, sry_phys, src_corner_phys)
+    {
+        let halo = aa_paint([10, 12, 16, 150]);
+        let halo_stroke = Stroke {
+            width: (3.2 * s).max(1.8),
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&src_path, &halo, &halo_stroke, Transform::identity(), None);
+
+        let dash = StrokeDash::new(vec![(5.0 * s).max(2.0), (3.5 * s).max(1.5)], 0.0);
+        let ring_paint = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 250]);
+        let ring_stroke = Stroke {
+            width: (1.6 * s).max(1.0),
+            line_cap: LineCap::Round,
+            dash,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(
+            &src_path,
+            &ring_paint,
+            &ring_stroke,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    // 6. Compact charcoal magnification pill centered at the bottom rim of the loupe.
     // Skip during tiny live-drag drafts so the pill never overwhelms a small preview box.
     if vx_log < 22.0 || vy_log < 16.0 {
         return;
@@ -1108,18 +1119,19 @@ fn render_selection_overlay(pixmap: &mut Pixmap, xf: &CanvasTransform, item: &An
         shape,
         src_cx,
         src_cy,
+        src_rx,
+        src_ry,
         view_cx,
         view_cy,
-        view_rx,
-        view_ry,
         zoom,
     } = item.kind
     {
-        let vx = view_rx.clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF);
-        let vy = match shape {
-            LoupeShape::Circle => vx,
-            LoupeShape::RoundedRect => view_ry.clamp(LOUPE_MIN_HALF, LOUPE_MAX_HALF),
+        let srx = src_rx.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF);
+        let sry = match shape {
+            LoupeShape::Circle => srx,
+            LoupeShape::RoundedRect => src_ry.clamp(LOUPE_SRC_MIN_HALF, LOUPE_SRC_MAX_HALF),
         };
+        let (vx, vy) = loupe_view_radii(srx, sry, zoom);
         let (vpx, vpy) = xf.to_phys(view_cx, view_cy);
         let v_pad = 5.0 * s;
         let corner_p = loupe_corner_radius_log(vx, vy) * s + v_pad * 0.5;
@@ -1140,7 +1152,6 @@ fn render_selection_overlay(pixmap: &mut Pixmap, xf: &CanvasTransform, item: &An
 
         if is_loupe_callout(src_cx, src_cy, view_cx, view_cy) {
             let (spx, spy) = xf.to_phys(src_cx, src_cy);
-            let (srx, sry) = loupe_src_radii(vx, vy, zoom);
             let s_pad = 4.0 * s;
             let s_corner_p = (loupe_corner_radius_log(srx, sry) * 0.65).clamp(3.0, 10.0) * s;
             if let Some(soutline) = loupe_shape_path(
@@ -1476,10 +1487,10 @@ mod tests {
                 shape: LoupeShape::Circle,
                 src_cx: 30.0,
                 src_cy: 30.0,
+                src_rx: 14.0,
+                src_ry: 14.0,
                 view_cx: 135.0,
                 view_cy: 95.0,
-                view_rx: 34.0,
-                view_ry: 34.0,
                 zoom: 2.5,
             },
         );
@@ -1589,10 +1600,10 @@ mod tests {
                 shape: LoupeShape::RoundedRect,
                 src_cx: -40.0,
                 src_cy: 500.0,
+                src_rx: 12.0,
+                src_ry: 8.0,
                 view_cx: 260.0,
                 view_cy: -20.0,
-                view_rx: 45.0,
-                view_ry: 30.0,
                 zoom: 4.0,
             },
         );
@@ -1645,13 +1656,14 @@ mod tests {
     }
 
     #[test]
-    fn shape_fill_modes_render_outline_translucent_and_solid_distinctly() {
+    fn independent_stroke_and_fill_render_distinctly() {
         let base = RgbaImage::new(120, 60, [20, 24, 30, 255].repeat(120 * 60)).unwrap();
         let mut doc = AnnotationDoc::new();
         let s = AnnotationStyle::default().with_color(COLOR_RED);
 
+        // 1. Hollow outline only (fill alpha = 0).
         doc.add(
-            s.with_shape_fill(ShapeFill::Outline),
+            s,
             AnnotationKind::Rect {
                 x: 5.0,
                 y: 10.0,
@@ -1659,8 +1671,9 @@ mod tests {
                 h: 30.0,
             },
         );
+        // 2. Translucent cyan fill + red outline.
         doc.add(
-            s.with_shape_fill(ShapeFill::Translucent),
+            s.with_fill_color([56, 189, 248, 80]),
             AnnotationKind::Rect {
                 x: 45.0,
                 y: 10.0,
@@ -1668,8 +1681,9 @@ mod tests {
                 h: 30.0,
             },
         );
+        // 3. Borderless solid lime ellipse (stroke_width = 0.0, opaque fill).
         doc.add(
-            s.with_shape_fill(ShapeFill::Solid),
+            s.with_stroke_width(0.0).with_fill_color(COLOR_LIME),
             AnnotationKind::Ellipse {
                 x: 85.0,
                 y: 10.0,
@@ -1681,10 +1695,15 @@ mod tests {
         let mut text = TextEngine::new();
         let out = render_onto_rgba(&base, 120.0, 60.0, &doc, &mut text);
 
+        // Hollow rect interior untouched.
         assert_eq!(out.pixel_at(20, 25), Some([20, 24, 30, 255]));
+        // Translucent cyan fill blended cleanly over dark background; top border is red.
         let trans = out.pixel_at(60, 25).unwrap();
-        assert!((55..=110).contains(&trans[0]), "got {trans:?}");
-        assert_eq!(out.pixel_at(100, 25), Some(COLOR_RED));
+        assert!(trans[2] > 75 && trans[0] < 60, "got {trans:?}");
+        let border = out.pixel_at(60, 10).unwrap();
+        assert!(border[0] > 200, "expected red stroke, got {border:?}");
+        // Borderless solid lime ellipse filled cleanly with no red stroke on rim.
+        assert_eq!(out.pixel_at(100, 25), Some(COLOR_LIME));
     }
 
     #[test]
@@ -1704,16 +1723,17 @@ mod tests {
         }
         let base = RgbaImage::new(w, h, pixels).unwrap();
         let mut doc = AnnotationDoc::new();
+        // Source (104, 56) at 2.5x -> view (260, 140) = 520x280 magnified lens.
         doc.add(
             AnnotationStyle::default().with_loupe_shape(LoupeShape::RoundedRect),
             AnnotationKind::Loupe {
                 shape: LoupeShape::RoundedRect,
                 src_cx: 110.0,
                 src_cy: 100.0,
+                src_rx: 104.0,
+                src_ry: 56.0,
                 view_cx: 330.0,
                 view_cy: 210.0,
-                view_rx: 260.0,
-                view_ry: 140.0,
                 zoom: 2.5,
             },
         );
