@@ -2961,12 +2961,29 @@ impl KeyboardHandler for DaemonState {
             if self.focused_pin_id == Some(pin_id) {
                 self.focused_pin_id = None;
             }
-            if self
+            if let Some(menu_id) = self
                 .context_menu
                 .as_ref()
-                .is_some_and(|m| m.pin_id == pin_id && !m.keyboard_focused)
+                .filter(|m| m.pin_id == pin_id && !m.keyboard_focused)
+                .map(|m| m.id)
             {
-                self.close_context_menu();
+                // Wayland sends `wl_keyboard::leave(pin)` immediately before
+                // `wl_keyboard::enter(context_menu)` during focus handoff to the newly
+                // mapped menu. Defer dismissal briefly so that handoff does not kill the
+                // menu right as it appears, while still closing if focus moved elsewhere.
+                let _ = self.loop_handle.insert_source(
+                    Timer::from_duration(Duration::from_millis(60)),
+                    move |_, _, state| {
+                        if state
+                            .context_menu
+                            .as_ref()
+                            .is_some_and(|m| m.id == menu_id && !m.keyboard_focused)
+                        {
+                            state.close_context_menu();
+                        }
+                        TimeoutAction::Drop
+                    },
+                );
             }
         }
     }
@@ -3181,6 +3198,7 @@ impl PointerHandler for DaemonState {
                         }
                     }
                     PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
+                        self.close_context_menu();
                         if let (Some(id), Some(st)) = (pin_id, tb_state)
                             && let Some(layout) = self.pin_toolbar.as_ref().map(|tb| tb.layout(st))
                             && let Some(hit) = layout.hit_test(event.position.0, event.position.1)
