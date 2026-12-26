@@ -1,5 +1,5 @@
 //! Floating always-on-top pin windows (`Layer::Top`), self-drawn right-click context menu
-//! (`Layer::Overlay`), and detached in-place annotation toolbar (`Layer::Overlay`).
+//! (`Layer::Overlay`), and detached in-place annotation toolbar (`Layer::Top`).
 
 use std::time::{Duration, Instant};
 
@@ -888,7 +888,7 @@ pub fn scroll_steps(value120: i32, discrete: i32, absolute: f64) -> Option<f32> 
     }
 }
 
-/// Floating `Layer::Overlay` dual-capsule annotation bar attached to a [`PinWindow`].
+/// Floating `Layer::Top` dual-capsule annotation bar attached to a [`PinWindow`].
 ///
 /// Uses `KeyboardInteractivity::None` so clicking tool/color buttons never steals keyboard or
 /// Fcitx5 `zwp_text_input_v3` focus from the parent [`PinWindow`].
@@ -940,10 +940,12 @@ impl PinToolbarSurface {
             mgr.get_fractional_scale(&wl_surface, qh, ScaleTarget::PinToolbar(toolbar_id))
         });
 
+        // Use Layer::Top (spawned after the parent PinWindow so it stacks above the pin) instead
+        // of Layer::Overlay so Fcitx5 candidate popups remain visible above the toolbar too.
         let layer = layer_shell.create_layer_surface(
             qh,
             wl_surface,
-            Layer::Overlay,
+            Layer::Top,
             Some("scene-pin-toolbar"),
             pin.output.as_ref(),
         );

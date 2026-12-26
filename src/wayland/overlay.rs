@@ -1,4 +1,5 @@
-//! Full-screen frozen region/window capture overlay (`Layer::Overlay` per display)
+//! Full-screen frozen region/window capture overlay (`Layer::Top` with `exclusive_zone(-1)` per display,
+//! keeping Fcitx5 / Wayland IME candidate popups above the canvas)
 //! and standalone single-image annotation window (`scene annotate`).
 
 use std::time::{Duration, Instant};
@@ -143,10 +144,12 @@ impl OverlayMonitor {
             )
         });
 
+        // Use Layer::Top (with exclusive_zone(-1) covering panels) rather than Layer::Overlay so
+        // KWin keeps Fcitx5 / Wayland zwp_input_popup_surface_v2 candidate popups above the canvas.
         let layer = layer_shell.create_layer_surface(
             qh,
             surface,
-            Layer::Overlay,
+            Layer::Top,
             Some(if standalone_backdrop {
                 "scene-annotate"
             } else {
