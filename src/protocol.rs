@@ -22,7 +22,7 @@ use crate::action::Action;
 const MAX_RPC_LINE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
 const SERVER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const SERVER_DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
+const SERVER_DISPATCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 // Standard JSON-RPC 2.0 error codes.
 pub const ERR_PARSE_ERROR: i32 = -32700;
@@ -140,6 +140,7 @@ pub enum DaemonRequest {
     PinsToggle,
     PinsClear,
     PinsUnghost,
+    Reauth,
     Quit,
 }
 
@@ -167,6 +168,7 @@ impl DaemonRequest {
             Self::PinsToggle => ("pins.toggle", Value::Null),
             Self::PinsClear => ("pins.clear", Value::Null),
             Self::PinsUnghost => ("pins.unghost", Value::Null),
+            Self::Reauth => ("reauth", Value::Null),
             Self::Quit => ("quit", Value::Null),
         }
     }
@@ -183,6 +185,7 @@ impl DaemonRequest {
             "pins.toggle" => Ok(Self::PinsToggle),
             "pins.clear" => Ok(Self::PinsClear),
             "pins.unghost" => Ok(Self::PinsUnghost),
+            "reauth" => Ok(Self::Reauth),
             "quit" => Ok(Self::Quit),
             "trigger" => {
                 let action_id = match &params {
@@ -348,6 +351,16 @@ impl RpcClient {
     pub fn send_request(socket_path: &Path, req: &DaemonRequest) -> Result<Value, RpcError> {
         let (method, params) = req.to_method_params();
         Self::call(socket_path, method, params)
+    }
+
+    /// Invoke a typed [`DaemonRequest`] on `socket_path` with an explicit read/write timeout.
+    pub fn send_request_with_timeout(
+        socket_path: &Path,
+        req: &DaemonRequest,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let (method, params) = req.to_method_params();
+        Self::call_with_timeout(socket_path, method, params, timeout)
     }
 
     /// Invoke a JSON-RPC method on `socket_path` with an explicit read/write timeout.
@@ -893,5 +906,10 @@ mod tests {
         let hist = DaemonRequest::HistoryList;
         let (m3, p3) = hist.to_method_params();
         assert_eq!(DaemonRequest::from_method_params(m3, p3).unwrap(), hist);
+
+        let reauth = DaemonRequest::Reauth;
+        let (m4, p4) = reauth.to_method_params();
+        assert_eq!(m4, "reauth");
+        assert_eq!(DaemonRequest::from_method_params(m4, p4).unwrap(), reauth);
     }
 }

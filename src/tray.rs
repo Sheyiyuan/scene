@@ -149,6 +149,14 @@ impl Tray for SceneTray {
         items.push(MenuItem::Separator);
         items.push(
             StandardItem {
+                label: "重新选择截屏显示器".into(),
+                activate: Box::new(|tray: &mut Self| tray.emit(Action::ReauthDisplays)),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
                 label: "退出 Scene".into(),
                 activate: Box::new(|tray: &mut Self| tray.emit(Action::Quit)),
                 ..Default::default()

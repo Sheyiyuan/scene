@@ -41,7 +41,10 @@ use smithay_client_toolkit::{
     },
     shell::{
         WaylandSurface,
-        wlr_layer::{LayerShell, LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
+        wlr_layer::{
+            KeyboardInteractivity, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure,
+        },
     },
     shm::{Shm, ShmHandler},
 };
@@ -90,7 +93,7 @@ use crate::{
         DaemonStatus, ERR_INTERNAL_ERROR, IncomingRpc, PinSource, PinSummary, RpcResult,
         base64_decode,
     },
-    session::CaptureSession,
+    session::{CaptureSession, detect_combined_workspace},
     shortcuts,
     text::TextEngine,
     tray::{TrayHandle, TraySnapshot},
@@ -135,7 +138,7 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let text_engine = TextEngine::with_config(app_config.font.clone());
 
     let conn = Connection::connect_to_env()?;
-    let (globals, event_queue) = registry_queue_init::<DaemonState>(&conn)?;
+    let (globals, mut event_queue) = registry_queue_init::<DaemonState>(&conn)?;
     let qh = event_queue.handle();
 
     let compositor_state = CompositorState::bind(&globals, &qh)?;
@@ -216,6 +219,8 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         keymap,
         app_config,
         session: CaptureSession::new(),
+        reauth_attempted_topology: None,
+        initial_outputs_seen: false,
         clipboard: WaylandClipboard::new(),
         text_engine,
         history: HistoryStore::default(),
@@ -244,6 +249,10 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
 
         exit: false,
     };
+
+    // Process initial wl_output / wl_seat advertisements before enabling hotplug resets.
+    let _ = event_queue.roundtrip(&mut state);
+    state.initial_outputs_seen = true;
 
     WaylandSource::new(conn, event_queue).insert(loop_handle.clone())?;
 
@@ -319,6 +328,8 @@ pub struct DaemonState {
     keymap: Keymap,
     app_config: AppConfig,
     session: CaptureSession,
+    reauth_attempted_topology: Option<Vec<(i32, i32, i32, i32)>>,
+    initial_outputs_seen: bool,
     clipboard: WaylandClipboard,
     text_engine: TextEngine,
     history: HistoryStore,
@@ -1049,6 +1060,11 @@ impl DaemonState {
             Action::PinsShow => self.show_all_pins(),
             Action::PinsUnghost => self.unghost_all_pins(),
             Action::PinsClear => self.clear_all_pins(),
+            Action::ReauthDisplays => {
+                if let Err(err) = self.reauthorize_displays() {
+                    eprintln!("scene: {err}");
+                }
+            }
             Action::Quit => {
                 self.exit = true;
             }
@@ -1625,6 +1641,22 @@ impl DaemonState {
 
     // ── Capture & Standalone Annotate workflows ──────────────────────────────
 
+    fn reauthorize_displays(&mut self) -> Result<usize, String> {
+        self.close_overlay();
+        self.reauth_attempted_topology = None;
+        match self.session.reauthorize() {
+            Ok(displays) => {
+                let count = displays.len();
+                eprintln!("scene: re-authorized ScreenCast session ({count} display stream(s))");
+                Ok(count)
+            }
+            Err(err) => {
+                self.session.reset(false);
+                Err(format!("re-authorization failed: {err}"))
+            }
+        }
+    }
+
     fn start_capture(
         &mut self,
         cmd: CaptureCommand,
@@ -1661,10 +1693,40 @@ impl DaemonState {
         }
         self.close_overlay();
 
-        let captures = self
+        self.initial_outputs_seen = true;
+        let output_entries = self.collect_output_descriptors();
+        let output_descs: Vec<OutputDescriptor> = output_entries.iter().map(|(_, d)| *d).collect();
+        let monitor_rects: Vec<MonitorRect> = output_descs.iter().map(|d| d.rect).collect();
+        let topology_key = monitor_topology_key(&monitor_rects);
+        let allow_reauth = self.reauth_attempted_topology.as_ref() != Some(&topology_key);
+
+        let (captures, reauthed) = self
             .session
-            .capture_all_displays()
+            .capture_all_displays_with_expected(&monitor_rects, allow_reauth)
             .map_err(|e| format!("screen capture failed: {e}"))?;
+        if reauthed {
+            self.reauth_attempted_topology = Some(topology_key);
+        }
+
+        let raw_displays: Vec<(DisplayInfo, RgbaImage)> = captures
+            .into_iter()
+            .map(|cap| {
+                let img = RgbaImage::from_raw_frame(&cap.frame);
+                (cap.display, img)
+            })
+            .collect();
+        let (slices, was_sliced) = prepare_display_slices(raw_displays, &output_descs);
+        let prepared: Vec<PreparedDisplay> = slices
+            .into_iter()
+            .map(|slice| PreparedDisplay {
+                display: slice.display,
+                output: slice
+                    .output_index
+                    .and_then(|i| output_entries.get(i).map(|(o, _)| o.clone())),
+                image: slice.image,
+            })
+            .collect();
+
         let visible_windows = self.session.list_windows();
         let window_rects: Vec<ScreenRect> =
             visible_windows.iter().filter_map(|w| w.bounds).collect();
@@ -1672,15 +1734,20 @@ impl DaemonState {
         if cmd.delivery != CaptureDelivery::Interactive && cmd.mode != CaptureMode::Region {
             return match cmd.mode {
                 CaptureMode::Screen => {
-                    let cap = captures
+                    let cap = prepared
                         .iter()
                         .find(|c| c.display.primary)
-                        .or_else(|| captures.first())
+                        .or_else(|| prepared.first())
                         .ok_or_else(|| "no displays captured".to_owned())?;
-                    let img = RgbaImage::from_raw_frame(&cap.frame);
-                    let wl_out = match_wl_output(&self.output_state, &cap.display, 0);
                     let rect = RectI::new(0, 0, cap.display.rect.width, cap.display.rect.height);
-                    self.deliver_direct(img, rect, wl_out, &cap.display, cmd.delivery, serial)
+                    self.deliver_direct(
+                        cap.image.clone(),
+                        rect,
+                        cap.output.clone(),
+                        &cap.display,
+                        cmd.delivery,
+                        serial,
+                    )
                 }
                 CaptureMode::Window => {
                     let target_win = visible_windows
@@ -1690,36 +1757,39 @@ impl DaemonState {
 
                     if let Some(win) = target_win
                         && let Some(bounds) = win.bounds
-                        && let Some((idx, cap, local_rect)) =
-                            best_display_for_rect(&captures, bounds)
+                        && let Some((_, cap, local_rect)) = best_display_for_rect(&prepared, bounds)
                     {
-                        let full = RgbaImage::from_raw_frame(&cap.frame);
-                        let cropped = full
+                        let cropped = cap
+                            .image
                             .crop_logical(
                                 cap.display.rect.width,
                                 cap.display.rect.height,
                                 local_rect,
                             )
-                            .unwrap_or(full);
-                        let wl_out = match_wl_output(&self.output_state, &cap.display, idx);
+                            .unwrap_or_else(|| cap.image.clone());
                         return self.deliver_direct(
                             cropped,
                             local_rect,
-                            wl_out,
+                            cap.output.clone(),
                             &cap.display,
                             cmd.delivery,
                             serial,
                         );
                     }
-                    let cap = captures
+                    let cap = prepared
                         .iter()
                         .find(|c| c.display.primary)
-                        .or_else(|| captures.first())
+                        .or_else(|| prepared.first())
                         .ok_or_else(|| "no displays captured".to_owned())?;
-                    let img = RgbaImage::from_raw_frame(&cap.frame);
-                    let wl_out = match_wl_output(&self.output_state, &cap.display, 0);
                     let rect = RectI::new(0, 0, cap.display.rect.width, cap.display.rect.height);
-                    self.deliver_direct(img, rect, wl_out, &cap.display, cmd.delivery, serial)
+                    self.deliver_direct(
+                        cap.image.clone(),
+                        rect,
+                        cap.output.clone(),
+                        &cap.display,
+                        cmd.delivery,
+                        serial,
+                    )
                 }
                 CaptureMode::Region => unreachable!(),
             };
@@ -1730,8 +1800,8 @@ impl DaemonState {
 
         let initial_selection = match cmd.mode {
             CaptureMode::Screen => {
-                let primary_idx = captures.iter().position(|c| c.display.primary).unwrap_or(0);
-                captures.get(primary_idx).map(|c| {
+                let primary_idx = prepared.iter().position(|c| c.display.primary).unwrap_or(0);
+                prepared.get(primary_idx).map(|c| {
                     (
                         primary_idx,
                         RectI::new(0, 0, c.display.rect.width, c.display.rect.height),
@@ -1743,25 +1813,43 @@ impl DaemonState {
                 .find(|w| w.focused && w.bounds.is_some())
                 .or_else(|| visible_windows.iter().find(|w| w.bounds.is_some()))
                 .and_then(|w| w.bounds)
-                .and_then(|bounds| best_display_for_rect(&captures, bounds))
+                .and_then(|bounds| best_display_for_rect(&prepared, bounds))
                 .map(|(idx, _, rect)| (idx, rect)),
             CaptureMode::Region => None,
         };
 
+        let active_monitor_idx = initial_selection
+            .map(|(idx, _)| idx)
+            .unwrap_or(0)
+            .min(prepared.len().saturating_sub(1));
+
         let viewporter = self.viewporter_proxy().cloned();
         let frac_mgr = self.fractional_scale_proxy().cloned();
 
-        let mut monitors = Vec::with_capacity(captures.len());
-        for (idx, cap) in captures.into_iter().enumerate() {
-            let output = match_wl_output(&self.output_state, &cap.display, idx);
-            let img = RgbaImage::from_raw_frame(&cap.frame);
+        let total_outputs = output_entries.len();
+        let mut summary_parts = Vec::with_capacity(prepared.len());
+        let mut monitors = Vec::with_capacity(prepared.len());
+        for (idx, cap) in prepared.into_iter().enumerate() {
+            summary_parts.push(format!(
+                "{}x{}@{},{}",
+                cap.display.rect.width,
+                cap.display.rect.height,
+                cap.display.rect.x,
+                cap.display.rect.y
+            ));
+            let interactivity = if idx == active_monitor_idx {
+                KeyboardInteractivity::Exclusive
+            } else {
+                KeyboardInteractivity::OnDemand
+            };
             let mon = OverlayMonitor::new(
                 session_id,
                 idx,
                 cap.display,
-                output,
-                img,
+                cap.output,
+                cap.image,
                 false,
+                interactivity,
                 &self.compositor_state,
                 &self.layer_shell,
                 &self.shm,
@@ -1770,6 +1858,29 @@ impl DaemonState {
                 &self.qh,
             )?;
             monitors.push(mon);
+        }
+
+        if total_outputs > 1 {
+            if monitors.len() < total_outputs {
+                eprintln!(
+                    "scene: warning: overlay opened across {}/{} displays [{}] (run `scene reauth` or tray \"重新选择截屏显示器\" to include all displays)",
+                    monitors.len(),
+                    total_outputs,
+                    summary_parts.join(", "),
+                );
+            } else {
+                let mode_note = if was_sliced {
+                    " (sliced from combined workspace stream)"
+                } else {
+                    ""
+                };
+                eprintln!(
+                    "scene: overlay opened across {}/{} displays [{}]{mode_note}",
+                    monitors.len(),
+                    total_outputs,
+                    summary_parts.join(", "),
+                );
+            }
         }
 
         self.overlay = Some(CaptureOverlay::new(
@@ -1888,6 +1999,7 @@ impl DaemonState {
             output,
             image,
             true,
+            KeyboardInteractivity::Exclusive,
             &self.compositor_state,
             &self.layer_shell,
             &self.shm,
@@ -2361,6 +2473,10 @@ impl DaemonState {
                 self.unghost_all_pins();
                 RpcResult::ok(self.status())
             }
+            DaemonRequest::Reauth => match self.reauthorize_displays() {
+                Ok(count) => RpcResult::ok(json!({ "reauthorized": true, "displays": count })),
+                Err(msg) => RpcResult::err(ERR_INTERNAL_ERROR, msg),
+            },
             DaemonRequest::Quit => {
                 self.exit = true;
                 RpcResult::ok(json!({ "quitting": true }))
@@ -2369,35 +2485,62 @@ impl DaemonState {
         rpc.respond(result);
     }
 
-    fn collect_monitors(&self) -> Vec<(wl_output::WlOutput, MonitorRect, Option<f64>)> {
+    fn collect_output_descriptors(&self) -> Vec<(wl_output::WlOutput, OutputDescriptor)> {
         let mut out = Vec::new();
         for output in self.output_state.outputs() {
             if let Some(info) = self.output_state.info(&output) {
                 let (x, y) = info.logical_position.unwrap_or(info.location);
+                let rotated = matches!(
+                    info.transform,
+                    wl_output::Transform::_90
+                        | wl_output::Transform::_270
+                        | wl_output::Transform::Flipped90
+                        | wl_output::Transform::Flipped270
+                );
+                let mode_size = info.modes.iter().find(|m| m.current).map(|m| {
+                    if rotated {
+                        (m.dimensions.1, m.dimensions.0)
+                    } else {
+                        m.dimensions
+                    }
+                });
                 let (w, h) = info
                     .logical_size
                     .filter(|&(w, h)| w > 0 && h > 0)
                     .unwrap_or_else(|| {
-                        info.modes
-                            .iter()
-                            .find(|m| m.current)
-                            .map(|m| {
+                        mode_size
+                            .map(|(mw, mh)| {
                                 let s = info.scale_factor.max(1);
-                                (m.dimensions.0 / s, m.dimensions.1 / s)
+                                (mw / s, mh / s)
                             })
                             .unwrap_or((1920, 1080))
                     });
-                let scale = info.modes.iter().find(|m| m.current).and_then(|m| {
+                let scale = mode_size.and_then(|(mw, _)| {
                     if w > 0 {
-                        Some(m.dimensions.0 as f64 / w as f64)
+                        Some(mw as f64 / w as f64)
                     } else {
                         None
                     }
                 });
-                out.push((output, MonitorRect::new(x, y, w, h), scale));
+                let desc = OutputDescriptor {
+                    rect: MonitorRect::new(x, y, w, h),
+                    location: info.location,
+                    logical_position: info.logical_position,
+                    logical_size: info.logical_size.filter(|&(lw, lh)| lw > 0 && lh > 0),
+                    mode_size,
+                    scale,
+                };
+                out.push((output, desc));
             }
         }
         out
+    }
+
+    fn collect_monitors(&self) -> Vec<(wl_output::WlOutput, MonitorRect, Option<f64>)> {
+        self.collect_output_descriptors()
+            .into_iter()
+            .map(|(output, desc)| (output, desc.rect, desc.scale))
+            .collect()
     }
 
     fn monitor_for_output(&self, output: Option<&wl_output::WlOutput>) -> Option<MonitorRect> {
@@ -2949,6 +3092,11 @@ impl OutputHandler for DaemonState {
         _qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
+        if self.initial_outputs_seen {
+            eprintln!("scene: display added; resetting cached ScreenCast streams");
+            self.session.reset(false);
+            self.reauth_attempted_topology = None;
+        }
     }
 
     fn update_output(
@@ -2969,6 +3117,11 @@ impl OutputHandler for DaemonState {
             if pin.output.as_ref() == Some(&output) {
                 pin.output = None;
             }
+        }
+        if self.initial_outputs_seen {
+            eprintln!("scene: display removed; resetting cached ScreenCast streams");
+            self.session.reset(false);
+            self.reauth_attempted_topology = None;
         }
     }
 }
@@ -3395,6 +3548,19 @@ impl PointerHandler for DaemonState {
                 _ => {}
             }
 
+            // Always stop any active cross-monitor pin drag when BTN_LEFT is released, even if the
+            // release event lands while the pin surface is being recreated on the destination output.
+            if matches!(event.kind, PointerEventKind::Release { button, .. } if button == BTN_LEFT)
+                && self.pins.iter().any(|p| p.dragging)
+            {
+                self.flush_pin_drags();
+                for pin in &mut self.pins {
+                    if pin.dragging {
+                        pin.stop_drag();
+                    }
+                }
+            }
+
             // 1. Capture overlay / standalone annotate pointer handling.
             if let Some(mon_idx) = self
                 .overlay
@@ -3403,6 +3569,18 @@ impl PointerHandler for DaemonState {
             {
                 match event.kind {
                     PointerEventKind::Enter { .. } => {
+                        let keep_ime_on_other_monitor = self.overlay.as_ref().is_some_and(|ov| {
+                            ov.selected_monitor_idx().is_some_and(|sel| sel != mon_idx)
+                                && (ov.editor.is_text_editing() || ov.editor.is_font_picker_open())
+                        });
+                        if !keep_ime_on_other_monitor
+                            && self
+                                .overlay
+                                .as_mut()
+                                .is_some_and(|ov| ov.focus_monitor(mon_idx))
+                        {
+                            let _ = self.conn.flush();
+                        }
                         if let Some(ov) = &mut self.overlay {
                             ov.on_pointer_enter(mon_idx, event.position);
                         }
@@ -3419,6 +3597,18 @@ impl PointerHandler for DaemonState {
                         }
                     }
                     PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
+                        let had_other_monitor_ime = self.overlay.as_ref().is_some_and(|ov| {
+                            ov.selected_monitor_idx().is_some_and(|sel| sel != mon_idx)
+                                && (ov.editor.is_text_editing() || ov.editor.is_font_picker_open())
+                        });
+                        if !had_other_monitor_ime
+                            && self
+                                .overlay
+                                .as_mut()
+                                .is_some_and(|ov| ov.focus_monitor(mon_idx))
+                        {
+                            let _ = self.conn.flush();
+                        }
                         let outcome = self
                             .overlay
                             .as_mut()
@@ -3433,6 +3623,14 @@ impl PointerHandler for DaemonState {
                             self.persist_style_if_changed(style, recents);
                         }
                         self.handle_overlay_pointer_outcome(outcome, Some(serial));
+                        if had_other_monitor_ime
+                            && self
+                                .overlay
+                                .as_mut()
+                                .is_some_and(|ov| ov.focus_monitor(mon_idx))
+                        {
+                            let _ = self.conn.flush();
+                        }
                     }
                     PointerEventKind::Release { button, serial, .. } if button == BTN_LEFT => {
                         let outcome = self
@@ -3456,6 +3654,13 @@ impl PointerHandler for DaemonState {
                             .as_mut()
                             .map_or(OverlayPointerOutcome::None, CaptureOverlay::on_right_press);
                         self.handle_overlay_pointer_outcome(outcome, Some(serial));
+                        if self
+                            .overlay
+                            .as_mut()
+                            .is_some_and(|ov| ov.focus_monitor(mon_idx))
+                        {
+                            let _ = self.conn.flush();
+                        }
                     }
                     PointerEventKind::Axis { vertical, .. } => {
                         if let Some(steps) =
@@ -4396,44 +4601,230 @@ impl ProvidesRegistryState for DaemonState {
 
 // ── Geometry & Input Helpers ─────────────────────────────────────────────────
 
-fn match_wl_output(
-    output_state: &OutputState,
-    display: &DisplayInfo,
-    fallback_idx: usize,
-) -> Option<wl_output::WlOutput> {
-    let outputs: Vec<wl_output::WlOutput> = output_state.outputs().collect();
-    if outputs.is_empty() {
-        return None;
+/// Pure geometry metadata extracted from a Wayland `wl_output` for deterministic matching and
+/// combined-workspace slicing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutputDescriptor {
+    pub rect: MonitorRect,
+    pub location: (i32, i32),
+    pub logical_position: Option<(i32, i32)>,
+    pub logical_size: Option<(i32, i32)>,
+    pub mode_size: Option<(i32, i32)>,
+    pub scale: Option<f64>,
+}
+
+/// Per-monitor capture slice ready to be bound to a Wayland `wl_output`.
+#[derive(Debug, Clone)]
+pub struct PreparedMonitorSlice {
+    pub display: DisplayInfo,
+    pub output_index: Option<usize>,
+    pub image: RgbaImage,
+}
+
+struct PreparedDisplay {
+    display: DisplayInfo,
+    output: Option<wl_output::WlOutput>,
+    image: RgbaImage,
+}
+
+fn monitor_topology_key(rects: &[MonitorRect]) -> Vec<(i32, i32, i32, i32)> {
+    let mut key: Vec<(i32, i32, i32, i32)> = rects
+        .iter()
+        .map(|r| (r.x, r.y, r.width, r.height))
+        .collect();
+    key.sort_unstable();
+    key
+}
+
+/// Assign each captured [`DisplayInfo`] to a **distinct** Wayland output index in `outputs`.
+///
+/// Uses a four-pass greedy matching strategy so no two captures are ever assigned to the same
+/// `wl_output` when enough outputs exist:
+/// 1. Exact logical position AND logical size match.
+/// 2. Exact logical position (or `wl_output` location) match.
+/// 3. Exact logical size OR exact physical mode dimensions match.
+/// 4. Closest monitor center distance (breaking ties by lowest unassigned index).
+pub fn assign_captures_to_outputs(
+    displays: &[DisplayInfo],
+    outputs: &[OutputDescriptor],
+) -> Vec<Option<usize>> {
+    let mut assigned = vec![None; displays.len()];
+    if displays.is_empty() || outputs.is_empty() {
+        return assigned;
     }
 
-    for o in &outputs {
-        if let Some(info) = output_state.info(o)
-            && info.logical_position == Some((display.rect.x, display.rect.y))
-            && info.logical_size == Some((display.rect.width as i32, display.rect.height as i32))
-        {
-            return Some(o.clone());
+    let mut used = vec![false; outputs.len()];
+
+    // Pass 1: exact logical position AND logical size match.
+    for (di, d) in displays.iter().enumerate() {
+        if assigned[di].is_some() {
+            continue;
+        }
+        let pos = (d.rect.x, d.rect.y);
+        let size = (d.rect.width as i32, d.rect.height as i32);
+        if let Some(oi) = outputs.iter().enumerate().position(|(i, o)| {
+            !used[i]
+                && ((o.logical_position == Some(pos) && o.logical_size == Some(size))
+                    || (o.rect.x == pos.0
+                        && o.rect.y == pos.1
+                        && o.rect.width == size.0
+                        && o.rect.height == size.1))
+        }) {
+            assigned[di] = Some(oi);
+            used[oi] = true;
         }
     }
 
-    for o in &outputs {
-        if let Some(info) = output_state.info(o)
-            && (info.logical_position == Some((display.rect.x, display.rect.y))
-                || info.location == (display.rect.x, display.rect.y))
-        {
-            return Some(o.clone());
+    // Pass 2: exact logical position (or wl_output location) match.
+    for (di, d) in displays.iter().enumerate() {
+        if assigned[di].is_some() {
+            continue;
+        }
+        let pos = (d.rect.x, d.rect.y);
+        if let Some(oi) = outputs.iter().enumerate().position(|(i, o)| {
+            !used[i]
+                && (o.logical_position == Some(pos)
+                    || o.location == pos
+                    || (o.rect.x == pos.0 && o.rect.y == pos.1))
+        }) {
+            assigned[di] = Some(oi);
+            used[oi] = true;
         }
     }
 
-    outputs
-        .get(fallback_idx)
-        .or_else(|| outputs.first())
-        .cloned()
+    // Pass 3: exact logical size OR exact physical mode dimensions match.
+    for (di, d) in displays.iter().enumerate() {
+        if assigned[di].is_some() {
+            continue;
+        }
+        let lsize = (d.rect.width as i32, d.rect.height as i32);
+        let psize = (d.pixel_width as i32, d.pixel_height as i32);
+        if let Some(oi) = outputs.iter().enumerate().position(|(i, o)| {
+            !used[i]
+                && (o.logical_size == Some(lsize)
+                    || (o.rect.width == lsize.0 && o.rect.height == lsize.1)
+                    || o.mode_size == Some(psize))
+        }) {
+            assigned[di] = Some(oi);
+            used[oi] = true;
+        }
+    }
+
+    // Pass 4: closest monitor center distance (ties broken by lowest remaining unassigned index).
+    for (di, d) in displays.iter().enumerate() {
+        if assigned[di].is_some() {
+            continue;
+        }
+        let dcx = i64::from(d.rect.x) * 2 + i64::from(d.rect.width);
+        let dcy = i64::from(d.rect.y) * 2 + i64::from(d.rect.height);
+        let best = outputs
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !used[i])
+            .min_by_key(|&(i, o)| {
+                let ocx = i64::from(o.rect.x) * 2 + i64::from(o.rect.width);
+                let ocy = i64::from(o.rect.y) * 2 + i64::from(o.rect.height);
+                let dx = dcx - ocx;
+                let dy = dcy - ocy;
+                (
+                    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)),
+                    i,
+                )
+            })
+            .map(|(i, _)| i);
+        if let Some(oi) = best {
+            assigned[di] = Some(oi);
+            used[oi] = true;
+        }
+    }
+
+    assigned
+}
+
+/// Expand raw captured `(DisplayInfo, RgbaImage)` streams into per-monitor slices aligned with
+/// `outputs`.
+///
+/// - If a single combined "Entire Workspace / All Screens" stream spans multiple monitors, slices
+///   its backing `RgbaImage` cleanly into one [`PreparedMonitorSlice`] per covered monitor and
+///   returns `(slices, true)`.
+/// - Otherwise assigns each stream 1-to-1 to a distinct output via [`assign_captures_to_outputs`]
+///   and returns `(slices, false)`.
+pub fn prepare_display_slices(
+    captures: Vec<(DisplayInfo, RgbaImage)>,
+    outputs: &[OutputDescriptor],
+) -> (Vec<PreparedMonitorSlice>, bool) {
+    if captures.len() == 1 && outputs.len() > 1 {
+        let monitor_rects: Vec<MonitorRect> = outputs.iter().map(|o| o.rect).collect();
+        if let Some(mapping) = detect_combined_workspace(captures[0].0.rect, &monitor_rects) {
+            let (_, ref full_image) = captures[0];
+            let mut sliced = Vec::with_capacity(outputs.len());
+            for (idx, out) in outputs.iter().enumerate() {
+                if out.rect.width <= 0 || out.rect.height <= 0 {
+                    continue;
+                }
+                let rel = RectI::new(
+                    out.rect.x - mapping.origin_x,
+                    out.rect.y - mapping.origin_y,
+                    out.rect.width as u32,
+                    out.rect.height as u32,
+                );
+                let Some(cropped) =
+                    full_image.crop_logical(mapping.logical_width, mapping.logical_height, rel)
+                else {
+                    continue;
+                };
+                let scale = out
+                    .scale
+                    .filter(|s| s.is_finite() && *s > 0.1)
+                    .unwrap_or_else(|| cropped.width as f64 / (out.rect.width.max(1) as f64));
+                let display = DisplayInfo {
+                    index: idx as u32,
+                    primary: out.rect.contains(0, 0),
+                    rect: ScreenRect {
+                        x: out.rect.x,
+                        y: out.rect.y,
+                        width: out.rect.width as u32,
+                        height: out.rect.height as u32,
+                    },
+                    pixel_width: cropped.width,
+                    pixel_height: cropped.height,
+                    scale,
+                };
+                sliced.push(PreparedMonitorSlice {
+                    display,
+                    output_index: Some(idx),
+                    image: cropped,
+                });
+            }
+            if sliced.len() >= 2 {
+                if !sliced.iter().any(|s| s.display.primary)
+                    && let Some(first) = sliced.first_mut()
+                {
+                    first.display.primary = true;
+                }
+                return (sliced, true);
+            }
+        }
+    }
+
+    let displays: Vec<DisplayInfo> = captures.iter().map(|(d, _)| d.clone()).collect();
+    let assignments = assign_captures_to_outputs(&displays, outputs);
+    let slices = captures
+        .into_iter()
+        .zip(assignments)
+        .map(|((display, image), output_index)| PreparedMonitorSlice {
+            display,
+            output_index,
+            image,
+        })
+        .collect();
+    (slices, false)
 }
 
 fn best_display_for_rect(
-    captures: &[crate::session::DisplayCapture],
+    captures: &[PreparedDisplay],
     rect: ScreenRect,
-) -> Option<(usize, &crate::session::DisplayCapture, RectI)> {
+) -> Option<(usize, &PreparedDisplay, RectI)> {
     let mut best: Option<(usize, u64, RectI)> = None;
     for (idx, cap) in captures.iter().enumerate() {
         let Some(inter) = rect.intersection(cap.display.rect) else {
@@ -4495,4 +4886,258 @@ fn key_event_to_stroke(event: &KeyEvent, mods: &Modifiers) -> Option<KeyStroke> 
         logo: mods.logo,
         key,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn make_output(
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        mode_w: i32,
+        mode_h: i32,
+        scale: f64,
+    ) -> OutputDescriptor {
+        OutputDescriptor {
+            rect: MonitorRect::new(x, y, w, h),
+            location: (x, y),
+            logical_position: Some((x, y)),
+            logical_size: Some((w, h)),
+            mode_size: Some((mode_w, mode_h)),
+            scale: Some(scale),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_display(
+        index: u32,
+        x: i32,
+        y: i32,
+        w: u32,
+        h: u32,
+        pw: u32,
+        ph: u32,
+        scale: f64,
+    ) -> DisplayInfo {
+        DisplayInfo {
+            index,
+            primary: index == 0,
+            rect: ScreenRect {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            pixel_width: pw,
+            pixel_height: ph,
+            scale,
+        }
+    }
+
+    fn make_quadrant_image(
+        width: u32,
+        height: u32,
+        split_x: u32,
+        split_y: u32,
+        color_a: [u8; 4],
+        color_b: [u8; 4],
+    ) -> RgbaImage {
+        let mut pixels = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for y in 0..height {
+            for x in 0..width {
+                let c = if x < split_x && y < split_y {
+                    color_a
+                } else {
+                    color_b
+                };
+                pixels.extend_from_slice(&c);
+            }
+        }
+        RgbaImage::new(width, height, pixels).unwrap()
+    }
+
+    #[test]
+    fn combined_workspace_slices_side_by_side_monitors() {
+        let outputs = [
+            make_output(0, 0, 100, 60, 100, 60, 1.0),
+            make_output(100, 0, 100, 60, 100, 60, 1.0),
+        ];
+        let left_px = [220, 40, 40, 255];
+        let right_px = [40, 180, 220, 255];
+        let full = make_quadrant_image(200, 60, 100, 60, left_px, right_px);
+        let combined = make_display(0, 0, 0, 200, 60, 200, 60, 1.0);
+
+        let (slices, was_sliced) = prepare_display_slices(vec![(combined, full)], &outputs);
+        assert!(was_sliced);
+        assert_eq!(slices.len(), 2);
+
+        assert_eq!(slices[0].output_index, Some(0));
+        assert_eq!(
+            slices[0].display.rect,
+            ScreenRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 60
+            }
+        );
+        assert_eq!((slices[0].image.width, slices[0].image.height), (100, 60));
+        assert_eq!(slices[0].image.pixel_at(50, 30), Some(left_px));
+
+        assert_eq!(slices[1].output_index, Some(1));
+        assert_eq!(
+            slices[1].display.rect,
+            ScreenRect {
+                x: 100,
+                y: 0,
+                width: 100,
+                height: 60
+            }
+        );
+        assert_eq!((slices[1].image.width, slices[1].image.height), (100, 60));
+        assert_eq!(slices[1].image.pixel_at(50, 30), Some(right_px));
+    }
+
+    #[test]
+    fn combined_workspace_slices_vertically_stacked_monitors() {
+        let outputs = [
+            make_output(0, 0, 120, 60, 120, 60, 1.0),
+            make_output(0, 60, 160, 80, 160, 80, 1.0),
+        ];
+        let top_px = [10, 200, 90, 255];
+        let bot_px = [190, 90, 230, 255];
+        let full = make_quadrant_image(160, 140, 160, 60, top_px, bot_px);
+        let combined = make_display(0, 0, 0, 160, 140, 160, 140, 1.0);
+
+        let (slices, was_sliced) = prepare_display_slices(vec![(combined, full)], &outputs);
+        assert!(was_sliced);
+        assert_eq!(slices.len(), 2);
+
+        assert_eq!(slices[0].output_index, Some(0));
+        assert_eq!((slices[0].image.width, slices[0].image.height), (120, 60));
+        assert_eq!(slices[0].image.pixel_at(10, 10), Some(top_px));
+
+        assert_eq!(slices[1].output_index, Some(1));
+        assert_eq!((slices[1].image.width, slices[1].image.height), (160, 80));
+        assert_eq!(slices[1].image.pixel_at(10, 10), Some(bot_px));
+    }
+
+    #[test]
+    fn combined_workspace_slices_negative_origin_both_global_and_zero_normalized() {
+        let outputs = [
+            make_output(-100, 0, 100, 60, 100, 60, 1.0),
+            make_output(0, 0, 100, 60, 100, 60, 1.0),
+        ];
+        let left_px = [255, 120, 0, 255];
+        let right_px = [0, 120, 255, 255];
+
+        for cap_origin_x in [-100, 0] {
+            let full = make_quadrant_image(200, 60, 100, 60, left_px, right_px);
+            let combined = make_display(0, cap_origin_x, 0, 200, 60, 200, 60, 1.0);
+
+            let (slices, was_sliced) = prepare_display_slices(vec![(combined, full)], &outputs);
+            assert!(was_sliced, "failed for cap_origin_x={cap_origin_x}");
+            assert_eq!(slices.len(), 2);
+            assert_eq!(slices[0].output_index, Some(0));
+            assert_eq!(slices[0].display.rect.x, -100);
+            assert_eq!(slices[0].image.pixel_at(20, 20), Some(left_px));
+            assert_eq!(slices[1].output_index, Some(1));
+            assert_eq!(slices[1].display.rect.x, 0);
+            assert!(slices[1].display.primary);
+            assert_eq!(slices[1].image.pixel_at(20, 20), Some(right_px));
+        }
+    }
+
+    #[test]
+    fn combined_workspace_slices_mixed_dpi_scaling() {
+        // Monitor 0: 1.5x logical 100x60 (physical 150x90) at (0, 0)
+        // Monitor 1: 1.0x logical 120x80 (physical 120x80) at (100, 0)
+        // Combined workspace logical: 220x80 rendered at 1.5x physical -> 330x120.
+        let outputs = [
+            make_output(0, 0, 100, 60, 150, 90, 1.5),
+            make_output(100, 0, 120, 80, 120, 80, 1.0),
+        ];
+        let left_px = [80, 240, 120, 255];
+        let right_px = [240, 80, 180, 255];
+        let full = make_quadrant_image(330, 120, 150, 90, left_px, right_px);
+        let combined = make_display(0, 0, 0, 220, 80, 330, 120, 1.5);
+
+        let (slices, was_sliced) = prepare_display_slices(vec![(combined, full)], &outputs);
+        assert!(was_sliced);
+        assert_eq!(slices.len(), 2);
+
+        assert_eq!(slices[0].output_index, Some(0));
+        assert_eq!((slices[0].image.width, slices[0].image.height), (150, 90));
+        assert_eq!(slices[0].display.scale, 1.5);
+        assert_eq!(slices[0].image.pixel_at(75, 45), Some(left_px));
+
+        assert_eq!(slices[1].output_index, Some(1));
+        assert_eq!((slices[1].image.width, slices[1].image.height), (180, 120));
+        assert_eq!(slices[1].display.scale, 1.0);
+        assert_eq!(slices[1].image.pixel_at(90, 60), Some(right_px));
+    }
+
+    #[test]
+    fn assign_captures_to_outputs_is_one_to_one_across_edge_cases() {
+        // 1. Exact match with reversed stream ordering.
+        let outputs = [
+            make_output(0, 0, 1920, 1080, 1920, 1080, 1.0),
+            make_output(1920, 0, 2560, 1440, 2560, 1440, 1.0),
+        ];
+        let reversed = [
+            make_display(0, 1920, 0, 2560, 1440, 2560, 1440, 1.0),
+            make_display(1, 0, 0, 1920, 1080, 1920, 1080, 1.0),
+        ];
+        assert_eq!(
+            assign_captures_to_outputs(&reversed, &outputs),
+            vec![Some(1), Some(0)]
+        );
+
+        // 2. Missing portal positions (both report (0, 0)) -> matched by size without collision.
+        let missing_pos = [
+            make_display(0, 0, 0, 1920, 1080, 1920, 1080, 1.0),
+            make_display(1, 0, 0, 2560, 1440, 2560, 1440, 1.0),
+        ];
+        assert_eq!(
+            assign_captures_to_outputs(&missing_pos, &outputs),
+            vec![Some(0), Some(1)]
+        );
+
+        // 3. Fractional-scale 1px rounding mismatch on logical size & position.
+        let frac_outputs = [
+            make_output(0, 0, 1707, 960, 2560, 1440, 1.5),
+            make_output(1707, 0, 1920, 1080, 1920, 1080, 1.0),
+        ];
+        let frac_displays = [
+            make_display(0, 0, 0, 1706, 960, 2560, 1440, 1.5),
+            make_display(1, 1706, 0, 1920, 1080, 1920, 1080, 1.0),
+        ];
+        assert_eq!(
+            assign_captures_to_outputs(&frac_displays, &frac_outputs),
+            vec![Some(0), Some(1)]
+        );
+
+        // 4. Two identical 1920x1080 monitors where both portal streams report (0, 0, 1920, 1080):
+        //    must NEVER assign the same wl_output twice!
+        let identical_outputs = [
+            make_output(0, 0, 1920, 1080, 1920, 1080, 1.0),
+            make_output(1920, 0, 1920, 1080, 1920, 1080, 1.0),
+        ];
+        let identical_displays = [
+            make_display(0, 0, 0, 1920, 1080, 1920, 1080, 1.0),
+            make_display(1, 0, 0, 1920, 1080, 1920, 1080, 1.0),
+        ];
+        let assigned = assign_captures_to_outputs(&identical_displays, &identical_outputs);
+        let unique: HashSet<usize> = assigned.iter().copied().flatten().collect();
+        assert_eq!(assigned.len(), 2);
+        assert_eq!(
+            unique.len(),
+            2,
+            "duplicate wl_output assignment: {assigned:?}"
+        );
+    }
 }

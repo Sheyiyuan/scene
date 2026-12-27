@@ -67,6 +67,8 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Clear saved ScreenCast authorization and re-select displays
+    Reauth,
     /// Stop the running daemon cleanly
     Quit,
 }
@@ -211,6 +213,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::History { json: as_json } => {
             print_history(as_json)?;
+        }
+        Commands::Reauth => {
+            let sock = default_socket_path();
+            let val = send_with_autostart_timeout(
+                &sock,
+                &DaemonRequest::Reauth,
+                Duration::from_secs(120),
+            )?;
+            let displays = val.get("displays").and_then(Value::as_u64).unwrap_or(0);
+            println!("Re-authorized ScreenCast session ({displays} display stream(s)).");
         }
         Commands::Quit => {
             let sock = default_socket_path();
@@ -538,6 +550,30 @@ fn send_with_autostart(sock: &Path, req: &DaemonRequest) -> Result<Value, RpcErr
     }
 }
 
+fn send_with_autostart_timeout(
+    sock: &Path,
+    req: &DaemonRequest,
+    timeout: Duration,
+) -> Result<Value, RpcError> {
+    match RpcClient::send_request_with_timeout(sock, req, timeout) {
+        Ok(val) => Ok(val),
+        Err(RpcError::DaemonNotRunning(_)) => {
+            spawn_daemon_background()?;
+            let deadline = Instant::now() + AUTOSTART_TIMEOUT;
+            loop {
+                match RpcClient::send_request(sock, &DaemonRequest::Status) {
+                    Ok(_) => return RpcClient::send_request_with_timeout(sock, req, timeout),
+                    Err(RpcError::DaemonNotRunning(_)) if Instant::now() < deadline => {
+                        thread::sleep(AUTOSTART_POLL);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn spawn_daemon_background() -> std::io::Result<()> {
     let exe = env::current_exe()?;
     Command::new(exe)
@@ -547,4 +583,23 @@ fn spawn_daemon_background() -> std::io::Result<()> {
         .stderr(Stdio::null())
         .spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_reauth_and_reauth_action_trigger() {
+        let parsed = Cli::try_parse_from(["scene", "reauth"]).unwrap();
+        assert!(matches!(parsed.command, Commands::Reauth));
+
+        let trig = Cli::try_parse_from(["scene", "trigger", "session.reauth_displays"]).unwrap();
+        match trig.command {
+            Commands::Trigger { action_id } => {
+                assert_eq!(Action::from_id(&action_id), Some(Action::ReauthDisplays));
+            }
+            other => panic!("expected Trigger command, got {other:?}"),
+        }
+    }
 }

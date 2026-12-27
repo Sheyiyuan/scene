@@ -36,6 +36,7 @@ pub enum Action {
     PinsShow,
     PinsUnghost,
     PinsClear,
+    ReauthDisplays,
     Quit,
 
     // Overlay
@@ -95,6 +96,7 @@ const ALL_ACTIONS: &[Action] = &[
     Action::PinsShow,
     Action::PinsUnghost,
     Action::PinsClear,
+    Action::ReauthDisplays,
     Action::Quit,
     Action::OverlayCopy,
     Action::OverlayPin,
@@ -149,6 +151,7 @@ impl Action {
             Self::PinsShow => "pins.show",
             Self::PinsUnghost => "pins.unghost",
             Self::PinsClear => "pins.clear",
+            Self::ReauthDisplays => "session.reauth_displays",
             Self::Quit => "app.quit",
             Self::OverlayCopy => "overlay.copy",
             Self::OverlayPin => "overlay.pin",
@@ -209,6 +212,7 @@ impl Action {
             | Self::PinsShow
             | Self::PinsUnghost
             | Self::PinsClear
+            | Self::ReauthDisplays
             | Self::Quit => ActionScope::Global,
 
             Self::OverlayCopy
@@ -266,6 +270,7 @@ impl Action {
             Self::PinsShow => "显示全部贴图",
             Self::PinsUnghost => "解除全部鼠标穿透",
             Self::PinsClear => "清空全部贴图",
+            Self::ReauthDisplays => "重新选择截屏显示器",
             Self::Quit => "退出 Scene",
             Self::OverlayCopy => "复制选区到剪贴板",
             Self::OverlayPin => "将选区贴到桌面",

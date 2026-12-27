@@ -124,6 +124,7 @@ impl OverlayMonitor {
         output: Option<wl_output::WlOutput>,
         image: RgbaImage,
         standalone_backdrop: bool,
+        keyboard_interactivity: KeyboardInteractivity,
         compositor: &CompositorState,
         layer_shell: &LayerShell,
         shm: &Shm,
@@ -159,7 +160,7 @@ impl OverlayMonitor {
         );
         layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         layer.set_exclusive_zone(-1);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        layer.set_keyboard_interactivity(keyboard_interactivity);
         layer.commit();
 
         let logical_w = display.rect.width.max(1);
@@ -304,6 +305,7 @@ pub struct CaptureOverlay {
     pub monitors: Vec<OverlayMonitor>,
     pub windows: Vec<ScreenRect>,
     pub phase: OverlayPhase,
+    pub focused_monitor: Option<usize>,
     pub cursor_monitor: Option<usize>,
     pub cursor_pos: (f64, f64),
     pub show_rgb: bool,
@@ -345,6 +347,16 @@ impl CaptureOverlay {
                 hovered_window: None,
             },
         };
+        let focused_monitor = if monitors.is_empty() {
+            None
+        } else {
+            Some(
+                initial_selection
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0)
+                    .min(monitors.len() - 1),
+            )
+        };
         Self {
             session_id,
             delivery,
@@ -353,6 +365,7 @@ impl CaptureOverlay {
             monitors,
             windows,
             phase,
+            focused_monitor,
             cursor_monitor: None,
             cursor_pos: (0.0, 0.0),
             show_rgb: false,
@@ -396,6 +409,7 @@ impl CaptureOverlay {
                 monitor_idx: 0,
                 rect: canvas_rect,
             },
+            focused_monitor: Some(0),
             cursor_monitor: Some(0),
             cursor_pos: (0.0, 0.0),
             show_rgb: false,
@@ -420,6 +434,30 @@ impl CaptureOverlay {
 
     pub fn monitor_index_for_surface(&self, surface: &wl_surface::WlSurface) -> Option<usize> {
         self.monitors.iter().position(|m| m.wl_surface() == surface)
+    }
+
+    /// Route exclusive keyboard and Wayland `zwp_text_input_v3` IME focus to `monitor_idx`,
+    /// switching all other overlay monitors to `KeyboardInteractivity::OnDemand`.
+    ///
+    /// Returns `true` when focus actually moved and the Wayland connection should be flushed.
+    pub fn focus_monitor(&mut self, monitor_idx: usize) -> bool {
+        if monitor_idx >= self.monitors.len() || self.focused_monitor == Some(monitor_idx) {
+            return false;
+        }
+        for (idx, mon) in self.monitors.iter().enumerate() {
+            if idx != monitor_idx {
+                mon.layer
+                    .set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+                mon.layer.commit();
+            }
+        }
+        let target = &self.monitors[monitor_idx];
+        target
+            .layer
+            .set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+        target.layer.commit();
+        self.focused_monitor = Some(monitor_idx);
+        true
     }
 
     pub fn mark_all_dirty(&mut self) {
@@ -925,6 +963,7 @@ impl CaptureOverlay {
         }
 
         // 5. Start new freehand drag (or click-to-snap window if released without dragging).
+        let had_active_ime = self.editor.is_text_editing() || self.editor.is_font_picker_open();
         let mon = &self.monitors[monitor_idx];
         let clamped_x = ix.clamp(0, mon.logical_w as i32);
         let clamped_y = iy.clamp(0, mon.logical_h as i32);
@@ -942,7 +981,11 @@ impl CaptureOverlay {
             moved: false,
         };
         self.mark_all_dirty();
-        OverlayPointerOutcome::None
+        if had_active_ime {
+            OverlayPointerOutcome::ImeDisable
+        } else {
+            OverlayPointerOutcome::None
+        }
     }
 
     pub fn on_left_release(
