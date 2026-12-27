@@ -74,31 +74,8 @@ impl RgbaImage {
     /// Crop this physical-resolution image using a logical rectangle relative to
     /// `(logical_w, logical_h)`, preserving exact physical/logical scaling ratios.
     pub fn crop_logical(&self, logical_w: u32, logical_h: u32, crop: RectI) -> Option<Self> {
-        if self.width == 0
-            || self.height == 0
-            || logical_w == 0
-            || logical_h == 0
-            || crop.is_empty()
-        {
-            return None;
-        }
-
-        let bounds = RectI::new(0, 0, logical_w, logical_h);
-        let clipped = crop.intersection(bounds)?;
-
-        let map_axis =
-            |offset: u32, span: u32, logical: u32, physical: u32| -> Option<(u32, u32)> {
-                let max_idx = physical.saturating_sub(1) as u64;
-                let start =
-                    ((offset as u64 * physical as u64) / logical as u64).min(max_idx) as u32;
-                let end = ((offset as u64 + span as u64) * physical as u64)
-                    .div_ceil(logical as u64)
-                    .clamp(start as u64 + 1, physical as u64) as u32;
-                (start < end && end <= physical).then_some((start, end))
-            };
-
-        let (x0, x1) = map_axis(clipped.x as u32, clipped.w, logical_w, self.width)?;
-        let (y0, y1) = map_axis(clipped.y as u32, clipped.h, logical_h, self.height)?;
+        let (x0, y0, x1, y1) =
+            logical_rect_to_physical_bounds(self.width, self.height, logical_w, logical_h, crop)?;
 
         let out_w = x1 - x0;
         let out_h = y1 - y0;
@@ -117,6 +94,14 @@ impl RgbaImage {
             height: out_h,
             pixels: out,
         })
+    }
+
+    /// Splice the physical pixels corresponding to logical `rect` from `src` into `self`.
+    ///
+    /// Preserves all pixels outside `rect` untouched when dimensions match; falls back to
+    /// replacing `self` with `src.clone()` if physical dimensions differ.
+    pub fn blit_subrect_from(&mut self, src: &Self, logical_w: u32, logical_h: u32, rect: RectI) {
+        splice_logical_rect_into_image(self, src, logical_w, logical_h, rect);
     }
 
     /// Read a single `[R, G, B, A]` pixel at `(x, y)`.
@@ -227,6 +212,82 @@ impl RgbaImage {
             height: self.height,
             pixels: out,
         }
+    }
+}
+
+/// Map a logical rectangle relative to `(logical_w, logical_h)` into clamped physical pixel
+/// bounds `(x0, y0, x1, y1)` within `(phys_w, phys_h)`.
+///
+/// Matches [`RgbaImage::crop_logical`]'s exact floor-start / ceil-end rounding so cropping,
+/// pixel splicing, and Live Mode transparent hole punching stay pixel-aligned.
+pub fn logical_rect_to_physical_bounds(
+    phys_w: u32,
+    phys_h: u32,
+    logical_w: u32,
+    logical_h: u32,
+    rect: RectI,
+) -> Option<(u32, u32, u32, u32)> {
+    if phys_w == 0 || phys_h == 0 || logical_w == 0 || logical_h == 0 || rect.is_empty() {
+        return None;
+    }
+
+    let bounds = RectI::new(0, 0, logical_w, logical_h);
+    let clipped = rect.intersection(bounds)?;
+
+    let map_axis = |offset: u32, span: u32, logical: u32, physical: u32| -> Option<(u32, u32)> {
+        let max_idx = physical.saturating_sub(1) as u64;
+        let start = ((offset as u64 * physical as u64) / logical as u64).min(max_idx) as u32;
+        let end = ((offset as u64 + span as u64) * physical as u64)
+            .div_ceil(logical as u64)
+            .clamp(start as u64 + 1, physical as u64) as u32;
+        (start < end && end <= physical).then_some((start, end))
+    };
+
+    let (x0, x1) = map_axis(clipped.x as u32, clipped.w, logical_w, phys_w)?;
+    let (y0, y1) = map_axis(clipped.y as u32, clipped.h, logical_h, phys_h)?;
+    Some((x0, y0, x1, y1))
+}
+
+/// Splice physical pixels covered by logical `rect` from `src` into `dst`.
+///
+/// When `dst` and `src` have identical physical dimensions, copies only the rows inside `rect`
+/// so pixels outside `rect` stay untouched (preventing the Live Mode outside scrim from being
+/// captured and double-dimmed). If dimensions differ (e.g. display scale changed), falls back
+/// to replacing `dst` with `src.clone()`.
+pub fn splice_logical_rect_into_image(
+    dst: &mut RgbaImage,
+    src: &RgbaImage,
+    logical_w: u32,
+    logical_h: u32,
+    rect: RectI,
+) {
+    if src.width == 0 || src.height == 0 {
+        return;
+    }
+    if dst.width != src.width || dst.height != src.height {
+        *dst = src.clone();
+        return;
+    }
+    let Some((x0, y0, x1, y1)) =
+        logical_rect_to_physical_bounds(dst.width, dst.height, logical_w, logical_h, rect)
+    else {
+        return;
+    };
+
+    let expected_len = (dst.width as usize)
+        .saturating_mul(dst.height as usize)
+        .saturating_mul(4);
+    if dst.pixels.len() != expected_len || src.pixels.len() != expected_len {
+        *dst = src.clone();
+        return;
+    }
+
+    let stride = dst.width as usize * 4;
+    let x_off = x0 as usize * 4;
+    let row_bytes = (x1 - x0) as usize * 4;
+    for y in y0 as usize..y1 as usize {
+        let start = y * stride + x_off;
+        dst.pixels[start..start + row_bytes].copy_from_slice(&src.pixels[start..start + row_bytes]);
     }
 }
 
@@ -563,5 +624,44 @@ mod tests {
         assert_eq!(p2, tmp.join("scene-20261226-120000-2.png"));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn splice_logical_rect_updates_interior_preserves_exterior_and_handles_full_and_mismatch() {
+        // Physical 8x6 over logical 4x3 (2x scale).
+        let mut dst_pixels = Vec::with_capacity(8 * 6 * 4);
+        let mut src_pixels = Vec::with_capacity(8 * 6 * 4);
+        for y in 0..6u8 {
+            for x in 0..8u8 {
+                dst_pixels.extend_from_slice(&[10, 20, 30, 255]);
+                src_pixels.extend_from_slice(&[100 + x, 200 + y, 50, 255]);
+            }
+        }
+        let mut dst = RgbaImage::new(8, 6, dst_pixels).unwrap();
+        let src = RgbaImage::new(8, 6, src_pixels).unwrap();
+
+        // Partial rect: logical (1, 1, 2, 1) -> physical x in [2, 6), y in [2, 4).
+        splice_logical_rect_into_image(&mut dst, &src, 4, 3, RectI::new(1, 1, 2, 1));
+
+        for y in 0..6u32 {
+            for x in 0..8u32 {
+                let inside = (2..6).contains(&x) && (2..4).contains(&y);
+                let expected = if inside {
+                    [100 + x as u8, 200 + y as u8, 50, 255]
+                } else {
+                    [10, 20, 30, 255]
+                };
+                assert_eq!(dst.pixel_at(x, y), Some(expected), "mismatch at ({x}, {y})");
+            }
+        }
+
+        // Full-screen rect updates 100% of dst.
+        splice_logical_rect_into_image(&mut dst, &src, 4, 3, RectI::new(0, 0, 4, 3));
+        assert_eq!(dst, src);
+
+        // Dimension mismatch falls back cleanly to replacing dst with src.clone().
+        let scaled_src = RgbaImage::new(4, 3, vec![77; 4 * 3 * 4]).unwrap();
+        dst.blit_subrect_from(&scaled_src, 4, 3, RectI::new(1, 1, 2, 1));
+        assert_eq!(dst, scaled_src);
     }
 }

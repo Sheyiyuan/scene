@@ -1582,6 +1582,30 @@ impl ToolbarLayout {
     }
 
     /// Draw a floating hover tooltip bubble for `hovered` clamped within `(bounds_w, bounds_h)`.
+    /// Compute the logical bounding rectangle `(x, y, w, h)` of the hover tooltip for `hovered`,
+    /// preferring placement outside `avoid` when `avoid` is provided.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hover_tooltip_rect(
+        &self,
+        hovered: Option<ToolbarHit>,
+        mode: ToolbarMode,
+        keymap: &Keymap,
+        bounds_w: f32,
+        bounds_h: f32,
+        avoid: Option<RectI>,
+        text: &mut TextEngine,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let hit = hovered?;
+        if matches!(hit, ToolbarHit::PickerSv | ToolbarHit::PickerHue) {
+            return None;
+        }
+        let anchor = self.item_rect(hit)?;
+        let (label, shortcut) = tooltip_for_hit(hit, mode, self.live_mode, keymap)?;
+        let (tip_w, tip_h) = measure_tooltip_size(&label, shortcut.as_deref(), text);
+        let (tx, ty) = place_tooltip_rect_avoiding(anchor, tip_w, tip_h, bounds_w, bounds_h, avoid);
+        Some((tx, ty, tip_w, tip_h))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn draw_hover_tooltip(
         &self,
@@ -1591,6 +1615,26 @@ impl ToolbarLayout {
         keymap: &Keymap,
         bounds_w: f32,
         bounds_h: f32,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
+        self.draw_hover_tooltip_avoiding(
+            pixmap, hovered, mode, keymap, bounds_w, bounds_h, None, text, scale,
+        );
+    }
+
+    /// Render the hover tooltip while preferring placement outside `avoid` (used in Live Mode so
+    /// hovering action buttons never paints a tooltip inside the live selection interior).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_hover_tooltip_avoiding(
+        &self,
+        pixmap: &mut Pixmap,
+        hovered: Option<ToolbarHit>,
+        mode: ToolbarMode,
+        keymap: &Keymap,
+        bounds_w: f32,
+        bounds_h: f32,
+        avoid: Option<RectI>,
         text: &mut TextEngine,
         scale: f32,
     ) {
@@ -1607,11 +1651,12 @@ impl ToolbarLayout {
         let Some((label, shortcut)) = tooltip_for_hit(hit, mode, self.live_mode, keymap) else {
             return;
         };
-        draw_tooltip(
+        draw_tooltip_avoiding(
             pixmap,
             anchor,
             bounds_w,
             bounds_h,
+            avoid,
             &label,
             shortcut.as_deref(),
             text,
@@ -2185,8 +2230,22 @@ pub fn place_tooltip_rect(
     bounds_w: f32,
     bounds_h: f32,
 ) -> (f32, f32) {
+    place_tooltip_rect_avoiding(anchor, tip_w, tip_h, bounds_w, bounds_h, None)
+}
+
+/// Place a tooltip bubble above or below `anchor`, preferring a side that does not overlap
+/// `avoid` (including the tooltip's 6px drop-shadow pad) when `avoid` is provided.
+pub fn place_tooltip_rect_avoiding(
+    anchor: (f32, f32, f32, f32),
+    tip_w: f32,
+    tip_h: f32,
+    bounds_w: f32,
+    bounds_h: f32,
+    avoid: Option<RectI>,
+) -> (f32, f32) {
     const MARGIN: f32 = 6.0;
     const GAP: f32 = 8.0;
+    const SHADOW_PAD: f32 = 6.0;
 
     let (ax, ay, aw, ah) = anchor;
     let max_x = (bounds_w - tip_w - MARGIN).max(MARGIN);
@@ -2194,12 +2253,58 @@ pub fn place_tooltip_rect(
 
     let x = (ax + aw * 0.5 - tip_w * 0.5).clamp(MARGIN, max_x);
     let above_y = ay - GAP - tip_h;
-    let y = if above_y >= MARGIN {
+    let below_y = ay + ah + GAP;
+    let above_fits = above_y >= MARGIN;
+    let below_fits = below_y + tip_h <= bounds_h - MARGIN;
+
+    let overlaps_avoid = |ty: f32| -> bool {
+        let Some(r) = avoid else {
+            return false;
+        };
+        if r.is_empty() {
+            return false;
+        }
+        let rx0 = r.x as f32;
+        let ry0 = r.y as f32;
+        let rx1 = r.right() as f32;
+        let ry1 = r.bottom() as f32;
+        (x - SHADOW_PAD) < rx1
+            && (x + tip_w + SHADOW_PAD) > rx0
+            && (ty - SHADOW_PAD) < ry1
+            && (ty + tip_h + SHADOW_PAD) > ry0
+    };
+
+    let y = if above_fits && !overlaps_avoid(above_y) {
+        above_y
+    } else if below_fits && !overlaps_avoid(below_y) {
+        below_y
+    } else if above_fits {
         above_y
     } else {
-        (ay + ah + GAP).clamp(MARGIN, max_y)
+        below_y.clamp(MARGIN, max_y)
     };
     (x, y)
+}
+
+fn measure_tooltip_size(label: &str, shortcut: Option<&str>, text: &mut TextEngine) -> (f32, f32) {
+    let label_font = 11.5_f32;
+    let sc_font = 10.0_f32;
+    let pad_x = 9.0_f32;
+    let tip_h = 26.0_f32;
+    let gap_sc = 7.0_f32;
+    let sc_pad_x = 5.5_f32;
+
+    let (lw, _) = text.measure_label(label, label_font, false);
+    let sc_badge_w = shortcut.map(|sc| {
+        let (sw, _) = text.measure_label(sc, sc_font, true);
+        (sw + sc_pad_x * 2.0).max(18.0)
+    });
+
+    let tip_w = match sc_badge_w {
+        Some(bw) => pad_x * 2.0 + lw + gap_sc + bw,
+        None => pad_x * 2.0 + lw,
+    };
+    (tip_w, tip_h)
 }
 
 /// Render a SkyPath Apple Modern Dark + Scene fluorescent-lime tooltip bubble anchored to `anchor`.
@@ -2209,6 +2314,23 @@ pub fn draw_tooltip(
     anchor: (f32, f32, f32, f32),
     bounds_w: f32,
     bounds_h: f32,
+    label: &str,
+    shortcut: Option<&str>,
+    text: &mut TextEngine,
+    scale: f32,
+) {
+    draw_tooltip_avoiding(
+        pixmap, anchor, bounds_w, bounds_h, None, label, shortcut, text, scale,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tooltip_avoiding(
+    pixmap: &mut Pixmap,
+    anchor: (f32, f32, f32, f32),
+    bounds_w: f32,
+    bounds_h: f32,
+    avoid: Option<RectI>,
     label: &str,
     shortcut: Option<&str>,
     text: &mut TextEngine,
@@ -2233,7 +2355,7 @@ pub fn draw_tooltip(
         None => pad_x * 2.0 + lw,
     };
 
-    let (tx, ty) = place_tooltip_rect(anchor, tip_w, tip_h, bounds_w, bounds_h);
+    let (tx, ty) = place_tooltip_rect_avoiding(anchor, tip_w, tip_h, bounds_w, bounds_h, avoid);
     let xf = Transform::from_scale(scale, scale);
     let r = 8.0_f32;
 

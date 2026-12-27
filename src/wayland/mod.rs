@@ -137,6 +137,15 @@ enum LiveFreezeAction {
     Deliver(Action, Option<u32>),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingLiveFreeze {
+    session_id: u64,
+    sel_mon: usize,
+    rect: RectI,
+    next: LiveFreezeAction,
+    armed_after_frame_cb: bool,
+}
+
 /// Start the resident `scene` Wayland daemon and run until `Action::Quit` or fatal error.
 pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let keymap = Keymap::load_default_path();
@@ -240,6 +249,7 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         overlay: None,
         next_overlay_session_id: 1,
         pending_close_overlay_on_pin: None,
+        pending_live_freeze: None,
 
         pins: Vec::new(),
         next_pin_id: 1,
@@ -347,6 +357,7 @@ pub struct DaemonState {
     overlay: Option<CaptureOverlay>,
     next_overlay_session_id: u64,
     pending_close_overlay_on_pin: Option<u64>,
+    pending_live_freeze: Option<PendingLiveFreeze>,
 
     pins: Vec<PinWindow>,
     next_pin_id: u64,
@@ -478,6 +489,7 @@ impl DaemonState {
             self.disable_ime();
         }
         self.pending_close_overlay_on_pin = None;
+        self.pending_live_freeze = None;
         if let Some(mut ov) = self.overlay.take() {
             ov.destroy();
             let _ = self.conn.flush();
@@ -2699,7 +2711,9 @@ impl DaemonState {
         let mut drew_active_text = false;
         let active_text = self.active_text_target();
 
-        if let Some(ov) = &mut self.overlay {
+        if let Some(ov) = &mut self.overlay
+            && !ov.capturing_live_frame
+        {
             for idx in 0..ov.monitors.len() {
                 if ov.monitors[idx].configured
                     && ov.monitors[idx].needs_redraw
@@ -3068,9 +3082,38 @@ impl CompositorHandler for DaemonState {
         if let Some(ov) = &mut self.overlay
             && let Some(idx) = ov.monitor_index_for_surface(surface)
         {
-            ov.monitors[idx].frame_pending = false;
-            if ov.monitors[idx].configured && ov.monitors[idx].needs_redraw {
+            let ov_session_id = ov.session_id;
+            ov.monitors[idx].on_frame_callback();
+            let frame_still_pending = ov.monitors[idx].frame_pending;
+            if !ov.capturing_live_frame
+                && ov.monitors[idx].configured
+                && ov.monitors[idx].needs_redraw
+                && !frame_still_pending
+            {
                 ov.draw_monitor(idx, &self.keymap, &mut self.text_engine, &self.qh);
+            }
+            let arm_session = self.pending_live_freeze.as_mut().and_then(|pf| {
+                if pf.session_id == ov_session_id
+                    && pf.sel_mon == idx
+                    && !pf.armed_after_frame_cb
+                    && !frame_still_pending
+                {
+                    pf.armed_after_frame_cb = true;
+                    Some(pf.session_id)
+                } else {
+                    None
+                }
+            });
+            if let Some(session_id) = arm_session {
+                // Compositor has presented the scrim-steady clean buffer; wait one short
+                // display refresh (16ms) for PipeWire to latch the clean frame before capturing.
+                let _ = self.loop_handle.insert_source(
+                    Timer::from_duration(Duration::from_millis(16)),
+                    move |_, _, state| {
+                        state.complete_live_freeze_if_pending(session_id);
+                        TimeoutAction::Drop
+                    },
+                );
             }
             return;
         }
@@ -3242,9 +3285,11 @@ impl LayerShellHandler for DaemonState {
                 mon.logical_h = configure.new_size.1;
             }
             mon.configured = true;
-            mon.needs_redraw = true;
-            if !mon.frame_pending {
-                ov.draw_monitor(idx, &self.keymap, &mut self.text_engine, &self.qh);
+            if !ov.capturing_live_frame {
+                mon.needs_redraw = true;
+                if !mon.frame_pending {
+                    ov.draw_monitor(idx, &self.keymap, &mut self.text_engine, &self.qh);
+                }
             }
             return;
         }
@@ -4310,30 +4355,123 @@ impl DaemonState {
     }
 
     fn begin_live_freeze(&mut self, next: LiveFreezeAction) {
-        let Some(session_id) = self
-            .overlay
-            .as_ref()
-            .and_then(|ov| (ov.live_mode && !ov.capturing_live_frame).then_some(ov.session_id))
-        else {
+        let Some((session_id, sel_mon, rect)) = self.overlay.as_ref().and_then(|ov| {
+            if !ov.live_mode || ov.capturing_live_frame {
+                return None;
+            }
+            let (mon_idx, rect) = ov.active_selection()?;
+            Some((ov.session_id, mon_idx, rect))
+        }) else {
             return;
         };
+
+        let mask = {
+            let Some(ov) = self.overlay.as_ref() else {
+                return;
+            };
+            ov.live_rect_needs_clean_pass(sel_mon, rect, &self.keymap, &mut self.text_engine)
+        };
+
+        if !mask.needs_hide() {
+            // Fast Path A: selection interior is already 100% pure live pixels — capture
+            // immediately with zero hiding, zero timers, and zero screen/toolbar flash.
+            if let Some(ov) = &mut self.overlay {
+                ov.capturing_live_frame = true;
+                ov.hovered_toolbar = None;
+            }
+            self.complete_live_freeze(session_id, sel_mon, rect, next);
+            return;
+        }
+
+        // Fast Path B: keep the outside dark scrim (and non-overlapping toolbar/border/dim-pill)
+        // 100% steady, omitting only the overlapping elements in `mask` for one compositor frame.
         if let Some(ov) = &mut self.overlay {
             ov.capturing_live_frame = true;
             ov.hovered_toolbar = None;
-            ov.force_draw_transparent_all(&self.qh);
+            ov.force_draw_live_clean(sel_mon, mask, &self.keymap, &mut self.text_engine, &self.qh);
         }
         let _ = self.conn.flush();
 
+        self.pending_live_freeze = Some(PendingLiveFreeze {
+            session_id,
+            sel_mon,
+            rect,
+            next,
+            armed_after_frame_cb: false,
+        });
+
+        // Safety fallback timer (55ms) in case a compositor throttles `wl_surface.frame` callbacks.
         let _ = self.loop_handle.insert_source(
-            Timer::from_duration(Duration::from_millis(65)),
+            Timer::from_duration(Duration::from_millis(55)),
             move |_, _, state| {
-                state.finish_live_freeze(session_id, next);
+                state.complete_live_freeze_if_pending(session_id);
                 TimeoutAction::Drop
             },
         );
     }
 
-    fn finish_live_freeze(&mut self, expected_session_id: u64, next: LiveFreezeAction) {
+    fn complete_live_freeze_if_pending(&mut self, expected_session_id: u64) {
+        let Some(pf) = self.pending_live_freeze else {
+            return;
+        };
+        if pf.session_id != expected_session_id {
+            return;
+        }
+        self.pending_live_freeze = None;
+        self.complete_live_freeze(pf.session_id, pf.sel_mon, pf.rect, pf.next);
+    }
+
+    fn restore_frozen_overlay_and_draw_now(&mut self, sel_mon: usize) {
+        let Some(ov) = &mut self.overlay else {
+            return;
+        };
+        if ov.monitors.is_empty() {
+            return;
+        }
+        let sel_idx = sel_mon.min(ov.monitors.len() - 1);
+        for (idx, mon) in ov.monitors.iter().enumerate() {
+            // Return to Layer::Top in frozen edit mode so Fcitx5 IME popups stay on top.
+            set_layer_if_supported(&mon.layer, Layer::Top);
+            let interactivity = if idx == sel_idx {
+                KeyboardInteractivity::Exclusive
+            } else {
+                KeyboardInteractivity::OnDemand
+            };
+            mon.layer.set_keyboard_interactivity(interactivity);
+            mon.layer.wl_surface().set_input_region(None);
+            if !mon.configured {
+                mon.layer.commit();
+            }
+        }
+        ov.focused_monitor = Some(sel_idx);
+
+        // Atomically commit Layer::Top, full input_region, Exclusive keyboard, and the freshly
+        // frozen frame on `sel_idx` in a single Wayland commit, followed by sibling monitors.
+        if ov.monitors[sel_idx].configured
+            && !ov.draw_monitor_now(sel_idx, &self.keymap, &mut self.text_engine, &self.qh)
+        {
+            ov.monitors[sel_idx].layer.commit();
+            ov.monitors[sel_idx].needs_redraw = true;
+        }
+        for idx in 0..ov.monitors.len() {
+            if idx != sel_idx
+                && ov.monitors[idx].configured
+                && !ov.draw_monitor_now(idx, &self.keymap, &mut self.text_engine, &self.qh)
+            {
+                ov.monitors[idx].layer.commit();
+                ov.monitors[idx].needs_redraw = true;
+            }
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn complete_live_freeze(
+        &mut self,
+        expected_session_id: u64,
+        sel_mon: usize,
+        rect: RectI,
+        next: LiveFreezeAction,
+    ) {
         let still_waiting = self
             .overlay
             .as_ref()
@@ -4341,6 +4479,7 @@ impl DaemonState {
         if !still_waiting {
             return;
         }
+        self.pending_live_freeze = None;
 
         let output_entries = self.collect_output_descriptors();
         let output_descs: Vec<OutputDescriptor> = output_entries.iter().map(|(_, d)| *d).collect();
@@ -4360,7 +4499,7 @@ impl DaemonState {
                     ov.live_mode = false;
                     ov.mark_all_dirty();
                 }
-                self.sync_overlay_live_input_regions();
+                self.restore_frozen_overlay_and_draw_now(sel_mon);
                 self.refresh_cursor_at_last_pointer();
                 return;
             }
@@ -4400,7 +4539,11 @@ impl DaemonState {
                         (slice_idx < ov.monitors.len() && !updated[slice_idx]).then_some(slice_idx)
                     });
                 if let Some(idx) = target_idx {
-                    ov.replace_monitor_image(idx, slice.image);
+                    if idx == sel_mon {
+                        ov.splice_monitor_rect_image(idx, rect, &slice.image);
+                    } else {
+                        ov.replace_monitor_image(idx, slice.image);
+                    }
                     updated[idx] = true;
                 }
             }
@@ -4412,10 +4555,7 @@ impl DaemonState {
 
         match next {
             LiveFreezeAction::ResumeEdit => {
-                if let Some(ov) = &mut self.overlay {
-                    ov.mark_all_dirty();
-                }
-                self.sync_overlay_live_input_regions();
+                self.restore_frozen_overlay_and_draw_now(sel_mon);
                 self.refresh_cursor_at_last_pointer();
             }
             LiveFreezeAction::Deliver(action, serial) => {
