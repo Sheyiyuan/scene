@@ -690,6 +690,7 @@ impl CanvasEditor {
             font_caret_visible: self.font_picker.caret_visible_now(),
             eyedropper_active: self.eyedropper_active,
             picker_hsv: self.picker_hsv,
+            live_mode: false,
         }
     }
 
@@ -1205,7 +1206,7 @@ impl CanvasEditor {
                     ..ToolbarHitOutcome::default()
                 }
             }
-            ToolbarHit::Action(_) => ToolbarHitOutcome::default(),
+            ToolbarHit::DragHandle | ToolbarHit::Action(_) => ToolbarHitOutcome::default(),
         }
     }
 
@@ -1982,6 +1983,19 @@ impl CanvasEditor {
         show_selection: bool,
         text: &mut TextEngine,
     ) -> Option<CaretRectLogical> {
+        self.render_on_pixmap_opt_base(pixmap, Some(base), vp, show_selection, text)
+    }
+
+    /// Render committed annotations, live draft, selection highlight, and active text editor onto
+    /// `pixmap`, supporting `base == None` for Live Playback Mode wireframe previews.
+    pub fn render_on_pixmap_opt_base(
+        &mut self,
+        pixmap: &mut Pixmap,
+        base: Option<&RgbaImage>,
+        vp: &PreviewViewport,
+        show_selection: bool,
+        text: &mut TextEngine,
+    ) -> Option<CaretRectLogical> {
         let sel = if show_selection && self.text_session.is_none() {
             self.selected_item
         } else {
@@ -1993,7 +2007,7 @@ impl CanvasEditor {
         if let Some(editing_idx) = self.text_session.as_ref().and_then(|t| t.editing_item_idx) {
             let mut filtered = self.doc.clone();
             let _ = filtered.remove(editing_idx);
-            annotate::render_doc_on_pixmap(
+            annotate::render_doc_on_pixmap_opt_base(
                 pixmap,
                 base,
                 vp,
@@ -2003,7 +2017,7 @@ impl CanvasEditor {
                 text,
             );
         } else {
-            annotate::render_doc_on_pixmap(
+            annotate::render_doc_on_pixmap_opt_base(
                 pixmap,
                 base,
                 vp,

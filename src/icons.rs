@@ -78,6 +78,9 @@ pub const fn svg_source(kind: IconKind) -> &'static str {
         IconKind::Record => include_str!("../assets/icons/video.svg"),
         IconKind::ChevronDown => include_str!("../assets/icons/chevron-down.svg"),
         IconKind::Search => include_str!("../assets/icons/search.svg"),
+        IconKind::GripVertical => include_str!("../assets/icons/grip-vertical.svg"),
+        IconKind::Play => include_str!("../assets/icons/play.svg"),
+        IconKind::Pause => include_str!("../assets/icons/pause.svg"),
     }
 }
 
@@ -127,6 +130,9 @@ pub fn cached_icon_path(kind: IconKind) -> &'static Path {
         IconKind::Record => icon_cache!(svg_source(IconKind::Record)),
         IconKind::ChevronDown => icon_cache!(svg_source(IconKind::ChevronDown)),
         IconKind::Search => icon_cache!(svg_source(IconKind::Search)),
+        IconKind::GripVertical => icon_cache!(svg_source(IconKind::GripVertical)),
+        IconKind::Play => icon_cache!(svg_source(IconKind::Play)),
+        IconKind::Pause => icon_cache!(svg_source(IconKind::Pause)),
     }
 }
 
@@ -1101,7 +1107,10 @@ mod tests {
 
     #[test]
     fn all_embedded_lucide_icons_parse_with_valid_24x24_bounds() {
-        assert!(IconKind::ALL.len() >= 33);
+        assert_eq!(IconKind::ALL.len(), 38);
+        assert!(IconKind::ALL.contains(&IconKind::GripVertical));
+        assert!(IconKind::ALL.contains(&IconKind::Play));
+        assert!(IconKind::ALL.contains(&IconKind::Pause));
         for &kind in IconKind::ALL {
             let path = parse_svg_paths(svg_source(kind))
                 .unwrap_or_else(|e| panic!("failed to parse icon {kind:?}: {e}"));

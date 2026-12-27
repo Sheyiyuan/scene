@@ -6,7 +6,9 @@
 
 pub mod render;
 
-pub use render::{PreviewViewport, render_doc_on_pixmap, render_onto_rgba};
+pub use render::{
+    PreviewViewport, render_doc_on_pixmap, render_doc_on_pixmap_opt_base, render_onto_rgba,
+};
 
 use std::{
     env, fs, io,

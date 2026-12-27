@@ -89,6 +89,9 @@ pub enum IconKind {
     Record,
     ChevronDown,
     Search,
+    GripVertical,
+    Play,
+    Pause,
 }
 
 impl IconKind {
@@ -129,6 +132,9 @@ impl IconKind {
         Self::Record,
         Self::ChevronDown,
         Self::Search,
+        Self::GripVertical,
+        Self::Play,
+        Self::Pause,
     ];
 }
 
@@ -512,8 +518,10 @@ pub fn draw_dashed_rounded_rect(
     pixmap.stroke_path(&path, &aa_paint(color), &stroke, xf, None);
 }
 
-/// Draw selection chrome: crisp `#c8f526` 1.5px outline + 8 white-core lime-ring resize handles.
-pub fn draw_selection_chrome(
+/// Draw only the crisp `#c8f526` 1.5px selection outline + subtle dark contrast halo (no handles).
+///
+/// Used in Live Playback Mode where selection resizing is paused while underlying apps stay live.
+pub fn draw_selection_border_only(
     pixmap: &mut Pixmap,
     sel_x: f32,
     sel_y: f32,
@@ -552,6 +560,23 @@ pub fn draw_selection_chrome(
         };
         pixmap.stroke_path(&border_path, &aa_paint(ACCENT_LIME), &stroke, xf, None);
     }
+}
+
+/// Draw selection chrome: crisp `#c8f526` 1.5px outline + 8 white-core lime-ring resize handles.
+pub fn draw_selection_chrome(
+    pixmap: &mut Pixmap,
+    sel_x: f32,
+    sel_y: f32,
+    sel_w: f32,
+    sel_h: f32,
+    scale: f32,
+) {
+    if sel_w <= 0.0 || sel_h <= 0.0 {
+        return;
+    }
+    draw_selection_border_only(pixmap, sel_x, sel_y, sel_w, sel_h, scale);
+    let s = safe_scale(scale);
+    let xf = Transform::from_scale(s, s);
 
     // 8 resize handles: 4 corners + 4 edge midpoints.
     let mid_x = sel_x + sel_w * 0.5;

@@ -133,6 +133,24 @@ pub fn render_doc_on_pixmap(
     selected: Option<usize>,
     text: &mut TextEngine,
 ) {
+    render_doc_on_pixmap_opt_base(pixmap, Some(base), viewport, doc, draft, selected, text);
+}
+
+/// Render all committed annotations in `doc`, an optional live `draft`, and an optional `selected`
+/// highlight onto `pixmap`.
+///
+/// When `base` is `None` (e.g. Live Playback Mode), pixel-sampling primitives (`Mosaic`, `Loupe`)
+/// render clean unobtrusive wireframe previews instead of baking stale pixels over live content.
+#[allow(clippy::too_many_arguments)]
+pub fn render_doc_on_pixmap_opt_base(
+    pixmap: &mut Pixmap,
+    base: Option<&RgbaImage>,
+    viewport: &PreviewViewport,
+    doc: &AnnotationDoc,
+    draft: Option<&Annotation>,
+    selected: Option<usize>,
+    text: &mut TextEngine,
+) {
     let Some(xf) = CanvasTransform::from_viewport(viewport) else {
         return;
     };
@@ -171,7 +189,7 @@ pub fn render_onto_rgba(
     };
 
     for item in doc.items() {
-        render_annotation(&mut pixmap, base, &xf, item, false, text);
+        render_annotation(&mut pixmap, Some(base), &xf, item, false, text);
     }
 
     premul_pixmap_to_straight_rgba(&pixmap)
@@ -179,7 +197,7 @@ pub fn render_onto_rgba(
 
 fn render_annotation(
     pixmap: &mut Pixmap,
-    base: &RgbaImage,
+    base: Option<&RgbaImage>,
     xf: &CanvasTransform,
     item: &Annotation,
     is_draft: bool,
@@ -621,14 +639,11 @@ fn draw_step_badge(
 
 fn draw_mosaic(
     pixmap: &mut Pixmap,
-    base: &RgbaImage,
+    base: Option<&RgbaImage>,
     xf: CanvasTransform,
     rect: (f32, f32, f32, f32),
     block_size: u32,
 ) {
-    if base.width == 0 || base.height == 0 {
-        return;
-    }
     let (nx, ny, nw, nh) = normalize_rect(rect.0, rect.1, rect.2, rect.3);
     if !nx.is_finite() || !ny.is_finite() || !nw.is_finite() || !nh.is_finite() {
         return;
@@ -640,6 +655,75 @@ fn draw_mosaic(
     let rx1 = (nx + nw).clamp(0.0, xf.base_logical_w);
     let ry1 = (ny + nh).clamp(0.0, xf.base_logical_h);
     if rx1 - rx0 < 0.5 || ry1 - ry0 < 0.5 {
+        return;
+    }
+
+    let Some(base) = base else {
+        // Live Mode wireframe preview: subtle translucent tint + faint block grid + crisp dashed outline
+        // so live video underneath stays completely visible and never shows stale frozen pixels.
+        let (px, py, pw, ph) = xf.rect_to_phys(rx0, ry0, rx1 - rx0, ry1 - ry0);
+        if !px.is_finite() || !py.is_finite() || pw <= 0.5 || ph <= 0.5 {
+            return;
+        }
+        let s = xf.stroke_scale.max(0.05);
+        let r = (3.0 * s).min(pw * 0.25).min(ph * 0.25);
+        if let Some(path) = rounded_rect_path(px, py, pw, ph, r) {
+            let tint = aa_paint([16, 18, 22, 46]);
+            pixmap.fill_path(&path, &tint, FillRule::Winding, Transform::identity(), None);
+
+            // Subtle internal grid lines spaced by `block_size` logical px.
+            let step = (block_size.max(4) as f32 * s).max(6.0);
+            let mut grid_pb = PathBuilder::new();
+            let mut gx = px + step;
+            while gx < px + pw - 1.0 {
+                grid_pb.move_to(gx, py + 1.0);
+                grid_pb.line_to(gx, py + ph - 1.0);
+                gx += step;
+            }
+            let mut gy = py + step;
+            while gy < py + ph - 1.0 {
+                grid_pb.move_to(px + 1.0, gy);
+                grid_pb.line_to(px + pw - 1.0, gy);
+                gy += step;
+            }
+            if let Some(grid_path) = grid_pb.finish() {
+                let grid_paint = aa_paint([244, 243, 236, 36]);
+                let grid_st = Stroke {
+                    width: (0.85 * s).max(0.75),
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(
+                    &grid_path,
+                    &grid_paint,
+                    &grid_st,
+                    Transform::identity(),
+                    None,
+                );
+            }
+
+            let dash = StrokeDash::new(vec![(5.5 * s).max(2.5), (4.0 * s).max(2.0)], 0.0);
+            let halo = aa_paint([10, 12, 16, 110]);
+            let halo_st = Stroke {
+                width: (2.6 * s).max(1.5),
+                line_cap: LineCap::Round,
+                dash: dash.clone(),
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &halo, &halo_st, Transform::identity(), None);
+
+            let outline = aa_paint([COLOR_IVORY[0], COLOR_IVORY[1], COLOR_IVORY[2], 195]);
+            let out_st = Stroke {
+                width: (1.3 * s).max(1.0),
+                line_cap: LineCap::Round,
+                dash,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &outline, &out_st, Transform::identity(), None);
+        }
+        return;
+    };
+
+    if base.width == 0 || base.height == 0 {
         return;
     }
 
@@ -798,12 +882,14 @@ fn ray_boundary_dist(shape: LoupeShape, rx: f32, ry: f32, ux: f32, uy: f32) -> f
 
 fn draw_loupe(
     pixmap: &mut Pixmap,
-    base: &RgbaImage,
+    base: Option<&RgbaImage>,
     xf: CanvasTransform,
     spec: LoupeSpec,
     text: &mut TextEngine,
 ) {
-    if base.width == 0 || base.height == 0 {
+    if let Some(img) = base
+        && (img.width == 0 || img.height == 0)
+    {
         return;
     }
     let LoupeSpec {
@@ -995,7 +1081,45 @@ fn draw_loupe(
         }
     }
 
-    // 2. Soft drop shadow behind the magnified lens.
+    // 2. Soft drop shadow behind the magnified lens (or lightweight wireframe preview in Live Mode).
+    let Some(base) = base else {
+        if let Some(view_path) =
+            loupe_shape_path(shape, vpx, vpy, vx_phys, vy_phys, view_corner_phys)
+        {
+            let tint = aa_paint([16, 18, 22, 34]);
+            pixmap.fill_path(
+                &view_path,
+                &tint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+
+            let dash = StrokeDash::new(vec![(6.0 * s).max(2.5), (4.0 * s).max(2.0)], 0.0);
+            let halo = aa_paint([10, 12, 16, 110]);
+            let halo_st = Stroke {
+                width: (3.0 * s).max(1.8),
+                line_cap: LineCap::Round,
+                dash: dash.clone(),
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&view_path, &halo, &halo_st, Transform::identity(), None);
+
+            let rim = aa_paint([accent[0], accent[1], accent[2], accent[3].max(225)]);
+            let rim_st = Stroke {
+                width: (1.8 * s).max(1.1),
+                line_cap: LineCap::Round,
+                dash,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&view_path, &rim, &rim_st, Transform::identity(), None);
+        }
+        if show_badge && vx_log >= 22.0 && vy_log >= 16.0 {
+            draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, accent, text);
+        }
+        return;
+    };
+
     for (dy, expand, alpha) in [
         (4.0 * s, 4.5 * s, 24u8),
         (2.4 * s, 2.2 * s, 40u8),
@@ -2084,5 +2208,72 @@ mod tests {
         };
         render_doc_on_pixmap(&mut preview, &base, &vp, &doc, None, Some(0), &mut text);
         assert!(preview.data().iter().any(|&b| b != 0));
+    }
+
+    #[test]
+    fn live_mode_wireframe_renders_mosaic_and_loupe_without_base_image() {
+        let mut text = TextEngine::new();
+        let mut doc = AnnotationDoc::new();
+        let style = AnnotationStyle::default();
+        doc.add(
+            style.clone(),
+            AnnotationKind::Mosaic {
+                x: 20.0,
+                y: 20.0,
+                w: 80.0,
+                h: 60.0,
+                block_size: 12,
+            },
+        );
+        doc.add(
+            style.clone(),
+            AnnotationKind::Loupe {
+                shape: LoupeShape::Ellipse,
+                src_cx: 150.0,
+                src_cy: 60.0,
+                src_rx: 20.0,
+                src_ry: 20.0,
+                view_cx: 230.0,
+                view_cy: 110.0,
+                zoom: 2.5,
+            },
+        );
+        doc.add(
+            style,
+            AnnotationKind::Arrow {
+                x0: 10.0,
+                y0: 150.0,
+                x1: 90.0,
+                y1: 150.0,
+            },
+        );
+
+        let mut pix = Pixmap::new(320, 200).unwrap();
+        let vp = PreviewViewport {
+            dst_x: 0.0,
+            dst_y: 0.0,
+            base_logical_w: 320.0,
+            base_logical_h: 200.0,
+            zoom: 1.0,
+            scale: 1.0,
+            flip_h: false,
+        };
+        render_doc_on_pixmap_opt_base(&mut pix, None, &vp, &doc, None, None, &mut text);
+
+        // Mosaic region interior has subtle non-opaque wireframe tint (never opaque stale pixels).
+        let mosaic_center = pix.pixel(60, 50).unwrap();
+        assert!(
+            mosaic_center.alpha() > 0 && mosaic_center.alpha() < 120,
+            "expected translucent wireframe tint in mosaic live preview, got {mosaic_center:?}"
+        );
+        // Loupe view interior has subtle non-opaque wireframe tint.
+        let loupe_center = pix.pixel(230, 110).unwrap();
+        assert!(
+            loupe_center.alpha() > 0 && loupe_center.alpha() < 120,
+            "expected translucent wireframe tint in loupe live preview, got {loupe_center:?}"
+        );
+        // Vector arrow still renders at full opacity.
+        let arrow_mid = pix.pixel(40, 150).unwrap();
+        assert_eq!(arrow_mid.alpha(), 255);
     }
 }

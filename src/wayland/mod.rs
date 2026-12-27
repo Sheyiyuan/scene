@@ -20,7 +20,7 @@ use calloop_wayland_source::WaylandSource;
 use serde_json::json;
 use skypath_core::{DisplayInfo, ScreenRect};
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
+    compositor::{CompositorHandler, CompositorState, Region},
     data_device_manager::{
         DataDeviceManagerState, WritePipe,
         data_device::{DataDevice, DataDeviceHandler},
@@ -129,6 +129,12 @@ enum ActiveTextTarget {
     PinFontSearch(u64),
     Overlay(usize),
     Pin(u64),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LiveFreezeAction {
+    ResumeEdit,
+    Deliver(Action, Option<u32>),
 }
 
 /// Start the resident `scene` Wayland daemon and run until `Action::Quit` or fatal error.
@@ -1071,6 +1077,10 @@ impl DaemonState {
 
             // ── Overlay actions ──────────────────────────────────────────────
             Action::OverlayCopy => {
+                if self.overlay.as_ref().is_some_and(|ov| ov.live_mode) {
+                    self.begin_live_freeze(LiveFreezeAction::Deliver(Action::OverlayCopy, serial));
+                    return;
+                }
                 let selection = self
                     .overlay
                     .as_mut()
@@ -1095,6 +1105,10 @@ impl DaemonState {
                 }
             }
             Action::OverlayPin => {
+                if self.overlay.as_ref().is_some_and(|ov| ov.live_mode) {
+                    self.begin_live_freeze(LiveFreezeAction::Deliver(Action::OverlayPin, serial));
+                    return;
+                }
                 let selection = self
                     .overlay
                     .as_mut()
@@ -1128,6 +1142,10 @@ impl DaemonState {
                 }
             }
             Action::OverlaySave => {
+                if self.overlay.as_ref().is_some_and(|ov| ov.live_mode) {
+                    self.begin_live_freeze(LiveFreezeAction::Deliver(Action::OverlaySave, serial));
+                    return;
+                }
                 let explicit_path = self.overlay.as_ref().and_then(|ov| match &ov.delivery {
                     CaptureDelivery::Save(p) => Some(p.clone()),
                     _ => None,
@@ -1158,6 +1176,13 @@ impl DaemonState {
                 }
             }
             Action::OverlaySaveAs => {
+                if self.overlay.as_ref().is_some_and(|ov| ov.live_mode) {
+                    self.begin_live_freeze(LiveFreezeAction::Deliver(
+                        Action::OverlaySaveAs,
+                        serial,
+                    ));
+                    return;
+                }
                 let selection = self
                     .overlay
                     .as_mut()
@@ -2556,6 +2581,28 @@ impl DaemonState {
     /// Primary drag path (`zwp_relative_pointer_v1`): batch accumulated deltas into a single
     /// `set_margin + commit` (zero redraw during drag), switching `wl_output` when crossing edges.
     fn flush_pin_drags(&mut self) {
+        if let Some(tb) = &mut self.pin_toolbar
+            && tb.dragging
+        {
+            let dx = std::mem::take(&mut tb.pending_drag_dx);
+            let dy = std::mem::take(&mut tb.pending_drag_dy);
+            if dx != 0.0 || dy != 0.0 {
+                let pin_id = tb.pin_id;
+                let mon_bounds = self
+                    .pins
+                    .iter()
+                    .find(|p| p.id == pin_id)
+                    .and_then(|p| self.monitor_for_output(p.output.as_ref()));
+                if let (Some(pin), Some(tb)) = (
+                    self.pins.iter().find(|p| p.id == pin_id),
+                    &mut self.pin_toolbar,
+                ) && tb.apply_drag_step(pin, mon_bounds, dx, dy)
+                {
+                    let _ = self.conn.flush();
+                }
+            }
+        }
+
         let Some(pin_idx) = self.pins.iter().position(|p| p.dragging) else {
             return;
         };
@@ -2721,6 +2768,13 @@ impl DaemonState {
 
         // 2. Active capture overlay / standalone annotate window handles keyboard input.
         if self.overlay.is_some() {
+            if self
+                .overlay
+                .as_ref()
+                .is_some_and(|ov| ov.live_mode || ov.capturing_live_frame)
+            {
+                return;
+            }
             let font_picker_open = self
                 .overlay
                 .as_ref()
@@ -3548,15 +3602,23 @@ impl PointerHandler for DaemonState {
                 _ => {}
             }
 
-            // Always stop any active cross-monitor pin drag when BTN_LEFT is released, even if the
-            // release event lands while the pin surface is being recreated on the destination output.
+            // Always stop any active cross-monitor pin or pin-toolbar drag when BTN_LEFT is released,
+            // even if the release lands outside the surface.
             if matches!(event.kind, PointerEventKind::Release { button, .. } if button == BTN_LEFT)
-                && self.pins.iter().any(|p| p.dragging)
             {
-                self.flush_pin_drags();
-                for pin in &mut self.pins {
-                    if pin.dragging {
-                        pin.stop_drag();
+                if self.pin_toolbar.as_ref().is_some_and(|tb| tb.dragging) {
+                    self.flush_pin_drags();
+                    if let Some(tb) = &mut self.pin_toolbar {
+                        tb.stop_drag();
+                        tb.needs_redraw = true;
+                    }
+                }
+                if self.pins.iter().any(|p| p.dragging) {
+                    self.flush_pin_drags();
+                    for pin in &mut self.pins {
+                        if pin.dragging {
+                            pin.stop_drag();
+                        }
                     }
                 }
             }
@@ -3693,36 +3755,66 @@ impl PointerHandler for DaemonState {
                 });
                 match event.kind {
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                        let is_tb_dragging = pin_id.is_some_and(|id| {
-                            self.pins
-                                .iter()
-                                .find(|p| p.id == id)
-                                .is_some_and(|p| p.editor.is_toolbar_dragging())
-                        });
-                        if is_tb_dragging {
-                            if let (Some(id), Some(st), Some(tb)) =
-                                (pin_id, tb_state.as_ref(), &mut self.pin_toolbar)
+                        if let Some(tb) = &mut self.pin_toolbar {
+                            tb.latest_pointer_pos = event.position;
+                        }
+                        if self.pin_toolbar.as_ref().is_some_and(|tb| tb.dragging) {
+                            if self.relative_pointer.is_none()
+                                && let Some(id) = pin_id
+                                && let Some(grab) = self
+                                    .pin_toolbar
+                                    .as_ref()
+                                    .and_then(|tb| tb.fallback_grab_local)
                             {
-                                let layout = tb.layout(st);
-                                if let Some(pin) = self.pins.iter_mut().find(|p| p.id == id)
-                                    && pin.editor.update_toolbar_drag(&layout, event.position)
-                                {
-                                    pin.mark_dirty();
-                                    tb.needs_redraw = true;
+                                let dx = event.position.0 - grab.0;
+                                let dy = event.position.1 - grab.1;
+                                if dx.abs() >= 0.5 || dy.abs() >= 0.5 {
+                                    let mon_bounds =
+                                        self.pins.iter().find(|p| p.id == id).and_then(|p| {
+                                            self.monitor_for_output(p.output.as_ref())
+                                        });
+                                    if let (Some(pin), Some(tb)) = (
+                                        self.pins.iter().find(|p| p.id == id),
+                                        &mut self.pin_toolbar,
+                                    ) && tb.apply_drag_step(pin, mon_bounds, dx, dy)
+                                    {
+                                        let _ = self.conn.flush();
+                                    }
                                 }
                             }
-                        } else if let (Some(tb), Some(st)) =
-                            (&mut self.pin_toolbar, tb_state.as_ref())
-                        {
-                            let hit = tb.hit_test(st, event.position);
-                            if tb.hovered != hit {
-                                tb.hovered = hit;
-                                tb.needs_redraw = true;
+                        } else {
+                            let is_tb_dragging = pin_id.is_some_and(|id| {
+                                self.pins
+                                    .iter()
+                                    .find(|p| p.id == id)
+                                    .is_some_and(|p| p.editor.is_toolbar_dragging())
+                            });
+                            if is_tb_dragging {
+                                if let (Some(id), Some(st), Some(tb)) =
+                                    (pin_id, tb_state.as_ref(), &mut self.pin_toolbar)
+                                {
+                                    let layout = tb.layout(st);
+                                    if let Some(pin) = self.pins.iter_mut().find(|p| p.id == id)
+                                        && pin.editor.update_toolbar_drag(&layout, event.position)
+                                    {
+                                        pin.mark_dirty();
+                                        tb.needs_redraw = true;
+                                    }
+                                }
+                            } else if let (Some(tb), Some(st)) =
+                                (&mut self.pin_toolbar, tb_state.as_ref())
+                            {
+                                let hit = tb.hit_test(st, event.position);
+                                if tb.hovered != hit {
+                                    tb.hovered = hit;
+                                    tb.needs_redraw = true;
+                                }
                             }
                         }
                     }
                     PointerEventKind::Leave { .. } => {
                         if let Some(tb) = &mut self.pin_toolbar
+                            && !tb.dragging
                             && tb.hovered.is_some()
                         {
                             tb.hovered = None;
@@ -3733,24 +3825,49 @@ impl PointerHandler for DaemonState {
                         self.close_context_menu();
                         if let (Some(id), Some(st)) = (pin_id, tb_state.as_ref())
                             && let Some(layout) = self.pin_toolbar.as_ref().map(|tb| tb.layout(st))
-                            && let Some(hit) = layout.hit_test(event.position.0, event.position.1)
                         {
-                            if matches!(
-                                hit,
-                                ToolbarHit::Slider(_)
-                                    | ToolbarHit::PickerSv
-                                    | ToolbarHit::PickerHue
-                            ) {
-                                if let Some(pin) = self.pins.iter_mut().find(|p| p.id == id)
-                                    && pin.editor.begin_toolbar_drag(&layout, hit, event.position)
-                                {
-                                    pin.mark_dirty();
+                            let hit = layout.hit_test(event.position.0, event.position.1);
+                            let is_drag_zone = hit == Some(ToolbarHit::DragHandle)
+                                || (hit.is_none()
+                                    && layout.contains_primary_capsule(
+                                        event.position.0,
+                                        event.position.1,
+                                    ));
+                            if is_drag_zone {
+                                let did_reset = self
+                                    .pin_toolbar
+                                    .as_mut()
+                                    .is_some_and(|tb| tb.register_grip_click(event.position));
+                                if did_reset {
+                                    self.sync_pin_toolbar_if_active(id);
+                                } else if let Some(tb) = &mut self.pin_toolbar {
+                                    tb.start_drag(event.position);
                                 }
+                            } else if let Some(hit) = hit {
                                 if let Some(tb) = &mut self.pin_toolbar {
-                                    tb.needs_redraw = true;
+                                    tb.clear_grip_double_click();
                                 }
-                            } else {
-                                self.handle_pin_toolbar_hit(id, hit, Some(serial));
+                                if matches!(
+                                    hit,
+                                    ToolbarHit::Slider(_)
+                                        | ToolbarHit::PickerSv
+                                        | ToolbarHit::PickerHue
+                                ) {
+                                    if let Some(pin) = self.pins.iter_mut().find(|p| p.id == id)
+                                        && pin.editor.begin_toolbar_drag(
+                                            &layout,
+                                            hit,
+                                            event.position,
+                                        )
+                                    {
+                                        pin.mark_dirty();
+                                    }
+                                    if let Some(tb) = &mut self.pin_toolbar {
+                                        tb.needs_redraw = true;
+                                    }
+                                } else {
+                                    self.handle_pin_toolbar_hit(id, hit, Some(serial));
+                                }
                             }
                         }
                     }
@@ -4088,6 +4205,209 @@ impl PointerHandler for DaemonState {
 }
 
 impl DaemonState {
+    // ── Live Playback Mode (Scheme A: Play / Pause) ──────────────────────────
+
+    fn sync_overlay_live_input_regions(&mut self) {
+        let Some(ov) = &mut self.overlay else {
+            return;
+        };
+        if ov.live_mode {
+            let sel = ov.active_selection();
+            let dragging_toolbar = ov.is_toolbar_dragging();
+            for (idx, mon) in ov.monitors.iter().enumerate() {
+                mon.layer
+                    .set_keyboard_interactivity(KeyboardInteractivity::None);
+                let wl_surf = mon.layer.wl_surface();
+                match sel {
+                    Some((sel_mon, rect)) if idx == sel_mon => {
+                        if dragging_toolbar {
+                            // Full-surface input while actively dragging so fast pointer motion
+                            // never leaves the capsule and drops the drag.
+                            wl_surf.set_input_region(None);
+                        } else if let Ok(region) = Region::new(&self.compositor_state) {
+                            let layout = ov.toolbar_layout(idx, rect);
+                            let (px, py, pw, ph) = layout.primary_rect();
+                            let pad = 4.0_f32;
+                            let rx = (px - pad).floor().max(0.0) as i32;
+                            let ry = (py - pad).floor().max(0.0) as i32;
+                            let rw = (pw + pad * 2.0).ceil().max(1.0) as i32;
+                            let rh = (ph + pad * 2.0).ceil().max(1.0) as i32;
+                            region.add(rx, ry, rw, rh);
+                            wl_surf.set_input_region(Some(region.wl_region()));
+                        }
+                    }
+                    _ => {
+                        // Empty input region on sibling monitors -> 100% click-through.
+                        if let Ok(region) = Region::new(&self.compositor_state) {
+                            wl_surf.set_input_region(Some(region.wl_region()));
+                        }
+                    }
+                }
+                mon.layer.commit();
+            }
+        } else {
+            let sel_mon = ov
+                .selected_monitor_idx()
+                .or(ov.focused_monitor)
+                .unwrap_or(0)
+                .min(ov.monitors.len().saturating_sub(1));
+            for (idx, mon) in ov.monitors.iter().enumerate() {
+                let interactivity = if idx == sel_mon {
+                    KeyboardInteractivity::Exclusive
+                } else {
+                    KeyboardInteractivity::OnDemand
+                };
+                mon.layer.set_keyboard_interactivity(interactivity);
+                mon.layer.wl_surface().set_input_region(None);
+                mon.layer.commit();
+            }
+            ov.focused_monitor = Some(sel_mon);
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn enter_overlay_live_mode(&mut self) {
+        let can_enter = self.overlay.as_ref().is_some_and(|ov| {
+            !ov.standalone
+                && !ov.live_mode
+                && !ov.capturing_live_frame
+                && ov.selected_monitor_idx().is_some()
+        });
+        if !can_enter {
+            return;
+        }
+        if let Some(ov) = &mut self.overlay {
+            let _ = ov.editor.commit_text_session();
+            let _ = ov.editor.close_font_picker();
+            ov.editor.color_picker_open = false;
+            let _ = ov.editor.cancel_eyedropper();
+            ov.editor.draft = None;
+            ov.live_mode = true;
+            ov.hovered_toolbar = None;
+        }
+        self.disable_ime();
+        self.sync_overlay_live_input_regions();
+        if let Some(ov) = &mut self.overlay {
+            ov.mark_all_dirty();
+        }
+        self.refresh_cursor_at_last_pointer();
+    }
+
+    fn begin_live_freeze(&mut self, next: LiveFreezeAction) {
+        let Some(session_id) = self
+            .overlay
+            .as_ref()
+            .and_then(|ov| (ov.live_mode && !ov.capturing_live_frame).then_some(ov.session_id))
+        else {
+            return;
+        };
+        if let Some(ov) = &mut self.overlay {
+            ov.capturing_live_frame = true;
+            ov.hovered_toolbar = None;
+            ov.force_draw_transparent_all(&self.qh);
+        }
+        let _ = self.conn.flush();
+
+        let _ = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_millis(65)),
+            move |_, _, state| {
+                state.finish_live_freeze(session_id, next);
+                TimeoutAction::Drop
+            },
+        );
+    }
+
+    fn finish_live_freeze(&mut self, expected_session_id: u64, next: LiveFreezeAction) {
+        let still_waiting = self
+            .overlay
+            .as_ref()
+            .is_some_and(|ov| ov.session_id == expected_session_id && ov.capturing_live_frame);
+        if !still_waiting {
+            return;
+        }
+
+        let output_entries = self.collect_output_descriptors();
+        let output_descs: Vec<OutputDescriptor> = output_entries.iter().map(|(_, d)| *d).collect();
+        let monitor_rects: Vec<MonitorRect> = output_descs.iter().map(|d| d.rect).collect();
+
+        let captures = match self
+            .session
+            .capture_all_displays_with_expected(&monitor_rects, false)
+        {
+            Ok((caps, _)) => caps,
+            Err(err) => {
+                eprintln!("scene: live frame capture failed: {err}");
+                if let Some(ov) = &mut self.overlay
+                    && ov.session_id == expected_session_id
+                {
+                    ov.capturing_live_frame = false;
+                    ov.live_mode = false;
+                    ov.mark_all_dirty();
+                }
+                self.sync_overlay_live_input_regions();
+                self.refresh_cursor_at_last_pointer();
+                return;
+            }
+        };
+
+        let raw_displays: Vec<(DisplayInfo, RgbaImage)> = captures
+            .into_iter()
+            .map(|cap| {
+                let img = RgbaImage::from_raw_frame(&cap.frame);
+                (cap.display, img)
+            })
+            .collect();
+        let (slices, _) = prepare_display_slices(raw_displays, &output_descs);
+
+        if let Some(ov) = &mut self.overlay
+            && ov.session_id == expected_session_id
+        {
+            let mut updated = vec![false; ov.monitors.len()];
+            for (slice_idx, slice) in slices.into_iter().enumerate() {
+                let target_output = slice
+                    .output_index
+                    .and_then(|i| output_entries.get(i).map(|(o, _)| o));
+                let target_idx = target_output
+                    .and_then(|out| {
+                        ov.monitors
+                            .iter()
+                            .enumerate()
+                            .position(|(i, m)| !updated[i] && m.output.as_ref() == Some(out))
+                    })
+                    .or_else(|| {
+                        ov.monitors
+                            .iter()
+                            .enumerate()
+                            .position(|(i, m)| !updated[i] && m.display.rect == slice.display.rect)
+                    })
+                    .or_else(|| {
+                        (slice_idx < ov.monitors.len() && !updated[slice_idx]).then_some(slice_idx)
+                    });
+                if let Some(idx) = target_idx {
+                    ov.replace_monitor_image(idx, slice.image);
+                    updated[idx] = true;
+                }
+            }
+            ov.live_mode = false;
+            ov.capturing_live_frame = false;
+        } else {
+            return;
+        }
+
+        match next {
+            LiveFreezeAction::ResumeEdit => {
+                if let Some(ov) = &mut self.overlay {
+                    ov.mark_all_dirty();
+                }
+                self.sync_overlay_live_input_regions();
+                self.refresh_cursor_at_last_pointer();
+            }
+            LiveFreezeAction::Deliver(action, serial) => {
+                self.dispatch_action(action, serial);
+            }
+        }
+    }
+
     fn handle_overlay_pointer_outcome(
         &mut self,
         outcome: OverlayPointerOutcome,
@@ -4117,6 +4437,16 @@ impl DaemonState {
                 }
                 self.sync_ime_state(Some(ChangeCause::Other), true);
             }
+            OverlayPointerOutcome::ToggleLiveMode => {
+                if self.overlay.as_ref().is_some_and(|ov| ov.live_mode) {
+                    self.begin_live_freeze(LiveFreezeAction::ResumeEdit);
+                } else {
+                    self.enter_overlay_live_mode();
+                }
+            }
+            OverlayPointerOutcome::SyncLiveInputRegion => {
+                self.sync_overlay_live_input_regions();
+            }
         }
     }
 
@@ -4136,7 +4466,7 @@ impl DaemonState {
                 ToolbarAction::Done | ToolbarAction::Cancel => {
                     self.exit_pin_annotate(pin_id);
                 }
-                ToolbarAction::Pin => {}
+                ToolbarAction::Pin | ToolbarAction::LiveToggle => {}
             },
             other => {
                 let mut outcome = Default::default();
@@ -4330,11 +4660,16 @@ impl Dispatch<ZwpRelativePointerV1, ()> for DaemonState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event
-            && let Some(pin) = state.pins.iter_mut().find(|p| p.dragging)
-        {
-            pin.pending_drag_dx += dx;
-            pin.pending_drag_dy += dy;
+        if let zwp_relative_pointer_v1::Event::RelativeMotion { dx, dy, .. } = event {
+            if let Some(tb) = &mut state.pin_toolbar
+                && tb.dragging
+            {
+                tb.pending_drag_dx += dx;
+                tb.pending_drag_dy += dy;
+            } else if let Some(pin) = state.pins.iter_mut().find(|p| p.dragging) {
+                pin.pending_drag_dx += dx;
+                pin.pending_drag_dy += dy;
+            }
         }
     }
 }

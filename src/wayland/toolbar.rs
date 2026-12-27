@@ -21,8 +21,10 @@ use crate::{
 /// Toolbar action-cluster layout variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarMode {
-    /// Overlay / standalone annotate: `[贴图]`, `[保存]`, `[复制 ✓]`, `[取消 ×]`.
+    /// Capture overlay: `[播放/定格]`, `[贴图]`, `[保存]`, `[复制 ✓]`, `[取消 ×]`.
     Overlay,
+    /// Standalone `scene annotate`: `[贴图]`, `[保存]`, `[复制 ✓]`, `[取消 ×]`.
+    Standalone,
     /// Pin in-place annotation: `[保存]`, `[复制 ✓]`, `[完成]`.
     Pin,
 }
@@ -30,6 +32,7 @@ pub enum ToolbarMode {
 /// Action button inside the right-hand cluster of the main capsule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarAction {
+    LiveToggle,
     Pin,
     Save,
     Copy,
@@ -82,6 +85,7 @@ pub struct FontPickerEntry {
 /// Interactive hit-test result across main capsule, secondary attribute capsule, HSV picker, and font picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarHit {
+    DragHandle,
     Tool(AnnotationTool),
     Undo,
     Redo,
@@ -120,6 +124,7 @@ pub struct ToolbarState {
     pub font_caret_visible: bool,
     pub eyedropper_active: bool,
     pub picker_hsv: (f32, f32, f32),
+    pub live_mode: bool,
 }
 
 impl ToolbarState {
@@ -130,7 +135,7 @@ impl ToolbarState {
 
     /// Show the secondary attribute capsule when a drawing tool is active or an item is selected.
     pub fn show_attributes(&self) -> bool {
-        matches!(self.effective_tool(), Some(t) if t != AnnotationTool::Select)
+        !self.live_mode && matches!(self.effective_tool(), Some(t) if t != AnnotationTool::Select)
     }
 
     /// Show dual `Stroke` + `Fill` color slots (for `Rect` and `Ellipse`).
@@ -153,12 +158,15 @@ impl ToolbarState {
 
     /// Whether the searchable font picker popover should currently be rendered.
     pub fn show_font_picker(&self) -> bool {
-        self.font_picker_open && self.has_font_control()
+        !self.live_mode && self.font_picker_open && self.has_font_control()
     }
 
     /// Whether the collapsible HSV color picker popover should currently be rendered.
     pub fn show_color_picker(&self) -> bool {
-        self.color_picker_open && self.has_color_control() && !self.show_font_picker()
+        !self.live_mode
+            && self.color_picker_open
+            && self.has_color_control()
+            && !self.show_font_picker()
     }
 
     /// Effective active color channel (forced to `Stroke` when tool has no fill channel).
@@ -360,11 +368,14 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
 
 const MAIN_PAD: f32 = 6.0;
 const MAIN_H: f32 = 40.0;
+const GRIP_W: f32 = 18.0;
+const GRIP_GAP: f32 = 2.0;
 const TOOL_SIZE: f32 = 28.0;
 const TOOL_GAP: f32 = 3.0;
 const SEP_W: f32 = 9.0;
 const ACT_GAP: f32 = 5.0;
 
+const BTN_LIVE_W: f32 = 28.0;
 const BTN_PIN_W: f32 = 58.0;
 const BTN_SAVE_W: f32 = 58.0;
 const BTN_COPY_W: f32 = 64.0;
@@ -713,6 +724,7 @@ pub struct ToolbarLayout {
     pub attr_rect: Option<(f32, f32, f32, f32)>,
     pub picker_rect: Option<(f32, f32, f32, f32)>,
     pub font_picker_rect: Option<(f32, f32, f32, f32)>,
+    live_mode: bool,
     main_seps: [f32; 2],
     attr_seps: Vec<f32>,
     sliders: Vec<SnapSlider>,
@@ -731,11 +743,15 @@ impl ToolbarLayout {
         let undo_redo_w = 2.0 * TOOL_SIZE + TOOL_GAP;
         let actions_w = match mode {
             ToolbarMode::Overlay => {
+                BTN_LIVE_W + BTN_PIN_W + BTN_SAVE_W + BTN_COPY_W + BTN_CANCEL_W + 4.0 * ACT_GAP
+            }
+            ToolbarMode::Standalone => {
                 BTN_PIN_W + BTN_SAVE_W + BTN_COPY_W + BTN_CANCEL_W + 3.0 * ACT_GAP
             }
             ToolbarMode::Pin => BTN_SAVE_W + BTN_COPY_W + BTN_DONE_W + 2.0 * ACT_GAP,
         };
-        let w = MAIN_PAD * 2.0 + tools_w + SEP_W + undo_redo_w + SEP_W + actions_w;
+        let w =
+            MAIN_PAD * 2.0 + GRIP_W + GRIP_GAP + tools_w + SEP_W + undo_redo_w + SEP_W + actions_w;
         (w, MAIN_H)
     }
 
@@ -782,7 +798,7 @@ impl ToolbarLayout {
         (total_w, total_h)
     }
 
-    /// Compute layout anchored near `selection` within monitor `(bounds_w, bounds_h)`.
+    /// Compute layout anchored near `selection` within monitor `(bounds_w, bounds_h)` at default offset `(0.0, 0.0)`.
     pub fn compute_for_overlay(
         selection: RectI,
         bounds_w: u32,
@@ -790,28 +806,40 @@ impl ToolbarLayout {
         mode: ToolbarMode,
         state: &ToolbarState,
     ) -> Self {
-        let (mw, mh) = Self::main_size(mode);
-        let show_attr = state.show_attributes();
-        let bp = AttrBlueprint::for_state(state);
-        let (aw, ah) = if show_attr {
-            (bp.width(), ATTR_H)
-        } else {
-            (0.0, 0.0)
-        };
-        let stack_h = if show_attr { mh + ATTR_GAP_Y + ah } else { mh };
+        Self::compute_for_overlay_with_offset(
+            selection,
+            bounds_w,
+            bounds_h,
+            mode,
+            state,
+            (0.0, 0.0),
+        )
+    }
 
+    /// Compute the default anchor `(base_x, base_y, default_attr_above)` for `selection` inside
+    /// `(bounds_w, bounds_h)`.
+    fn default_overlay_anchor(
+        selection: RectI,
+        bounds_w: u32,
+        bounds_h: u32,
+        mw: f32,
+        mh: f32,
+        show_attr: bool,
+        ah: f32,
+    ) -> (f32, f32, bool) {
+        let stack_h = if show_attr { mh + ATTR_GAP_Y + ah } else { mh };
         let bw = bounds_w as f32;
         let bh = bounds_h as f32;
         let margin = 10.0_f32;
 
         // Right-align to selection when it fits, else clamp inside monitor bounds.
         let desired_x = (selection.right() as f32 - mw).max(selection.x as f32);
-        let main_x = desired_x.clamp(margin, (bw - mw - margin).max(margin));
+        let base_x = desired_x.clamp(margin, (bw - mw - margin).max(margin));
 
         let below_y = selection.bottom() as f32 + margin;
         let above_y = selection.y as f32 - margin - stack_h;
 
-        let (main_y, attr_above) = if below_y + stack_h + margin <= bh {
+        let (base_y, attr_above) = if below_y + stack_h + margin <= bh {
             (below_y, false)
         } else if above_y >= margin {
             (above_y, false)
@@ -821,6 +849,71 @@ impl ToolbarLayout {
             let inside_y = (selection.bottom() as f32 - margin - stack_h)
                 .clamp(margin, (bh - stack_h - margin).max(margin));
             (inside_y, false)
+        };
+        (base_x, base_y, attr_above)
+    }
+
+    /// Clamp a user drag `offset` so the primary capsule stays cleanly within monitor bounds
+    /// without accumulating dead-zone overrun past edges.
+    pub fn clamp_overlay_offset(
+        selection: RectI,
+        bounds_w: u32,
+        bounds_h: u32,
+        mode: ToolbarMode,
+        state: &ToolbarState,
+        offset: (f32, f32),
+    ) -> (f32, f32) {
+        let (mw, mh) = Self::main_size(mode);
+        let show_attr = state.show_attributes();
+        let ah = if show_attr { ATTR_H } else { 0.0 };
+        let (base_x, base_y, _) =
+            Self::default_overlay_anchor(selection, bounds_w, bounds_h, mw, mh, show_attr, ah);
+        let bw = bounds_w as f32;
+        let bh = bounds_h as f32;
+        let margin = 10.0_f32;
+        let clamped_x = (base_x + offset.0).clamp(margin, (bw - mw - margin).max(margin));
+        let clamped_y = (base_y + offset.1).clamp(margin, (bh - mh - margin).max(margin));
+        (clamped_x - base_x, clamped_y - base_y)
+    }
+
+    /// Compute layout anchored near `selection` within monitor `(bounds_w, bounds_h)`, shifted by
+    /// user drag `offset` and clamped strictly within monitor bounds.
+    pub fn compute_for_overlay_with_offset(
+        selection: RectI,
+        bounds_w: u32,
+        bounds_h: u32,
+        mode: ToolbarMode,
+        state: &ToolbarState,
+        offset: (f32, f32),
+    ) -> Self {
+        let (mw, mh) = Self::main_size(mode);
+        let show_attr = state.show_attributes();
+        let bp = AttrBlueprint::for_state(state);
+        let (aw, ah) = if show_attr {
+            (bp.width(), ATTR_H)
+        } else {
+            (0.0, 0.0)
+        };
+
+        let bw = bounds_w as f32;
+        let bh = bounds_h as f32;
+        let margin = 10.0_f32;
+
+        let (base_x, base_y, default_attr_above) =
+            Self::default_overlay_anchor(selection, bounds_w, bounds_h, mw, mh, show_attr, ah);
+
+        let has_offset = offset.0.abs() > 1e-4 || offset.1.abs() > 1e-4;
+        let main_x = (base_x + offset.0).clamp(margin, (bw - mw - margin).max(margin));
+        let main_y = (base_y + offset.1).clamp(margin, (bh - mh - margin).max(margin));
+
+        let attr_above = if !has_offset {
+            default_attr_above
+        } else if main_y + mh + ATTR_GAP_Y + ah + margin <= bh {
+            false
+        } else if main_y - ATTR_GAP_Y - ah >= margin {
+            true
+        } else {
+            default_attr_above
         };
 
         let attr_origin = if show_attr {
@@ -984,6 +1077,15 @@ impl ToolbarLayout {
         let mut cx = main_x + MAIN_PAD;
         let cy = main_y + MAIN_PAD;
 
+        items.push(HitItem {
+            hit: ToolbarHit::DragHandle,
+            x: cx,
+            y: cy,
+            w: GRIP_W,
+            h: TOOL_SIZE,
+        });
+        cx += GRIP_W + GRIP_GAP;
+
         for (i, &(tool, _)) in TOOLBAR_TOOLS.iter().enumerate() {
             items.push(HitItem {
                 hit: ToolbarHit::Tool(tool),
@@ -1023,6 +1125,47 @@ impl ToolbarLayout {
 
         match mode {
             ToolbarMode::Overlay => {
+                items.push(HitItem {
+                    hit: ToolbarHit::Action(ToolbarAction::LiveToggle),
+                    x: cx,
+                    y: cy,
+                    w: BTN_LIVE_W,
+                    h: TOOL_SIZE,
+                });
+                cx += BTN_LIVE_W + ACT_GAP;
+                items.push(HitItem {
+                    hit: ToolbarHit::Action(ToolbarAction::Pin),
+                    x: cx,
+                    y: cy,
+                    w: BTN_PIN_W,
+                    h: TOOL_SIZE,
+                });
+                cx += BTN_PIN_W + ACT_GAP;
+                items.push(HitItem {
+                    hit: ToolbarHit::Action(ToolbarAction::Save),
+                    x: cx,
+                    y: cy,
+                    w: BTN_SAVE_W,
+                    h: TOOL_SIZE,
+                });
+                cx += BTN_SAVE_W + ACT_GAP;
+                items.push(HitItem {
+                    hit: ToolbarHit::Action(ToolbarAction::Copy),
+                    x: cx,
+                    y: cy,
+                    w: BTN_COPY_W,
+                    h: TOOL_SIZE,
+                });
+                cx += BTN_COPY_W + ACT_GAP;
+                items.push(HitItem {
+                    hit: ToolbarHit::Action(ToolbarAction::Cancel),
+                    x: cx,
+                    y: cy,
+                    w: BTN_CANCEL_W,
+                    h: TOOL_SIZE,
+                });
+            }
+            ToolbarMode::Standalone => {
                 items.push(HitItem {
                     hit: ToolbarHit::Action(ToolbarAction::Pin),
                     x: cx,
@@ -1346,6 +1489,7 @@ impl ToolbarLayout {
             attr_rect,
             picker_rect,
             font_picker_rect,
+            live_mode: state.live_mode,
             main_seps: [sep1, sep2],
             attr_seps,
             sliders,
@@ -1355,6 +1499,19 @@ impl ToolbarLayout {
             font_list_rect,
             items,
         }
+    }
+
+    /// Logical bounding rect `(x, y, w, h)` of the primary toolbar capsule.
+    pub fn primary_rect(&self) -> (f32, f32, f32, f32) {
+        self.main_rect
+    }
+
+    /// Return `true` when `(px, py)` lies inside the primary toolbar capsule.
+    pub fn contains_primary_capsule(&self, px: f64, py: f64) -> bool {
+        let px = px as f32;
+        let py = py as f32;
+        let (x, y, w, h) = self.main_rect;
+        px >= x && px <= x + w && py >= y && py <= y + h
     }
 
     /// Look up a laid-out [`SnapSlider`] by kind.
@@ -1388,6 +1545,14 @@ impl ToolbarLayout {
         let py = py as f32;
         // Iterate in reverse so popover items (appended last) take top hit priority.
         for item in self.items.iter().rev() {
+            if self.live_mode
+                && matches!(
+                    item.hit,
+                    ToolbarHit::Tool(_) | ToolbarHit::Undo | ToolbarHit::Redo
+                )
+            {
+                continue;
+            }
             if item.contains(px, py) {
                 return Some(item.hit);
             }
@@ -1439,7 +1604,7 @@ impl ToolbarLayout {
         let Some(anchor) = self.item_rect(hit) else {
             return;
         };
-        let Some((label, shortcut)) = tooltip_for_hit(hit, mode, keymap) else {
+        let Some((label, shortcut)) = tooltip_for_hit(hit, mode, self.live_mode, keymap) else {
             return;
         };
         draw_tooltip(
@@ -1495,49 +1660,128 @@ impl ToolbarLayout {
         for item in &self.items {
             let is_hovered = hovered == Some(item.hit);
             match item.hit {
+                ToolbarHit::DragHandle => {
+                    let cx = item.x + item.w * 0.5;
+                    let cy = item.y + item.h * 0.5;
+                    if is_hovered
+                        && let Some(bg) = theme::rounded_rect_path(
+                            item.x + 1.0,
+                            item.y + 2.0,
+                            (item.w - 2.0).max(4.0),
+                            (item.h - 4.0).max(4.0),
+                            5.0,
+                        )
+                    {
+                        let mut p = Paint {
+                            anti_alias: true,
+                            ..Paint::default()
+                        };
+                        p.set_color_rgba8(255, 255, 255, 24);
+                        pixmap.fill_path(&bg, &p, FillRule::Winding, xf, None);
+                    }
+                    let fg = if is_hovered {
+                        TEXT_PRIMARY
+                    } else {
+                        (TEXT_SECONDARY.0, TEXT_SECONDARY.1, TEXT_SECONDARY.2, 165)
+                    };
+                    theme::draw_icon(pixmap, IconKind::GripVertical, cx, cy, 13.5, fg, scale);
+                }
                 ToolbarHit::Tool(tool) => {
                     let icon = TOOLBAR_TOOLS
                         .iter()
                         .find(|(t, _)| *t == tool)
                         .map_or(IconKind::Select, |(_, ic)| *ic);
-                    let active = state.active_tool == Some(tool);
-                    theme::draw_tool_button(
-                        pixmap, item.x, item.y, item.w, icon, active, is_hovered, false, scale,
-                    );
+                    if state.live_mode {
+                        theme::draw_icon(
+                            pixmap,
+                            icon,
+                            item.x + item.w * 0.5,
+                            item.y + item.h * 0.5,
+                            item.w * 0.54,
+                            (232, 238, 246, 96),
+                            scale,
+                        );
+                    } else {
+                        let active = state.active_tool == Some(tool);
+                        theme::draw_tool_button(
+                            pixmap, item.x, item.y, item.w, icon, active, is_hovered, false, scale,
+                        );
+                    }
                 }
                 ToolbarHit::Undo => {
-                    theme::draw_tool_button(
-                        pixmap,
-                        item.x,
-                        item.y,
-                        item.w,
-                        IconKind::Undo,
-                        false,
-                        is_hovered,
-                        !state.can_undo,
-                        scale,
-                    );
+                    if state.live_mode {
+                        theme::draw_icon(
+                            pixmap,
+                            IconKind::Undo,
+                            item.x + item.w * 0.5,
+                            item.y + item.h * 0.5,
+                            item.w * 0.54,
+                            (232, 238, 246, 96),
+                            scale,
+                        );
+                    } else {
+                        theme::draw_tool_button(
+                            pixmap,
+                            item.x,
+                            item.y,
+                            item.w,
+                            IconKind::Undo,
+                            false,
+                            is_hovered,
+                            !state.can_undo,
+                            scale,
+                        );
+                    }
                 }
                 ToolbarHit::Redo => {
-                    theme::draw_tool_button(
-                        pixmap,
-                        item.x,
-                        item.y,
-                        item.w,
-                        IconKind::Redo,
-                        false,
-                        is_hovered,
-                        !state.can_redo,
-                        scale,
-                    );
+                    if state.live_mode {
+                        theme::draw_icon(
+                            pixmap,
+                            IconKind::Redo,
+                            item.x + item.w * 0.5,
+                            item.y + item.h * 0.5,
+                            item.w * 0.54,
+                            (232, 238, 246, 96),
+                            scale,
+                        );
+                    } else {
+                        theme::draw_tool_button(
+                            pixmap,
+                            item.x,
+                            item.y,
+                            item.w,
+                            IconKind::Redo,
+                            false,
+                            is_hovered,
+                            !state.can_redo,
+                            scale,
+                        );
+                    }
                 }
                 ToolbarHit::Action(act) => {
-                    let primary = act == ToolbarAction::Copy;
+                    let primary = act == ToolbarAction::Copy
+                        || (act == ToolbarAction::LiveToggle && state.live_mode);
                     let danger = act == ToolbarAction::Cancel;
                     theme::draw_pill_button(
                         pixmap, item.x, item.y, item.w, item.h, is_hovered, primary, danger, scale,
                     );
                     match act {
+                        ToolbarAction::LiveToggle => {
+                            let (icon, fg) = if state.live_mode {
+                                (IconKind::Pause, ON_ACCENT)
+                            } else {
+                                (IconKind::Play, TEXT_PRIMARY)
+                            };
+                            theme::draw_icon(
+                                pixmap,
+                                icon,
+                                item.x + item.w * 0.5,
+                                item.y + item.h * 0.5,
+                                13.0,
+                                fg,
+                                scale,
+                            );
+                        }
                         ToolbarAction::Pin => {
                             theme::draw_icon(
                                 pixmap,
@@ -1802,6 +2046,7 @@ impl ToolbarLayout {
 /// Return the appropriate Wayland cursor [`Shape`] when hovering `hit`.
 pub fn cursor_shape_for_toolbar_hit(hit: ToolbarHit, can_undo: bool, can_redo: bool) -> Shape {
     match hit {
+        ToolbarHit::DragHandle => Shape::Grab,
         ToolbarHit::Undo if !can_undo => Shape::Default,
         ToolbarHit::Redo if !can_redo => Shape::Default,
         ToolbarHit::PickerSv => Shape::Crosshair,
@@ -1823,9 +2068,11 @@ pub fn cursor_shape_for_toolbar_drag(drag: ToolbarDrag) -> Shape {
 pub fn tooltip_for_hit(
     hit: ToolbarHit,
     mode: ToolbarMode,
+    live_mode: bool,
     keymap: &Keymap,
 ) -> Option<(String, Option<String>)> {
     match hit {
+        ToolbarHit::DragHandle => Some(("拖动工具栏".to_owned(), None)),
         ToolbarHit::Tool(tool) => {
             let (label, action) = match tool {
                 AnnotationTool::Select => ("选择", Action::AnnotateToolSelect),
@@ -1851,20 +2098,24 @@ pub fn tooltip_for_hit(
             keymap.display_shortcut(Action::AnnotateRedo),
         )),
         ToolbarHit::Action(act) => match act {
+            ToolbarAction::LiveToggle => {
+                let label = if live_mode { "定格" } else { "播放" };
+                Some((label.to_owned(), None))
+            }
             ToolbarAction::Pin => Some((
                 "贴图".to_owned(),
                 keymap.display_shortcut(Action::OverlayPin),
             )),
             ToolbarAction::Save => {
                 let action = match mode {
-                    ToolbarMode::Overlay => Action::OverlaySave,
+                    ToolbarMode::Overlay | ToolbarMode::Standalone => Action::OverlaySave,
                     ToolbarMode::Pin => Action::PinSave,
                 };
                 Some(("保存".to_owned(), keymap.display_shortcut(action)))
             }
             ToolbarAction::Copy => {
                 let action = match mode {
-                    ToolbarMode::Overlay => Action::OverlayCopy,
+                    ToolbarMode::Overlay | ToolbarMode::Standalone => Action::OverlayCopy,
                     ToolbarMode::Pin => Action::PinCopy,
                 };
                 Some(("复制".to_owned(), keymap.display_shortcut(action)))
@@ -3309,6 +3560,7 @@ mod tests {
             font_caret_visible: true,
             eyedropper_active: false,
             picker_hsv: rgb_to_hsv(200, 245, 38),
+            live_mode: false,
         }
     }
 
@@ -3485,6 +3737,7 @@ mod tests {
     fn tooltip_covers_all_hits_and_clamps_within_bounds() {
         let km = Keymap::default_map();
         let all_hits = [
+            ToolbarHit::DragHandle,
             ToolbarHit::Tool(AnnotationTool::Select),
             ToolbarHit::Tool(AnnotationTool::Rect),
             ToolbarHit::Tool(AnnotationTool::Ellipse),
@@ -3498,6 +3751,7 @@ mod tests {
             ToolbarHit::Tool(AnnotationTool::Text),
             ToolbarHit::Undo,
             ToolbarHit::Redo,
+            ToolbarHit::Action(ToolbarAction::LiveToggle),
             ToolbarHit::Action(ToolbarAction::Pin),
             ToolbarHit::Action(ToolbarAction::Save),
             ToolbarHit::Action(ToolbarAction::Copy),
@@ -3526,7 +3780,7 @@ mod tests {
         ];
 
         for hit in all_hits {
-            let (label, _) = tooltip_for_hit(hit, ToolbarMode::Overlay, &km)
+            let (label, _) = tooltip_for_hit(hit, ToolbarMode::Overlay, false, &km)
                 .expect("every toolbar hit must have a tooltip");
             assert!(!label.is_empty());
             assert!(
@@ -3534,6 +3788,33 @@ mod tests {
                 "tooltip must stay concise without parentheses: {label}"
             );
         }
+
+        assert_eq!(
+            tooltip_for_hit(ToolbarHit::DragHandle, ToolbarMode::Overlay, false, &km),
+            Some(("拖动工具栏".to_owned(), None))
+        );
+        assert_eq!(
+            tooltip_for_hit(
+                ToolbarHit::Action(ToolbarAction::LiveToggle),
+                ToolbarMode::Overlay,
+                false,
+                &km
+            ),
+            Some(("播放".to_owned(), None))
+        );
+        assert_eq!(
+            tooltip_for_hit(
+                ToolbarHit::Action(ToolbarAction::LiveToggle),
+                ToolbarMode::Overlay,
+                true,
+                &km
+            ),
+            Some(("定格".to_owned(), None))
+        );
+        assert_eq!(
+            cursor_shape_for_toolbar_hit(ToolbarHit::DragHandle, false, false),
+            Shape::Grab
+        );
 
         // Placement prefers above anchor and clamps cleanly near all edges.
         let (x_above, y_above) =
@@ -3552,19 +3833,34 @@ mod tests {
         );
 
         assert_eq!(
-            tooltip_for_hit(ToolbarHit::FontButton, ToolbarMode::Overlay, &km),
+            tooltip_for_hit(ToolbarHit::FontButton, ToolbarMode::Overlay, false, &km),
             Some(("字体".to_owned(), None))
         );
         assert_eq!(
-            tooltip_for_hit(ToolbarHit::FontPickerPanel, ToolbarMode::Overlay, &km),
+            tooltip_for_hit(
+                ToolbarHit::FontPickerPanel,
+                ToolbarMode::Overlay,
+                false,
+                &km
+            ),
             None
         );
         assert_eq!(
-            tooltip_for_hit(ToolbarHit::FontSearchInput, ToolbarMode::Overlay, &km),
+            tooltip_for_hit(
+                ToolbarHit::FontSearchInput,
+                ToolbarMode::Overlay,
+                false,
+                &km
+            ),
             None
         );
         assert_eq!(
-            tooltip_for_hit(ToolbarHit::FontListItem(0), ToolbarMode::Overlay, &km),
+            tooltip_for_hit(
+                ToolbarHit::FontListItem(0),
+                ToolbarMode::Overlay,
+                false,
+                &km
+            ),
             None
         );
         assert_eq!(
@@ -3620,6 +3916,7 @@ mod tests {
             font_caret_visible: true,
             eyedropper_active: false,
             picker_hsv: rgb_to_hsv(0xF5, 0xB8, 0x2E),
+            live_mode: false,
         };
         assert_eq!(state.active_channel_rgba(), [0xF5, 0xB8, 0x2E, 128]);
 
@@ -3772,5 +4069,150 @@ mod tests {
             &badge_state,
         );
         assert!(badge_layout.item_rect(ToolbarHit::FontButton).is_none());
+    }
+
+    #[test]
+    fn toolbar_offset_clamps_to_bounds_and_flips_secondary_capsule() {
+        let state = sample_state(Some(AnnotationTool::Rect), true);
+        let sel = RectI::new(300, 200, 500, 300);
+
+        // Huge negative offset clamps primary capsule cleanly to top-left margin (10, 10).
+        let clamped_tl = ToolbarLayout::clamp_overlay_offset(
+            sel,
+            1280,
+            720,
+            ToolbarMode::Overlay,
+            &state,
+            (-5000.0, -5000.0),
+        );
+        let top_left = ToolbarLayout::compute_for_overlay_with_offset(
+            sel,
+            1280,
+            720,
+            ToolbarMode::Overlay,
+            &state,
+            clamped_tl,
+        );
+        assert!((top_left.primary_rect().0 - 10.0).abs() < 0.01);
+        assert!((top_left.primary_rect().1 - 10.0).abs() < 0.01);
+        let attr_tl = top_left.attr_rect.expect("attr rect below near top edge");
+        assert!(attr_tl.1 > top_left.primary_rect().1);
+
+        // Huge positive offset clamps primary capsule cleanly to bottom-right margin and flips attr above.
+        let clamped_br = ToolbarLayout::clamp_overlay_offset(
+            sel,
+            1280,
+            720,
+            ToolbarMode::Overlay,
+            &state,
+            (5000.0, 5000.0),
+        );
+        let bot_right = ToolbarLayout::compute_for_overlay_with_offset(
+            sel,
+            1280,
+            720,
+            ToolbarMode::Overlay,
+            &state,
+            clamped_br,
+        );
+        let (mx, my, mw, mh) = bot_right.primary_rect();
+        assert!((mx + mw - (1280.0 - 10.0)).abs() < 0.01);
+        assert!((my + mh - (720.0 - 10.0)).abs() < 0.01);
+        let attr_br = bot_right
+            .attr_rect
+            .expect("attr rect flips above near bottom edge");
+        assert!(attr_br.1 + attr_br.3 < my);
+    }
+
+    #[test]
+    fn live_mode_suppresses_attr_dims_tools_and_keeps_actions_interactive() {
+        let mut state = sample_state(Some(AnnotationTool::Rect), true);
+        state.live_mode = true;
+        assert!(!state.show_attributes());
+        assert!(!state.show_color_picker());
+        assert!(!state.show_font_picker());
+
+        let layout = ToolbarLayout::compute_for_overlay(
+            RectI::new(200, 150, 600, 400),
+            1920,
+            1080,
+            ToolbarMode::Overlay,
+            &state,
+        );
+        assert!(layout.attr_rect.is_none());
+        assert!(layout.picker_rect.is_none());
+        assert!(layout.font_picker_rect.is_none());
+
+        // Tool buttons & Undo/Redo are ignored by hit_test in Live Mode.
+        for &(tool, _) in &TOOLBAR_TOOLS {
+            let r = layout.item_rect(ToolbarHit::Tool(tool)).unwrap();
+            assert_eq!(
+                layout.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
+                None,
+                "tool {tool:?} must not be clickable in Live Mode"
+            );
+        }
+        for hit in [ToolbarHit::Undo, ToolbarHit::Redo] {
+            let r = layout.item_rect(hit).unwrap();
+            assert_eq!(
+                layout.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
+                None
+            );
+        }
+
+        // DragHandle, LiveToggle, Pin, Save, Copy, Cancel remain fully hit-testable!
+        for hit in [
+            ToolbarHit::DragHandle,
+            ToolbarHit::Action(ToolbarAction::LiveToggle),
+            ToolbarHit::Action(ToolbarAction::Pin),
+            ToolbarHit::Action(ToolbarAction::Save),
+            ToolbarHit::Action(ToolbarAction::Copy),
+            ToolbarHit::Action(ToolbarAction::Cancel),
+        ] {
+            let r = layout.item_rect(hit).unwrap();
+            assert_eq!(
+                layout.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
+                Some(hit),
+                "{hit:?} must remain interactive in Live Mode"
+            );
+        }
+
+        // Standalone and Pin modes omit LiveToggle while keeping DragHandle.
+        let standalone_layout = ToolbarLayout::compute_for_overlay(
+            RectI::new(200, 150, 600, 400),
+            1920,
+            1080,
+            ToolbarMode::Standalone,
+            &sample_state(Some(AnnotationTool::Arrow), false),
+        );
+        assert!(
+            standalone_layout
+                .item_rect(ToolbarHit::DragHandle)
+                .is_some()
+        );
+        assert!(
+            standalone_layout
+                .item_rect(ToolbarHit::Action(ToolbarAction::LiveToggle))
+                .is_none()
+        );
+
+        // Render Live Mode toolbar and confirm LiveToggle pill renders Scene lime highlight.
+        let (mx, my, mw, mh) = layout.primary_rect();
+        let mut pix = Pixmap::new((mx + mw + 32.0) as u32, (my + mh + 32.0) as u32).unwrap();
+        let mut text = TextEngine::new();
+        layout.draw(&mut pix, &state, None, &mut text, 1.0);
+        let lr = layout
+            .item_rect(ToolbarHit::Action(ToolbarAction::LiveToggle))
+            .unwrap();
+        let px = pix
+            .pixel(
+                (lr.0 + 4.0).round() as u32,
+                (lr.1 + lr.3 * 0.5).round() as u32,
+            )
+            .unwrap();
+        assert!(
+            px.green() > 210 && px.red() > 170 && px.blue() < 80,
+            "LiveToggle in live_mode must render Scene lime pill, got {px:?}"
+        );
     }
 }

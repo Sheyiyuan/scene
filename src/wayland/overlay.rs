@@ -13,7 +13,7 @@ use smithay_client_toolkit::{
     },
     shm::{Shm, slot::SlotPool},
 };
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{BlendMode, Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 use wayland_client::{
     QueueHandle,
     protocol::{wl_output, wl_shm, wl_surface},
@@ -44,14 +44,122 @@ use super::{
     DaemonState, ScaleTarget,
     editor::{CanvasEditor, EditorPointerEvent},
     toolbar::{
-        ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode, cursor_shape_for_toolbar_drag,
-        cursor_shape_for_toolbar_hit,
+        ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState,
+        cursor_shape_for_toolbar_drag, cursor_shape_for_toolbar_hit,
     },
 };
 
 const HANDLE_HIT_RADIUS: f64 = 9.0;
 const DOUBLE_CLICK_MAX_MS: u64 = 320;
 const DOUBLE_CLICK_MAX_DIST: f64 = 8.0;
+const GRIP_DOUBLE_CLICK_MAX_MS: u64 = 400;
+const GRIP_DOUBLE_CLICK_MAX_DIST: f64 = 8.0;
+
+#[derive(Debug, Clone, Copy)]
+struct OverlayToolbarDrag {
+    start_pos: (f64, f64),
+    start_offset: (f32, f32),
+    moved: bool,
+}
+
+/// Reusable state machine for dragging an overlay toolbar and double-click resetting its offset.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ToolbarDragController {
+    pub offset: (f32, f32),
+    drag: Option<OverlayToolbarDrag>,
+    last_grip_click: Option<(Instant, f64, f64)>,
+}
+
+impl ToolbarDragController {
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub fn reset(&mut self) {
+        self.offset = (0.0, 0.0);
+        self.drag = None;
+        self.last_grip_click = None;
+    }
+
+    pub fn clear_double_click_history(&mut self) {
+        self.last_grip_click = None;
+    }
+
+    /// Handle a left press on the drag handle or blank primary capsule area.
+    ///
+    /// Returns `true` if a double-click reset `offset` to `(0.0, 0.0)`, or `false` if a drag started.
+    pub fn on_grip_press_at(&mut self, pos: (f64, f64), now: Instant) -> bool {
+        if let Some((prev_t, px, py)) = self.last_grip_click
+            && now.duration_since(prev_t) <= Duration::from_millis(GRIP_DOUBLE_CLICK_MAX_MS)
+            && (pos.0 - px).hypot(pos.1 - py) <= GRIP_DOUBLE_CLICK_MAX_DIST
+        {
+            self.offset = (0.0, 0.0);
+            self.drag = None;
+            self.last_grip_click = None;
+            return true;
+        }
+        self.last_grip_click = Some((now, pos.0, pos.1));
+        self.drag = Some(OverlayToolbarDrag {
+            start_pos: pos,
+            start_offset: self.offset,
+            moved: false,
+        });
+        false
+    }
+
+    /// Update the active drag using `clamp_fn` to prevent dead-zone overrun past monitor bounds.
+    ///
+    /// Returns `true` if `self.offset` changed.
+    pub fn on_motion(
+        &mut self,
+        pos: (f64, f64),
+        clamp_fn: impl FnOnce((f32, f32)) -> (f32, f32),
+    ) -> bool {
+        let Some(mut drag) = self.drag else {
+            return false;
+        };
+        let dx = (pos.0 - drag.start_pos.0) as f32;
+        let dy = (pos.1 - drag.start_pos.1) as f32;
+        if dx.hypot(dy) >= 2.0 {
+            drag.moved = true;
+            self.last_grip_click = None;
+        }
+        self.drag = Some(drag);
+        let next = clamp_fn((drag.start_offset.0 + dx, drag.start_offset.1 + dy));
+        if (next.0 - self.offset.0).abs() > 0.01 || (next.1 - self.offset.1).abs() > 0.01 {
+            self.offset = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// End an active toolbar drag. Returns `true` if a drag was active.
+    pub fn on_release(&mut self) -> bool {
+        self.drag.take().is_some()
+    }
+}
+
+/// Pure backing pixel-cache container for [`OverlayMonitor`] (unit-testable offline).
+#[derive(Debug)]
+struct MonitorImageCache {
+    base_pixmap: Option<Pixmap>,
+    dimmed_pixmap: Option<Pixmap>,
+}
+
+impl MonitorImageCache {
+    fn new() -> Self {
+        Self {
+            base_pixmap: None,
+            dimmed_pixmap: None,
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.base_pixmap = None;
+        self.dimmed_pixmap = None;
+    }
+}
 
 /// High-level state of the capture overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,8 +212,7 @@ pub struct OverlayMonitor {
     pub fractional_scale_obj: Option<WpFractionalScaleV1>,
     pub pool: SlotPool,
     pub pixmap: Option<Pixmap>,
-    base_pixmap: Option<Pixmap>,
-    dimmed_pixmap: Option<Pixmap>,
+    cache: MonitorImageCache,
     pub logical_w: u32,
     pub logical_h: u32,
     pub integer_scale: i32,
@@ -189,8 +296,7 @@ impl OverlayMonitor {
             fractional_scale_obj,
             pool,
             pixmap: None,
-            base_pixmap: None,
-            dimmed_pixmap: None,
+            cache: MonitorImageCache::new(),
             logical_w,
             logical_h,
             integer_scale: 1,
@@ -223,24 +329,37 @@ impl OverlayMonitor {
         }
     }
 
+    /// Replace this monitor's captured frame image (e.g. after Live Playback Mode freeze)
+    /// and invalidate cached base/dimmed pixmaps.
+    pub fn replace_image(&mut self, image: RgbaImage) {
+        self.image = image;
+        self.cache.invalidate();
+        self.needs_redraw = true;
+    }
+
+    fn ensure_pixmap(&mut self, phys_w: u32, phys_h: u32) -> bool {
+        let need_pix = self
+            .pixmap
+            .as_ref()
+            .is_none_or(|p| p.width() != phys_w || p.height() != phys_h);
+        if need_pix {
+            self.pixmap = Pixmap::new(phys_w, phys_h);
+        }
+        self.pixmap.is_some()
+    }
+
     fn ensure_cached_backgrounds(&mut self, phys_w: u32, phys_h: u32) -> bool {
         if self.standalone_backdrop {
-            let need_pix = self
-                .pixmap
-                .as_ref()
-                .is_none_or(|p| p.width() != phys_w || p.height() != phys_h);
-            if need_pix {
-                self.pixmap = Pixmap::new(phys_w, phys_h);
-            }
-            return self.pixmap.is_some();
+            return self.ensure_pixmap(phys_w, phys_h);
         }
 
         let need_rebuild = self
+            .cache
             .base_pixmap
             .as_ref()
             .is_none_or(|p| p.width() != phys_w || p.height() != phys_h);
         if !need_rebuild {
-            return true;
+            return self.ensure_pixmap(phys_w, phys_h);
         }
 
         let Some(mut base) = Pixmap::new(phys_w, phys_h) else {
@@ -289,10 +408,9 @@ impl OverlayMonitor {
             dimmed.fill_rect(full_rect, &dim_paint, Transform::identity(), None);
         }
 
-        self.base_pixmap = Some(base);
-        self.dimmed_pixmap = Some(dimmed);
-        self.pixmap = Pixmap::new(phys_w, phys_h);
-        self.pixmap.is_some()
+        self.cache.base_pixmap = Some(base);
+        self.cache.dimmed_pixmap = Some(dimmed);
+        self.ensure_pixmap(phys_w, phys_h)
     }
 }
 
@@ -311,6 +429,9 @@ pub struct CaptureOverlay {
     pub show_rgb: bool,
     pub hovered_toolbar: Option<ToolbarHit>,
     pub editor: CanvasEditor,
+    pub live_mode: bool,
+    pub capturing_live_frame: bool,
+    toolbar_drag_ctrl: ToolbarDragController,
     cached_crop: Option<(usize, RectI, RgbaImage)>,
     last_click: Option<(Instant, usize, f64, f64)>,
 }
@@ -327,6 +448,10 @@ pub enum OverlayPointerOutcome {
     ImeRetarget,
     /// Font search query was cleared; host should sync surrounding text & cursor rect.
     ImeSyncSearch,
+    /// User clicked the `Play`/`Pause` button on the overlay toolbar.
+    ToggleLiveMode,
+    /// Live Mode input region should be refreshed (toolbar drag start/end or double-click reset).
+    SyncLiveInputRegion,
 }
 
 impl CaptureOverlay {
@@ -376,6 +501,9 @@ impl CaptureOverlay {
                 initial_style,
                 initial_recent_fonts,
             ),
+            live_mode: false,
+            capturing_live_frame: false,
+            toolbar_drag_ctrl: ToolbarDragController::default(),
             cached_crop: None,
             last_click: None,
         }
@@ -421,6 +549,9 @@ impl CaptureOverlay {
                 initial_style,
                 initial_recent_fonts,
             ),
+            live_mode: false,
+            capturing_live_frame: false,
+            toolbar_drag_ctrl: ToolbarDragController::default(),
             cached_crop: None,
             last_click: None,
         }
@@ -436,12 +567,33 @@ impl CaptureOverlay {
         self.monitors.iter().position(|m| m.wl_surface() == surface)
     }
 
+    /// Return the current user drag offset `(dx, dy)` applied to the toolbar.
+    pub fn toolbar_offset(&self) -> (f32, f32) {
+        self.toolbar_drag_ctrl.offset
+    }
+
+    /// Return `true` when the user is currently dragging the toolbar capsule.
+    pub fn is_toolbar_dragging(&self) -> bool {
+        self.toolbar_drag_ctrl.is_dragging()
+    }
+
+    /// Replace a monitor's captured image and invalidate all backing & cropped caches.
+    pub fn replace_monitor_image(&mut self, monitor_idx: usize, image: RgbaImage) {
+        if let Some(mon) = self.monitors.get_mut(monitor_idx) {
+            mon.replace_image(image);
+        }
+        self.cached_crop = None;
+    }
+
     /// Route exclusive keyboard and Wayland `zwp_text_input_v3` IME focus to `monitor_idx`,
     /// switching all other overlay monitors to `KeyboardInteractivity::OnDemand`.
     ///
     /// Returns `true` when focus actually moved and the Wayland connection should be flushed.
     pub fn focus_monitor(&mut self, monitor_idx: usize) -> bool {
-        if monitor_idx >= self.monitors.len() || self.focused_monitor == Some(monitor_idx) {
+        if self.live_mode
+            || monitor_idx >= self.monitors.len()
+            || self.focused_monitor == Some(monitor_idx)
+        {
             return false;
         }
         for (idx, mon) in self.monitors.iter().enumerate() {
@@ -647,10 +799,38 @@ impl CaptureOverlay {
             rect,
         } = self.phase
             && sel_mon == monitor_idx
+            && self.toolbar_drag_ctrl.is_dragging()
+        {
+            let mon_w = self.monitors[monitor_idx].logical_w;
+            let mon_h = self.monitors[monitor_idx].logical_h;
+            let mode = self.toolbar_mode();
+            let state = self.toolbar_state();
+            if self.toolbar_drag_ctrl.on_motion(pos, |off| {
+                ToolbarLayout::clamp_overlay_offset(rect, mon_w, mon_h, mode, &state, off)
+            }) {
+                self.mark_dirty(monitor_idx);
+            }
+            return;
+        }
+
+        if let OverlayPhase::Selected {
+            monitor_idx: sel_mon,
+            rect,
+        } = self.phase
+            && sel_mon == monitor_idx
             && self.editor.is_toolbar_dragging()
         {
             let layout = self.toolbar_layout(monitor_idx, rect);
             if self.editor.update_toolbar_drag(&layout, pos) {
+                self.mark_dirty(monitor_idx);
+            }
+            return;
+        }
+
+        if self.live_mode {
+            let prev_hover = self.hovered_toolbar;
+            self.update_hover_state(monitor_idx, pos);
+            if prev_hover != self.hovered_toolbar {
                 self.mark_dirty(monitor_idx);
             }
             return;
@@ -776,12 +956,34 @@ impl CaptureOverlay {
             && sel_mon == monitor_idx
         {
             let layout = self.toolbar_layout(monitor_idx, rect);
-            if let Some(hit) = layout.hit_test(pos.0, pos.1) {
+            let hit = layout.hit_test(pos.0, pos.1);
+            let is_drag_zone = hit == Some(ToolbarHit::DragHandle)
+                || (hit.is_none() && layout.contains_primary_capsule(pos.0, pos.1));
+            if is_drag_zone {
+                let reset = self.toolbar_drag_ctrl.on_grip_press_at(pos, Instant::now());
+                if reset {
+                    self.update_hover_state(monitor_idx, pos);
+                } else {
+                    self.hovered_toolbar = None;
+                }
+                self.mark_dirty(monitor_idx);
+                return if self.live_mode {
+                    OverlayPointerOutcome::SyncLiveInputRegion
+                } else {
+                    OverlayPointerOutcome::None
+                };
+            }
+            if let Some(hit) = hit {
+                self.toolbar_drag_ctrl.clear_double_click_history();
                 match hit {
+                    ToolbarHit::Action(ToolbarAction::LiveToggle) => {
+                        return OverlayPointerOutcome::ToggleLiveMode;
+                    }
                     ToolbarHit::Action(act) => {
                         let _ = self.editor.close_font_picker();
                         let _ = self.editor.commit_text_session();
                         let action = match act {
+                            ToolbarAction::LiveToggle => unreachable!(),
                             ToolbarAction::Pin => Action::OverlayPin,
                             ToolbarAction::Save => Action::OverlaySave,
                             ToolbarAction::Copy => Action::OverlayCopy,
@@ -813,6 +1015,9 @@ impl CaptureOverlay {
                 }
             }
             if layout.contains_any_capsule(pos.0, pos.1) {
+                return OverlayPointerOutcome::None;
+            }
+            if self.live_mode {
                 return OverlayPointerOutcome::None;
             }
             if self.editor.eyedropper_active {
@@ -887,6 +1092,7 @@ impl CaptureOverlay {
                     && handle != SelectionHandle::Move
                 {
                     self.hovered_toolbar = None;
+                    self.toolbar_drag_ctrl.reset();
                     self.editor.selected_item = None;
                     self.phase = OverlayPhase::Adjusting {
                         monitor_idx,
@@ -915,7 +1121,7 @@ impl CaptureOverlay {
             }
         }
 
-        if self.standalone {
+        if self.standalone || self.live_mode {
             return OverlayPointerOutcome::None;
         }
 
@@ -950,6 +1156,7 @@ impl CaptureOverlay {
             && let Some(handle) = hit_test_selection(rect, pos.0, pos.1, HANDLE_HIT_RADIUS)
         {
             self.hovered_toolbar = None;
+            self.toolbar_drag_ctrl.reset();
             self.phase = OverlayPhase::Adjusting {
                 monitor_idx,
                 handle,
@@ -968,6 +1175,7 @@ impl CaptureOverlay {
         let clamped_x = ix.clamp(0, mon.logical_w as i32);
         let clamped_y = iy.clamp(0, mon.logical_h as i32);
         self.hovered_toolbar = None;
+        self.toolbar_drag_ctrl.reset();
         let prev_style = self.editor.style.clone();
         let prev_recent = self.editor.recent_fonts.clone();
         self.editor = CanvasEditor::new_with_style_and_recent(true, None, prev_style, prev_recent);
@@ -996,9 +1204,23 @@ impl CaptureOverlay {
         self.cursor_monitor = Some(monitor_idx);
         self.cursor_pos = pos;
 
+        if self.toolbar_drag_ctrl.on_release() {
+            self.update_hover_state(monitor_idx, pos);
+            self.mark_dirty(monitor_idx);
+            return if self.live_mode {
+                OverlayPointerOutcome::SyncLiveInputRegion
+            } else {
+                OverlayPointerOutcome::None
+            };
+        }
+
         if self.editor.end_toolbar_drag() {
             self.update_hover_state(monitor_idx, pos);
             self.mark_dirty(monitor_idx);
+            return OverlayPointerOutcome::None;
+        }
+
+        if self.live_mode {
             return OverlayPointerOutcome::None;
         }
 
@@ -1067,6 +1289,9 @@ impl CaptureOverlay {
     }
 
     pub fn on_right_press(&mut self) -> OverlayPointerOutcome {
+        if self.live_mode {
+            return OverlayPointerOutcome::None;
+        }
         if self.editor.cancel_eyedropper() {
             self.mark_all_dirty();
             return OverlayPointerOutcome::None;
@@ -1114,6 +1339,7 @@ impl CaptureOverlay {
                     hovered_window: None,
                 };
                 self.hovered_toolbar = None;
+                self.toolbar_drag_ctrl.reset();
                 let prev_style = self.editor.style.clone();
                 let prev_recent = self.editor.recent_fonts.clone();
                 self.editor =
@@ -1158,15 +1384,30 @@ impl CaptureOverlay {
         }
     }
 
+    pub(crate) fn toolbar_mode(&self) -> ToolbarMode {
+        if self.standalone {
+            ToolbarMode::Standalone
+        } else {
+            ToolbarMode::Overlay
+        }
+    }
+
+    pub(crate) fn toolbar_state(&self) -> ToolbarState {
+        let mut state = self.editor.toolbar_state();
+        state.live_mode = self.live_mode && !self.standalone;
+        state
+    }
+
     pub(crate) fn toolbar_layout(&self, monitor_idx: usize, rect: RectI) -> ToolbarLayout {
         let mon = &self.monitors[monitor_idx];
-        let state = self.editor.toolbar_state();
-        ToolbarLayout::compute_for_overlay(
+        let state = self.toolbar_state();
+        ToolbarLayout::compute_for_overlay_with_offset(
             rect,
             mon.logical_w,
             mon.logical_h,
-            ToolbarMode::Overlay,
+            self.toolbar_mode(),
             &state,
+            self.toolbar_drag_ctrl.offset,
         )
     }
 
@@ -1198,8 +1439,22 @@ impl CaptureOverlay {
                 if sel_mon != monitor_idx {
                     return Shape::Default;
                 }
+                if self.toolbar_drag_ctrl.is_dragging() {
+                    return Shape::Grabbing;
+                }
                 if let Some(td) = self.editor.toolbar_drag {
                     return cursor_shape_for_toolbar_drag(td);
+                }
+                if self.live_mode {
+                    let layout = self.toolbar_layout(monitor_idx, rect);
+                    if let Some(hit) = layout.hit_test(pos.0, pos.1) {
+                        return cursor_shape_for_toolbar_hit(
+                            hit,
+                            self.editor.doc.can_undo(),
+                            self.editor.doc.can_redo(),
+                        );
+                    }
+                    return Shape::Default;
                 }
                 if self.editor.is_dragging() {
                     return if self.editor.is_resizing_loupe() {
@@ -1302,6 +1557,53 @@ impl CaptureOverlay {
         }
     }
 
+    /// Immediately commit 100% transparent buffers to every configured monitor, bypassing
+    /// `frame_pending` so the overlay disappears cleanly before PipeWire captures a live frame.
+    pub fn force_draw_transparent_all(&mut self, qh: &QueueHandle<DaemonState>) {
+        for mon in &mut self.monitors {
+            if !mon.configured {
+                continue;
+            }
+            let scale = mon.effective_scale();
+            let (phys_w, phys_h) = physical_size(mon.logical_w, mon.logical_h, scale);
+            if phys_w == 0 || phys_h == 0 || !mon.ensure_pixmap(phys_w, phys_h) {
+                continue;
+            }
+            let Some(pixmap) = mon.pixmap.as_mut() else {
+                continue;
+            };
+            pixmap.fill(Color::TRANSPARENT);
+
+            let stride = (phys_w * 4) as i32;
+            let Ok((buffer, canvas)) = mon.pool.create_buffer(
+                phys_w as i32,
+                phys_h as i32,
+                stride,
+                wl_shm::Format::Argb8888,
+            ) else {
+                continue;
+            };
+            theme::copy_pixmap_to_shm_argb8888(pixmap, canvas);
+
+            let wl_surface = mon.layer.wl_surface();
+            if let Some(vp) = &mon.viewport {
+                wl_surface.set_buffer_scale(1);
+                vp.set_destination(mon.logical_w as i32, mon.logical_h as i32);
+            } else {
+                wl_surface.set_buffer_scale(mon.integer_scale.max(1));
+            }
+            wl_surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+            if !mon.frame_pending {
+                wl_surface.frame(qh, wl_surface.clone());
+                mon.frame_pending = true;
+            }
+            if buffer.attach_to(wl_surface).is_ok() {
+                mon.layer.commit();
+                mon.needs_redraw = false;
+            }
+        }
+    }
+
     pub fn draw_monitor(
         &mut self,
         monitor_idx: usize,
@@ -1318,11 +1620,14 @@ impl CaptureOverlay {
 
         let phase = self.phase;
         let standalone = self.standalone;
+        let live_mode = self.live_mode && !standalone;
+        let capturing_live = self.capturing_live_frame;
         let cursor_here = self.cursor_monitor == Some(monitor_idx);
         let cursor_pos = self.cursor_pos;
         let show_rgb = self.show_rgb;
         let hovered_toolbar = self.hovered_toolbar;
-        let toolbar_state = self.editor.toolbar_state();
+        let toolbar_mode = self.toolbar_mode();
+        let toolbar_state = self.toolbar_state();
         let toolbar_layout = match phase {
             OverlayPhase::Selected {
                 monitor_idx: sel_mon,
@@ -1331,24 +1636,75 @@ impl CaptureOverlay {
             _ => None,
         };
 
-        // Pre-prepare cropped base image when annotations need Mosaic/Loupe sampling.
-        let annotation_crop = match phase {
-            OverlayPhase::Selected {
-                monitor_idx: idx,
-                rect,
+        // Fast transparent path while capturing a live frame or on sibling monitors in Live Mode.
+        let is_sibling_in_live = live_mode
+            && !matches!(
+                phase,
+                OverlayPhase::Selected {
+                    monitor_idx: sel_mon,
+                    ..
+                } if sel_mon == monitor_idx
+            );
+        if capturing_live || is_sibling_in_live {
+            let mon = &mut self.monitors[monitor_idx];
+            let scale = mon.effective_scale();
+            let (phys_w, phys_h) = physical_size(mon.logical_w, mon.logical_h, scale);
+            if phys_w == 0 || phys_h == 0 || !mon.ensure_pixmap(phys_w, phys_h) {
+                return;
             }
-            | OverlayPhase::Adjusting {
-                monitor_idx: idx,
-                current_rect: rect,
-                ..
-            } if idx == monitor_idx
-                && (!self.editor.doc.is_empty()
-                    || self.editor.draft.is_some()
-                    || self.editor.text_session.is_some()) =>
-            {
-                self.ensure_crop_image(idx, rect)
+            let Some(pixmap) = mon.pixmap.as_mut() else {
+                return;
+            };
+            pixmap.fill(Color::TRANSPARENT);
+            let stride = (phys_w * 4) as i32;
+            let Ok((buffer, canvas)) = mon.pool.create_buffer(
+                phys_w as i32,
+                phys_h as i32,
+                stride,
+                wl_shm::Format::Argb8888,
+            ) else {
+                return;
+            };
+            theme::copy_pixmap_to_shm_argb8888(pixmap, canvas);
+            let wl_surface = mon.layer.wl_surface();
+            if let Some(vp) = &mon.viewport {
+                wl_surface.set_buffer_scale(1);
+                vp.set_destination(mon.logical_w as i32, mon.logical_h as i32);
+            } else {
+                wl_surface.set_buffer_scale(mon.integer_scale.max(1));
             }
-            _ => None,
+            wl_surface.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+            wl_surface.frame(qh, wl_surface.clone());
+            if buffer.attach_to(wl_surface).is_ok() {
+                mon.layer.commit();
+                mon.needs_redraw = false;
+                mon.frame_pending = true;
+            }
+            return;
+        }
+
+        // Pre-prepare cropped base image when annotations need Mosaic/Loupe sampling (frozen mode only).
+        let annotation_crop = if live_mode {
+            None
+        } else {
+            match phase {
+                OverlayPhase::Selected {
+                    monitor_idx: idx,
+                    rect,
+                }
+                | OverlayPhase::Adjusting {
+                    monitor_idx: idx,
+                    current_rect: rect,
+                    ..
+                } if idx == monitor_idx
+                    && (!self.editor.doc.is_empty()
+                        || self.editor.draft.is_some()
+                        || self.editor.text_session.is_some()) =>
+                {
+                    self.ensure_crop_image(idx, rect)
+                }
+                _ => None,
+            }
         };
 
         let mon = &mut self.monitors[monitor_idx];
@@ -1359,7 +1715,11 @@ impl CaptureOverlay {
             return;
         }
 
-        if !mon.ensure_cached_backgrounds(phys_w, phys_h) {
+        if live_mode {
+            if !mon.ensure_pixmap(phys_w, phys_h) {
+                return;
+            }
+        } else if !mon.ensure_cached_backgrounds(phys_w, phys_h) {
             return;
         }
 
@@ -1368,9 +1728,11 @@ impl CaptureOverlay {
         };
 
         // 1. Background layer.
-        if standalone {
+        if live_mode {
+            pixmap.fill(Color::from_rgba8(10, 12, 16, 118));
+        } else if standalone {
             pixmap.fill(Color::from_rgba8(12, 14, 18, 192));
-        } else if let Some(dimmed) = mon.dimmed_pixmap.as_ref() {
+        } else if let Some(dimmed) = mon.cache.dimmed_pixmap.as_ref() {
             pixmap.data_mut().copy_from_slice(dimmed.data());
         }
 
@@ -1408,7 +1770,23 @@ impl CaptureOverlay {
             let rw = rect.w as f32;
             let rh = rect.h as f32;
 
-            if standalone {
+            if live_mode {
+                // Punch a 100% transparent live hole so underlying video/apps run unobstructed.
+                if let Some(hole) = Rect::from_xywh(rx, ry, rw, rh) {
+                    let mut clear_paint = Paint {
+                        blend_mode: BlendMode::Source,
+                        anti_alias: false,
+                        ..Paint::default()
+                    };
+                    clear_paint.set_color(Color::TRANSPARENT);
+                    pixmap.fill_rect(
+                        hole,
+                        &clear_paint,
+                        Transform::from_scale(scale_f, scale_f),
+                        None,
+                    );
+                }
+            } else if standalone {
                 theme::draw_soft_shadow(pixmap, rx, ry, rw, rh, 8.0, scale_f);
                 theme::blit_rgba_scaled_rounded(
                     pixmap,
@@ -1424,24 +1802,39 @@ impl CaptureOverlay {
                     false,
                     false,
                 );
-            } else if let Some(base) = mon.base_pixmap.as_ref() {
+            } else if let Some(base) = mon.cache.base_pixmap.as_ref() {
                 copy_rect_from_base(pixmap, base, rect, mon.logical_w, mon.logical_h);
             }
 
             // 2b. Render non-destructive vector annotations + live draft + Fcitx5 text box.
-            if !is_hover_snap && let Some(crop_img) = annotation_crop.as_ref() {
-                let vp = PreviewViewport {
-                    dst_x: rx,
-                    dst_y: ry,
-                    base_logical_w: rw,
-                    base_logical_h: rh,
-                    zoom: 1.0,
-                    scale: scale_f,
-                    flip_h: false,
-                };
-                let _ = self
-                    .editor
-                    .render_on_pixmap(pixmap, crop_img, &vp, true, text);
+            if !is_hover_snap {
+                if live_mode && !self.editor.doc.is_empty() {
+                    let vp = PreviewViewport {
+                        dst_x: rx,
+                        dst_y: ry,
+                        base_logical_w: rw,
+                        base_logical_h: rh,
+                        zoom: 1.0,
+                        scale: scale_f,
+                        flip_h: false,
+                    };
+                    let _ = self
+                        .editor
+                        .render_on_pixmap_opt_base(pixmap, None, &vp, false, text);
+                } else if let Some(crop_img) = annotation_crop.as_ref() {
+                    let vp = PreviewViewport {
+                        dst_x: rx,
+                        dst_y: ry,
+                        base_logical_w: rw,
+                        base_logical_h: rh,
+                        zoom: 1.0,
+                        scale: scale_f,
+                        flip_h: false,
+                    };
+                    let _ = self
+                        .editor
+                        .render_on_pixmap(pixmap, crop_img, &vp, true, text);
+                }
             }
 
             if is_hover_snap {
@@ -1479,6 +1872,8 @@ impl CaptureOverlay {
                     4.5,
                     scale_f,
                 );
+            } else if live_mode {
+                theme::draw_selection_border_only(pixmap, rx, ry, rw, rh, scale_f);
             } else if standalone {
                 if let Some(border) = theme::rounded_rect_path(rx, ry, rw, rh, 8.0) {
                     let mut bp = Paint {
@@ -1502,7 +1897,7 @@ impl CaptureOverlay {
                 theme::draw_selection_chrome(pixmap, rx, ry, rw, rh, scale_f);
             }
 
-            // Dimension pill above top-left corner of the selection with lime indicator dot.
+            // Dimension pill above top-left corner of the selection (clean centered label).
             let (phys_sel_w, phys_sel_h) = if standalone {
                 (mon.image.width, mon.image.height)
             } else {
@@ -1516,7 +1911,8 @@ impl CaptureOverlay {
             };
             let dim_label = format!("{phys_sel_w} × {phys_sel_h} px");
             let (tw, _) = text.measure_label(&dim_label, 11.5, true);
-            let pill_w = (tw + 30.0).max(100.0);
+            let pad_x = 10.0_f32;
+            let pill_w = (tw + pad_x * 2.0).max(84.0);
             let pill_h = 24.0;
             let pill_x = rx.clamp(6.0, (mon.logical_w as f32 - pill_w - 6.0).max(6.0));
             let pill_y = if ry >= pill_h + 10.0 {
@@ -1525,31 +1921,12 @@ impl CaptureOverlay {
                 (ry + 8.0).min((mon.logical_h as f32 - pill_h - 6.0).max(6.0))
             };
             theme::draw_capsule(pixmap, pill_x, pill_y, pill_w, pill_h, 12.0, true, scale_f);
-            if let Some(dot) = PathBuilder::from_circle(pill_x + 11.0, pill_y + pill_h * 0.5, 3.0) {
-                let mut dot_paint = Paint {
-                    anti_alias: true,
-                    ..Paint::default()
-                };
-                dot_paint.set_color_rgba8(
-                    ACCENT_LIME.0,
-                    ACCENT_LIME.1,
-                    ACCENT_LIME.2,
-                    ACCENT_LIME.3,
-                );
-                pixmap.fill_path(
-                    &dot,
-                    &dot_paint,
-                    FillRule::Winding,
-                    Transform::from_scale(scale_f, scale_f),
-                    None,
-                );
-            }
             text.draw_label_centered(
                 pixmap,
                 &dim_label,
-                pill_x + 18.0,
+                pill_x + pad_x,
                 pill_y,
-                pill_w - 24.0,
+                pill_w - pad_x * 2.0,
                 pill_h,
                 11.5,
                 true,
@@ -1571,7 +1948,7 @@ impl CaptureOverlay {
             toolbar.draw_hover_tooltip(
                 pixmap,
                 hovered_toolbar,
-                ToolbarMode::Overlay,
+                toolbar_mode,
                 keymap,
                 mon.logical_w as f32,
                 mon.logical_h as f32,
@@ -1582,7 +1959,8 @@ impl CaptureOverlay {
 
         // 4. 8x physical-pixel magnifier card near cursor (shown during pre-selection or Eyedropper mode).
         let eyedropper_active = self.editor.eyedropper_active;
-        let show_magnifier = cursor_here
+        let show_magnifier = !live_mode
+            && cursor_here
             && !cursor_on_toolbar
             && hovered_toolbar.is_none()
             && !self.editor.is_text_editing()
@@ -1822,5 +2200,76 @@ mod tests {
             handle_cursor_shape(SelectionHandle::Move, true),
             Shape::Grabbing
         );
+    }
+
+    #[test]
+    fn toolbar_drag_controller_drags_clamps_double_click_resets_and_auto_resets() {
+        let mut ctrl = ToolbarDragController::default();
+        let t0 = Instant::now();
+
+        // First press starts a drag without resetting.
+        assert!(!ctrl.on_grip_press_at((100.0, 200.0), t0));
+        assert!(ctrl.is_dragging());
+
+        // Dragging updates offset and applies clamping.
+        assert!(ctrl.on_motion((140.0, 170.0), |(x, y)| (
+            x.clamp(-50.0, 50.0),
+            y.clamp(-50.0, 50.0)
+        )));
+        assert_eq!(ctrl.offset, (40.0, -30.0));
+        assert!(ctrl.on_release());
+        assert!(!ctrl.is_dragging());
+
+        // Double-click within 400ms and 8px resets offset cleanly to (0.0, 0.0).
+        let t1 = t0 + Duration::from_millis(500);
+        assert!(!ctrl.on_grip_press_at((140.0, 170.0), t1));
+        assert!(ctrl.on_release());
+        let t2 = t1 + Duration::from_millis(180);
+        assert!(ctrl.on_grip_press_at((143.0, 172.0), t2));
+        assert_eq!(ctrl.offset, (0.0, 0.0));
+        assert!(!ctrl.is_dragging());
+
+        // Dragging again then explicit reset (selection adjust) clears offset.
+        assert!(!ctrl.on_grip_press_at((50.0, 50.0), t2 + Duration::from_millis(600)));
+        assert!(ctrl.on_motion((75.0, 90.0), |o| o));
+        assert_eq!(ctrl.offset, (25.0, 40.0));
+        ctrl.reset();
+        assert_eq!(ctrl.offset, (0.0, 0.0));
+        assert!(!ctrl.is_dragging());
+    }
+
+    #[test]
+    fn monitor_image_cache_invalidate_clears_base_and_dimmed_pixmaps() {
+        let mut cache = MonitorImageCache::new();
+        cache.base_pixmap = Pixmap::new(16, 16);
+        cache.dimmed_pixmap = Pixmap::new(16, 16);
+        assert!(cache.base_pixmap.is_some());
+        assert!(cache.dimmed_pixmap.is_some());
+
+        cache.invalidate();
+        assert!(cache.base_pixmap.is_none());
+        assert!(cache.dimmed_pixmap.is_none());
+    }
+
+    #[test]
+    fn live_mode_scrim_clears_selection_hole_to_exact_zero_alpha() {
+        let mut pixmap = Pixmap::new(100, 80).unwrap();
+        pixmap.fill(Color::from_rgba8(10, 12, 16, 118));
+        let hole = Rect::from_xywh(20.0, 15.0, 40.0, 30.0).unwrap();
+        let mut clear_paint = Paint {
+            blend_mode: BlendMode::Source,
+            anti_alias: false,
+            ..Paint::default()
+        };
+        clear_paint.set_color(Color::TRANSPARENT);
+        pixmap.fill_rect(hole, &clear_paint, Transform::identity(), None);
+
+        let outside = pixmap.pixel(5, 5).unwrap();
+        assert_eq!(outside.alpha(), 118);
+        let inside = pixmap.pixel(35, 25).unwrap();
+        assert_eq!(inside.alpha(), 0);
+        assert_eq!(inside.red(), 0);
+        assert_eq!(inside.green(), 0);
+        assert_eq!(inside.blue(), 0);
     }
 }

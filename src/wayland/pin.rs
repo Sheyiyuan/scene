@@ -66,6 +66,8 @@ const PIN_TOOLBAR_PAD: u32 = 16;
 /// Extra transparent headroom above the detached pin toolbar so hover tooltips never clip
 /// (excluded from `wl_region` so pointer events pass straight through to the pin above).
 const PIN_TOOLBAR_TOP_EXTRA: u32 = 36;
+const TOOLBAR_GRIP_DOUBLE_CLICK_MS: u64 = 400;
+const TOOLBAR_GRIP_DOUBLE_CLICK_DIST: f64 = 8.0;
 
 /// Live Wayland surface state attached to a visible [`PinWindow`].
 pub struct PinSurface {
@@ -908,6 +910,16 @@ pub struct PinToolbarSurface {
     pub surface_w: u32,
     pub surface_h: u32,
     pub attr_above: bool,
+    pub custom_offset: (i32, i32),
+    pub dragging: bool,
+    pub pending_drag_dx: f64,
+    pub pending_drag_dy: f64,
+    drag_frac_x: f64,
+    drag_frac_y: f64,
+    drag_total_dist: f64,
+    pub fallback_grab_local: Option<(f64, f64)>,
+    pub latest_pointer_pos: (f64, f64),
+    last_grip_click: Option<(Instant, (f64, f64))>,
     pub hovered: Option<ToolbarHit>,
     pub keyboard_interactivity: KeyboardInteractivity,
     pub integer_scale: i32,
@@ -937,8 +949,8 @@ impl PinToolbarSurface {
             PIN_TOOLBAR_PAD,
             PIN_TOOLBAR_TOP_EXTRA,
         );
-        let (margin_x, margin_y, attr_above) =
-            compute_pin_toolbar_position(pin, surface_w, surface_h, monitor_bounds);
+        let (margin_x, margin_y, attr_above, custom_offset) =
+            compute_pin_toolbar_position(pin, surface_w, surface_h, monitor_bounds, (0, 0));
 
         let wl_surface = compositor.create_surface(qh);
         let viewport = viewporter.map(|vp| vp.get_viewport(&wl_surface, qh, ()));
@@ -983,6 +995,16 @@ impl PinToolbarSurface {
             surface_w,
             surface_h,
             attr_above,
+            custom_offset,
+            dragging: false,
+            pending_drag_dx: 0.0,
+            pending_drag_dy: 0.0,
+            drag_frac_x: 0.0,
+            drag_frac_y: 0.0,
+            drag_total_dist: 0.0,
+            fallback_grab_local: None,
+            latest_pointer_pos: (0.0, 0.0),
+            last_grip_click: None,
             hovered: None,
             keyboard_interactivity,
             integer_scale: pin.surface.as_ref().map_or(1, |s| s.integer_scale),
@@ -1061,6 +1083,93 @@ impl PinToolbarSurface {
             .set_input_region(Some(region.wl_region()));
     }
 
+    /// Register a left click on the toolbar drag handle / blank primary area.
+    ///
+    /// Returns `true` when it forms a double-click (resetting `custom_offset` to `(0, 0)`).
+    pub fn register_grip_click(&mut self, pos: (f64, f64)) -> bool {
+        let now = Instant::now();
+        if let Some((prev_t, prev_pos)) = self.last_grip_click
+            && now.duration_since(prev_t) <= Duration::from_millis(TOOLBAR_GRIP_DOUBLE_CLICK_MS)
+            && (pos.0 - prev_pos.0).hypot(pos.1 - prev_pos.1) <= TOOLBAR_GRIP_DOUBLE_CLICK_DIST
+        {
+            self.last_grip_click = None;
+            self.custom_offset = (0, 0);
+            self.stop_drag();
+            return true;
+        }
+        self.last_grip_click = Some((now, pos));
+        false
+    }
+
+    pub fn clear_grip_double_click(&mut self) {
+        self.last_grip_click = None;
+    }
+
+    pub fn start_drag(&mut self, grab_local: (f64, f64)) {
+        self.dragging = true;
+        self.pending_drag_dx = 0.0;
+        self.pending_drag_dy = 0.0;
+        self.drag_frac_x = 0.0;
+        self.drag_frac_y = 0.0;
+        self.drag_total_dist = 0.0;
+        self.fallback_grab_local = Some(grab_local);
+        self.hovered = None;
+        self.needs_redraw = true;
+    }
+
+    pub fn stop_drag(&mut self) {
+        if !self.dragging {
+            return;
+        }
+        self.dragging = false;
+        self.pending_drag_dx = 0.0;
+        self.pending_drag_dy = 0.0;
+        self.drag_frac_x = 0.0;
+        self.drag_frac_y = 0.0;
+        self.drag_total_dist = 0.0;
+        self.fallback_grab_local = None;
+    }
+
+    /// Apply a fractional drag delta `(dx, dy)` to `custom_offset`, clamped to `monitor_bounds`,
+    /// updating `layer.set_margin(...)` without triggering a buffer redraw.
+    pub fn apply_drag_step(
+        &mut self,
+        pin: &PinWindow,
+        monitor_bounds: Option<MonitorRect>,
+        dx: f64,
+        dy: f64,
+    ) -> bool {
+        self.drag_total_dist += dx.hypot(dy);
+        if self.drag_total_dist >= 2.0 {
+            self.last_grip_click = None;
+        }
+        self.drag_frac_x += dx;
+        self.drag_frac_y += dy;
+        let ix = self.drag_frac_x.trunc() as i32;
+        let iy = self.drag_frac_y.trunc() as i32;
+        if ix == 0 && iy == 0 {
+            return false;
+        }
+        self.drag_frac_x -= f64::from(ix);
+        self.drag_frac_y -= f64::from(iy);
+
+        let desired = (self.custom_offset.0 + ix, self.custom_offset.1 + iy);
+        let (mx, my, _, clamped_offset) = compute_pin_toolbar_position(
+            pin,
+            self.surface_w,
+            self.surface_h,
+            monitor_bounds,
+            desired,
+        );
+        if clamped_offset == self.custom_offset {
+            return false;
+        }
+        self.custom_offset = clamped_offset;
+        self.layer.set_margin(my, 0, 0, mx);
+        self.layer.commit();
+        true
+    }
+
     /// Update floating toolbar size, screen position, input region, and keyboard interactivity when
     /// pin moves/zooms or attribute bar / HSV picker / font picker toggles.
     pub fn sync_geometry(
@@ -1076,12 +1185,14 @@ impl PinToolbarSurface {
             PIN_TOOLBAR_PAD,
             PIN_TOOLBAR_TOP_EXTRA,
         );
-        let (mx, my, attr_above) = compute_pin_toolbar_position(pin, new_w, new_h, monitor_bounds);
+        let (mx, my, attr_above, clamped_offset) =
+            compute_pin_toolbar_position(pin, new_w, new_h, monitor_bounds, self.custom_offset);
 
         let size_changed = new_w != self.surface_w || new_h != self.surface_h;
         self.surface_w = new_w;
         self.surface_h = new_h;
         self.attr_above = attr_above;
+        self.custom_offset = clamped_offset;
         self.layer.set_margin(my, 0, 0, mx);
         if size_changed {
             self.layer.set_size(new_w, new_h);
@@ -1120,6 +1231,9 @@ impl PinToolbarSurface {
         drag: Option<ToolbarDrag>,
         pos: (f64, f64),
     ) -> Shape {
+        if self.dragging {
+            return Shape::Grabbing;
+        }
         if let Some(td) = drag {
             return cursor_shape_for_toolbar_drag(td);
         }
@@ -1208,7 +1322,8 @@ fn compute_pin_toolbar_position(
     surface_w: u32,
     surface_h: u32,
     monitor_bounds: Option<MonitorRect>,
-) -> (i32, i32, bool) {
+    custom_offset: (i32, i32),
+) -> (i32, i32, bool, (i32, i32)) {
     let pad = PIN_TOOLBAR_PAD as i32;
     let top_pad = (PIN_TOOLBAR_PAD + PIN_TOOLBAR_TOP_EXTRA) as i32;
     let bar_w = surface_w as i32 - pad * 2;
@@ -1220,26 +1335,36 @@ fn compute_pin_toolbar_position(
     let pin_bottom = pin_top + ch as i32;
     let pin_cx = pin_left + (cw as i32) / 2;
 
-    let mut bar_x = pin_cx - bar_w / 2;
-    let mut bar_y = pin_bottom + 8;
+    let mut default_bar_x = pin_cx - bar_w / 2;
+    let mut default_bar_y = pin_bottom + 8;
     let mut attr_above = false;
 
     if let Some(m) = monitor_bounds {
         let max_x = (m.width - bar_w - 8).max(8);
-        bar_x = bar_x.clamp(8, max_x);
+        default_bar_x = default_bar_x.clamp(8, max_x);
 
-        if bar_y + bar_h + 8 > m.height {
+        if default_bar_y + bar_h + 8 > m.height {
             let above_y = pin_top - bar_h - 8;
             if above_y >= 8 {
-                bar_y = above_y;
+                default_bar_y = above_y;
                 attr_above = true;
             } else {
-                bar_y = (m.height - bar_h - 8).max(8);
+                default_bar_y = (m.height - bar_h - 8).max(8);
             }
         }
     }
 
-    (bar_x - pad, bar_y - top_pad, attr_above)
+    let mut bar_x = default_bar_x + custom_offset.0;
+    let mut bar_y = default_bar_y + custom_offset.1;
+    if let Some(m) = monitor_bounds {
+        let max_x = (m.width - bar_w - 8).max(8);
+        let max_y = (m.height - bar_h - 8).max(8);
+        bar_x = bar_x.clamp(8, max_x);
+        bar_y = bar_y.clamp(8, max_y);
+    }
+    let clamped_offset = (bar_x - default_bar_x, bar_y - default_bar_y);
+
+    (bar_x - pad, bar_y - top_pad, attr_above, clamped_offset)
 }
 
 /// Single entry in the pin right-click [`ContextMenu`].
