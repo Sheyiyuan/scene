@@ -2,6 +2,7 @@
 //! keeping Fcitx5 / Wayland IME candidate popups above the canvas)
 //! and standalone single-image annotation window (`scene annotate`).
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use skypath_core::{DisplayInfo, ScreenRect};
@@ -30,12 +31,14 @@ use wayland_protocols::wp::{
 use crate::{
     action::{Action, Keymap},
     annotate::{AnnotationDoc, AnnotationStyle, AnnotationTool, LoupePart, PreviewViewport},
+    config::RecordConfig,
     geometry::{
         RectI, SelectionHandle, apply_selection_handle, hit_test_selection, normalize_rect,
         nudge_selection, physical_size, place_magnifier, snap_window_at,
     },
     image_io::RgbaImage,
     protocol::CaptureDelivery,
+    record::RecordOptions,
     text::TextEngine,
     theme::{self, ACCENT_LIME, DIM_OVERLAY, MAGNIFIER_CARD_H, MAGNIFIER_CARD_W, TEXT_PRIMARY},
 };
@@ -44,7 +47,7 @@ use super::{
     DaemonState, ScaleTarget,
     editor::{CanvasEditor, EditorPointerEvent},
     toolbar::{
-        ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState,
+        RecordPopoverState, ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState,
         cursor_shape_for_toolbar_drag, cursor_shape_for_toolbar_hit,
     },
 };
@@ -431,13 +434,17 @@ pub struct CaptureOverlay {
     pub editor: CanvasEditor,
     pub live_mode: bool,
     pub capturing_live_frame: bool,
+    pub record_popover: RecordPopoverState,
+    record_out_path: Option<PathBuf>,
+    record_encoder: Option<String>,
+    pub capture_show_cursor: bool,
     toolbar_drag_ctrl: ToolbarDragController,
     cached_crop: Option<(usize, RectI, RgbaImage)>,
     last_click: Option<(Instant, usize, f64, f64)>,
 }
 
 /// Event emitted by [`CaptureOverlay`] pointer handling to be dispatched by [`DaemonState`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayPointerOutcome {
     None,
     TriggerAction(Action),
@@ -452,9 +459,12 @@ pub enum OverlayPointerOutcome {
     ToggleLiveMode,
     /// Live Mode input region should be refreshed (toolbar drag start/end or double-click reset).
     SyncLiveInputRegion,
+    /// User clicked `开始录制` in the Pre-Record Setup Popover.
+    StartRecording(RecordOptions),
 }
 
 impl CaptureOverlay {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         session_id: u64,
         delivery: CaptureDelivery,
@@ -463,6 +473,8 @@ impl CaptureOverlay {
         initial_selection: Option<(usize, RectI)>,
         initial_style: AnnotationStyle,
         initial_recent_fonts: Vec<String>,
+        record_config: &RecordConfig,
+        capture_show_cursor: bool,
     ) -> Self {
         let phase = match initial_selection {
             Some((monitor_idx, rect)) if !rect.is_empty() => {
@@ -481,6 +493,23 @@ impl CaptureOverlay {
                     .unwrap_or(0)
                     .min(monitors.len() - 1),
             )
+        };
+        let (record_popover, record_out_path, record_encoder) = match &delivery {
+            CaptureDelivery::Record(opts) => (
+                RecordPopoverState::from_options(
+                    opts,
+                    matches!(phase, OverlayPhase::Selected { .. }),
+                ),
+                opts.out_path.clone(),
+                opts.encoder
+                    .clone()
+                    .or_else(|| record_config.encoder_str().map(str::to_owned)),
+            ),
+            _ => (
+                RecordPopoverState::from_config(record_config),
+                None,
+                record_config.encoder_str().map(str::to_owned),
+            ),
         };
         Self {
             session_id,
@@ -503,6 +532,10 @@ impl CaptureOverlay {
             ),
             live_mode: false,
             capturing_live_frame: false,
+            record_popover,
+            record_out_path,
+            record_encoder,
+            capture_show_cursor,
             toolbar_drag_ctrl: ToolbarDragController::default(),
             cached_crop: None,
             last_click: None,
@@ -551,6 +584,10 @@ impl CaptureOverlay {
             ),
             live_mode: false,
             capturing_live_frame: false,
+            record_popover: RecordPopoverState::default(),
+            record_out_path: None,
+            record_encoder: None,
+            capture_show_cursor: false,
             toolbar_drag_ctrl: ToolbarDragController::default(),
             cached_crop: None,
             last_click: None,
@@ -740,11 +777,33 @@ impl CaptureOverlay {
         }
     }
 
+    /// Return `true` when the Pre-Record Setup Popover is currently open.
+    pub fn is_record_popover_open(&self) -> bool {
+        !self.standalone && !self.live_mode && self.record_popover.open
+    }
+
+    /// Close the Pre-Record Setup Popover if open. Returns `true` if it was open.
+    pub fn close_record_popover(&mut self) -> bool {
+        if self.record_popover.open {
+            self.record_popover.open = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Build [`RecordOptions`] reflecting the current Pre-Record Setup Popover settings.
+    pub fn current_record_options(&self) -> RecordOptions {
+        self.record_popover
+            .to_options(self.record_out_path.clone(), self.record_encoder.clone())
+    }
+
     /// Select an annotation tool via keyboard shortcut; returns `true` if IME should be disabled.
     pub fn select_tool(&mut self, tool: AnnotationTool) -> bool {
         if !matches!(self.phase, OverlayPhase::Selected { .. }) {
             return false;
         }
+        self.record_popover.open = false;
         let was_font_open = self.editor.is_font_picker_open();
         let ended = self.editor.select_tool(tool, false);
         if let Some(idx) = self.selected_monitor_idx() {
@@ -977,13 +1036,80 @@ impl CaptureOverlay {
                 self.toolbar_drag_ctrl.clear_double_click_history();
                 match hit {
                     ToolbarHit::Action(ToolbarAction::LiveToggle) => {
+                        self.record_popover.open = false;
                         return OverlayPointerOutcome::ToggleLiveMode;
                     }
+                    ToolbarHit::Action(ToolbarAction::Record) => {
+                        if self.standalone || self.live_mode {
+                            return OverlayPointerOutcome::None;
+                        }
+                        let opening = !self.record_popover.open;
+                        self.record_popover.open = opening;
+                        let mut was_font_open = false;
+                        let mut ended_text = false;
+                        if opening {
+                            self.editor.color_picker_open = false;
+                            let _ = self.editor.cancel_eyedropper();
+                            was_font_open = self.editor.close_font_picker();
+                            ended_text = self.editor.commit_text_session();
+                        }
+                        self.update_hover_state(monitor_idx, pos);
+                        self.mark_dirty(monitor_idx);
+                        return if was_font_open {
+                            OverlayPointerOutcome::ImeRetarget
+                        } else if ended_text {
+                            OverlayPointerOutcome::ImeDisable
+                        } else {
+                            OverlayPointerOutcome::None
+                        };
+                    }
+                    ToolbarHit::RecordPopoverPanel => {
+                        return OverlayPointerOutcome::None;
+                    }
+                    ToolbarHit::RecordFormat(fmt) => {
+                        self.record_popover.select_format(fmt);
+                        self.update_hover_state(monitor_idx, pos);
+                        self.mark_dirty(monitor_idx);
+                        return OverlayPointerOutcome::None;
+                    }
+                    ToolbarHit::RecordFps(fps) => {
+                        self.record_popover.fps = fps;
+                        self.mark_dirty(monitor_idx);
+                        return OverlayPointerOutcome::None;
+                    }
+                    ToolbarHit::RecordSystemAudio => {
+                        if self.record_popover.format.supports_audio() {
+                            self.record_popover.system_audio = !self.record_popover.system_audio;
+                            self.mark_dirty(monitor_idx);
+                        }
+                        return OverlayPointerOutcome::None;
+                    }
+                    ToolbarHit::RecordMicAudio => {
+                        if self.record_popover.format.supports_audio() {
+                            self.record_popover.mic_audio = !self.record_popover.mic_audio;
+                            self.mark_dirty(monitor_idx);
+                        }
+                        return OverlayPointerOutcome::None;
+                    }
+                    ToolbarHit::RecordCursor => {
+                        self.record_popover.show_cursor = !self.record_popover.show_cursor;
+                        self.mark_dirty(monitor_idx);
+                        return OverlayPointerOutcome::None;
+                    }
+                    ToolbarHit::RecordStart => {
+                        self.record_popover.open = false;
+                        let _ = self.editor.close_font_picker();
+                        let _ = self.editor.commit_text_session();
+                        return OverlayPointerOutcome::StartRecording(
+                            self.current_record_options(),
+                        );
+                    }
                     ToolbarHit::Action(act) => {
+                        self.record_popover.open = false;
                         let _ = self.editor.close_font_picker();
                         let _ = self.editor.commit_text_session();
                         let action = match act {
-                            ToolbarAction::LiveToggle => unreachable!(),
+                            ToolbarAction::LiveToggle | ToolbarAction::Record => unreachable!(),
                             ToolbarAction::Pin => Action::OverlayPin,
                             ToolbarAction::Save => Action::OverlaySave,
                             ToolbarAction::Copy => Action::OverlayCopy,
@@ -992,6 +1118,7 @@ impl CaptureOverlay {
                         return OverlayPointerOutcome::TriggerAction(action);
                     }
                     ToolbarHit::Slider(_) | ToolbarHit::PickerSv | ToolbarHit::PickerHue => {
+                        self.record_popover.open = false;
                         if self.editor.begin_toolbar_drag(&layout, hit, pos) {
                             self.update_hover_state(monitor_idx, pos);
                             self.mark_dirty(monitor_idx);
@@ -999,6 +1126,7 @@ impl CaptureOverlay {
                         return OverlayPointerOutcome::None;
                     }
                     other => {
+                        self.record_popover.open = false;
                         let out = self.editor.apply_toolbar_hit(other, text);
                         self.update_hover_state(monitor_idx, pos);
                         self.mark_dirty(monitor_idx);
@@ -1049,6 +1177,11 @@ impl CaptureOverlay {
                 } else {
                     let _ = self.editor.cancel_eyedropper();
                 }
+                self.update_hover_state(monitor_idx, pos);
+                self.mark_dirty(monitor_idx);
+                return OverlayPointerOutcome::None;
+            }
+            if self.close_record_popover() {
                 self.update_hover_state(monitor_idx, pos);
                 self.mark_dirty(monitor_idx);
                 return OverlayPointerOutcome::None;
@@ -1140,6 +1273,9 @@ impl CaptureOverlay {
                 && (pos.0 - px).hypot(pos.1 - py) <= DOUBLE_CLICK_MAX_DIST
             {
                 self.last_click = None;
+                if matches!(self.delivery, CaptureDelivery::Record(_)) {
+                    return OverlayPointerOutcome::StartRecording(self.current_record_options());
+                }
                 return OverlayPointerOutcome::TriggerAction(Action::OverlayCopy);
             }
             self.last_click = Some((now, monitor_idx, pos.0, pos.1));
@@ -1256,6 +1392,14 @@ impl CaptureOverlay {
                         rect,
                     };
                     self.cached_crop = None;
+                    if matches!(self.delivery, CaptureDelivery::Record(_)) {
+                        self.record_popover.open = true;
+                        self.editor.color_picker_open = false;
+                        let _ = self.editor.close_font_picker();
+                        self.update_hover_state(monitor_idx, pos);
+                        self.mark_all_dirty();
+                        return OverlayPointerOutcome::None;
+                    }
                     self.update_hover_state(monitor_idx, pos);
                     self.mark_all_dirty();
                     if self.delivery != CaptureDelivery::Interactive {
@@ -1290,6 +1434,10 @@ impl CaptureOverlay {
 
     pub fn on_right_press(&mut self) -> OverlayPointerOutcome {
         if self.live_mode {
+            return OverlayPointerOutcome::None;
+        }
+        if self.close_record_popover() {
+            self.mark_all_dirty();
             return OverlayPointerOutcome::None;
         }
         if self.editor.cancel_eyedropper() {
@@ -1395,6 +1543,11 @@ impl CaptureOverlay {
     pub(crate) fn toolbar_state(&self) -> ToolbarState {
         let mut state = self.editor.toolbar_state();
         state.live_mode = self.live_mode && !self.standalone;
+        state.record = if self.standalone {
+            RecordPopoverState::default()
+        } else {
+            self.record_popover
+        };
         state
     }
 

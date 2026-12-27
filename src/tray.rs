@@ -3,7 +3,7 @@
 use std::sync::mpsc as std_mpsc;
 use std::thread::{self, JoinHandle};
 
-use ksni::menu::StandardItem;
+use ksni::menu::{CheckmarkItem, StandardItem};
 use ksni::{Icon, MenuItem, ToolTip, Tray, TrayMethods};
 use tiny_skia::{FillRule, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
 use tokio::sync::mpsc as tokio_mpsc;
@@ -18,6 +18,15 @@ pub struct TraySnapshot {
     pub ghost_count: usize,
     pub pins_hidden: bool,
     pub history_count: usize,
+    pub recording: bool,
+    pub recording_paused: bool,
+    pub recording_elapsed_secs: u64,
+    pub capture_show_cursor: bool,
+}
+
+/// Format elapsed recording seconds as `MM:SS`.
+pub fn format_elapsed_mm_ss(total_secs: u64) -> String {
+    format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
 }
 
 enum TrayCommand {
@@ -51,6 +60,26 @@ impl Tray for SceneTray {
     }
 
     fn tool_tip(&self) -> ToolTip {
+        if self.snapshot.recording {
+            let mm_ss = format_elapsed_mm_ss(self.snapshot.recording_elapsed_secs);
+            let title = if self.snapshot.recording_paused {
+                format!("Scene — 录屏暂停 {mm_ss}")
+            } else {
+                format!("Scene — 录制中 {mm_ss}")
+            };
+            let description = if self.snapshot.recording_paused {
+                "录屏已暂停 · 右键托盘继续或停止".to_owned()
+            } else {
+                "正在录屏 · 右键托盘停止或暂停".to_owned()
+            };
+            return ToolTip {
+                icon_name: String::new(),
+                icon_pixmap: vec![self.icon.clone()],
+                title,
+                description,
+            };
+        }
+
         let description = match (
             self.snapshot.pin_count,
             self.snapshot.ghost_count,
@@ -90,7 +119,42 @@ impl Tray for SceneTray {
             Action::PinsHide
         };
 
-        let mut items: Vec<MenuItem<Self>> = vec![
+        let mut items: Vec<MenuItem<Self>> = Vec::new();
+
+        if self.snapshot.recording {
+            let mm_ss = format_elapsed_mm_ss(self.snapshot.recording_elapsed_secs);
+            items.push(
+                StandardItem {
+                    label: format!("停止录屏 ({mm_ss})"),
+                    activate: Box::new(|tray: &mut Self| tray.emit(Action::RecordStop)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                StandardItem {
+                    label: if self.snapshot.recording_paused {
+                        "继续录屏".into()
+                    } else {
+                        "暂停录屏".into()
+                    },
+                    activate: Box::new(|tray: &mut Self| tray.emit(Action::RecordPauseToggle)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                StandardItem {
+                    label: "取消录屏".into(),
+                    activate: Box::new(|tray: &mut Self| tray.emit(Action::RecordCancel)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(MenuItem::Separator);
+        }
+
+        items.extend([
             StandardItem {
                 label: "区域截图".into(),
                 activate: Box::new(|tray: &mut Self| tray.emit(Action::CaptureRegion)),
@@ -100,6 +164,20 @@ impl Tray for SceneTray {
             StandardItem {
                 label: "延时 3 秒截图".into(),
                 activate: Box::new(|tray: &mut Self| tray.emit(Action::CaptureDelay3s)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "区域录屏".into(),
+                enabled: !self.snapshot.recording,
+                activate: Box::new(|tray: &mut Self| tray.emit(Action::RecordRegion)),
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: "截图包含鼠标光标".into(),
+                checked: self.snapshot.capture_show_cursor,
+                activate: Box::new(|tray: &mut Self| tray.emit(Action::CaptureCursorToggle)),
                 ..Default::default()
             }
             .into(),
@@ -124,7 +202,7 @@ impl Tray for SceneTray {
                 ..Default::default()
             }
             .into(),
-        ];
+        ]);
 
         if self.snapshot.ghost_count > 0 {
             items.push(
@@ -544,5 +622,62 @@ mod tests {
             cg > cr && cr > cb && cb < 100,
             "center stamen should be fluorescent lime, got ARGB=[{ca}, {cr}, {cg}, {cb}]"
         );
+    }
+
+    #[test]
+    fn tray_menu_and_tooltip_reflect_recording_and_cursor_state() {
+        assert_eq!(format_elapsed_mm_ss(0), "00:00");
+        assert_eq!(format_elapsed_mm_ss(65), "01:05");
+        assert_eq!(format_elapsed_mm_ss(3661), "61:01");
+
+        let (tx, _rx) = calloop::channel::channel::<Action>();
+        let mut tray = SceneTray {
+            tx,
+            snapshot: TraySnapshot {
+                capture_show_cursor: true,
+                ..TraySnapshot::default()
+            },
+            icon: render_tray_icon(),
+        };
+
+        // Idle state: tooltip is "Scene", menu includes "区域录屏" and checked "截图包含鼠标光标".
+        assert_eq!(tray.tool_tip().title, "Scene");
+        let idle_menu = tray.menu();
+        assert!(idle_menu.iter().any(|item| matches!(
+            item,
+            MenuItem::Standard(StandardItem { label, enabled: true, .. }) if label == "区域录屏"
+        )));
+        assert!(idle_menu.iter().any(|item| matches!(
+            item,
+            MenuItem::Checkmark(CheckmarkItem { label, checked: true, .. }) if label == "截图包含鼠标光标"
+        )));
+
+        // Active recording state: top items show stop/pause/cancel & tooltip shows elapsed time.
+        tray.snapshot.recording = true;
+        tray.snapshot.recording_paused = false;
+        tray.snapshot.recording_elapsed_secs = 83;
+        assert_eq!(tray.tool_tip().title, "Scene — 录制中 01:23");
+        let rec_menu = tray.menu();
+        assert!(matches!(
+            &rec_menu[0],
+            MenuItem::Standard(StandardItem { label, .. }) if label == "停止录屏 (01:23)"
+        ));
+        assert!(matches!(
+            &rec_menu[1],
+            MenuItem::Standard(StandardItem { label, .. }) if label == "暂停录屏"
+        ));
+        assert!(matches!(
+            &rec_menu[2],
+            MenuItem::Standard(StandardItem { label, .. }) if label == "取消录屏"
+        ));
+
+        // Paused recording state swaps label to "继续录屏".
+        tray.snapshot.recording_paused = true;
+        assert_eq!(tray.tool_tip().title, "Scene — 录屏暂停 01:23");
+        let paused_menu = tray.menu();
+        assert!(matches!(
+            &paused_menu[1],
+            MenuItem::Standard(StandardItem { label, .. }) if label == "继续录屏"
+        ));
     }
 }

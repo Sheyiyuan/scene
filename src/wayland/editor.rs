@@ -22,8 +22,8 @@ use crate::{
 };
 
 use super::toolbar::{
-    ColorChannel, FONT_VISIBLE_ROWS, FontPickerEntry, SliderKind, ToolbarDrag, ToolbarHit,
-    ToolbarLayout, ToolbarState, hsv_to_rgb, rgb_to_hsv,
+    ColorChannel, FONT_VISIBLE_ROWS, FontPickerEntry, RecordPopoverState, SliderKind, ToolbarDrag,
+    ToolbarHit, ToolbarLayout, ToolbarState, hsv_to_rgb, rgb_to_hsv,
 };
 
 const DOUBLE_CLICK_MAX_MS: u64 = 320;
@@ -691,6 +691,7 @@ impl CanvasEditor {
             eyedropper_active: self.eyedropper_active,
             picker_hsv: self.picker_hsv,
             live_mode: false,
+            record: RecordPopoverState::default(),
         }
     }
 
@@ -1206,7 +1207,15 @@ impl CanvasEditor {
                     ..ToolbarHitOutcome::default()
                 }
             }
-            ToolbarHit::DragHandle | ToolbarHit::Action(_) => ToolbarHitOutcome::default(),
+            ToolbarHit::DragHandle
+            | ToolbarHit::Action(_)
+            | ToolbarHit::RecordPopoverPanel
+            | ToolbarHit::RecordFormat(_)
+            | ToolbarHit::RecordFps(_)
+            | ToolbarHit::RecordSystemAudio
+            | ToolbarHit::RecordMicAudio
+            | ToolbarHit::RecordCursor
+            | ToolbarHit::RecordStart => ToolbarHitOutcome::default(),
         }
     }
 

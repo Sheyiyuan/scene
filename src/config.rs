@@ -21,6 +21,78 @@ pub enum ConfigError {
 #[serde(default)]
 pub struct AppConfig {
     pub font: FontConfig,
+    pub capture: CaptureConfig,
+    pub record: RecordConfig,
+}
+
+/// Static screenshot capture preferences.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CaptureConfig {
+    /// Whether static screenshots include the system mouse cursor (default `false`).
+    pub show_cursor: bool,
+}
+
+/// Screen recording preferences.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordConfig {
+    /// Output format (`"mp4"`, `"gif"`, `"webp"`, `"webm"`).
+    pub format: Option<String>,
+    /// Target frame rate (default `60`, clamped to `5..=120`).
+    pub fps: Option<u32>,
+    /// Audio capture mode (`"none"`, `"system"`, `"mic"`, `"both"`).
+    pub audio: Option<String>,
+    /// Whether recordings include the system mouse cursor (default `true`).
+    pub show_cursor: Option<bool>,
+    /// Custom directory where recordings are saved.
+    pub save_dir: Option<String>,
+    /// Preferred H.264 encoder (`"auto"`, `"h264_nvenc"`, `"libx264"`).
+    pub encoder: Option<String>,
+}
+
+impl RecordConfig {
+    /// Default recording frame rate when unspecified.
+    pub const DEFAULT_FPS: u32 = 60;
+    /// Minimum allowed recording frame rate.
+    pub const MIN_FPS: u32 = 5;
+    /// Maximum allowed recording frame rate.
+    pub const MAX_FPS: u32 = 120;
+
+    /// Configured output format string, normalizing empty or whitespace-only values to `None`.
+    pub fn format_str(&self) -> Option<&str> {
+        normalize_opt_str(self.format.as_deref())
+    }
+
+    /// Configured FPS clamped to `5..=120`, or `None` when unspecified.
+    pub fn clamped_fps(&self) -> Option<u32> {
+        self.fps.map(|f| f.clamp(Self::MIN_FPS, Self::MAX_FPS))
+    }
+
+    /// Effective FPS clamped to `5..=120`, defaulting to `60`.
+    pub fn fps_or_default(&self) -> u32 {
+        self.clamped_fps().unwrap_or(Self::DEFAULT_FPS)
+    }
+
+    /// Configured audio mode string, normalizing empty or whitespace-only values to `None`.
+    pub fn audio_str(&self) -> Option<&str> {
+        normalize_opt_str(self.audio.as_deref())
+    }
+
+    /// Whether recordings should include the system cursor (defaults to `true`).
+    pub fn show_cursor_or_default(&self) -> bool {
+        self.show_cursor.unwrap_or(true)
+    }
+
+    /// Configured recording save directory, normalizing empty or whitespace-only values to `None`.
+    pub fn save_dir_str(&self) -> Option<&str> {
+        normalize_opt_str(self.save_dir.as_deref())
+    }
+
+    /// Configured encoder hint, normalizing empty or whitespace-only values to `None`.
+    pub fn encoder_str(&self) -> Option<&str> {
+        normalize_opt_str(self.encoder.as_deref())
+    }
 }
 
 /// Font family overrides for UI chrome, monospace readouts, and text annotations.
@@ -215,5 +287,55 @@ mod tests {
         assert_eq!(loaded.font.annotation_family(), Some("Noto Serif"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parse_capture_and_record_config_from_toml() {
+        let cfg = AppConfig::from_toml_str(
+            r#"
+            [capture]
+            show_cursor = true
+
+            [record]
+            format = "  webm  "
+            fps = 30
+            audio = "both"
+            show_cursor = false
+            save_dir = "  ~/Videos/Captures  "
+            encoder = "h264_nvenc"
+            "#,
+        )
+        .unwrap();
+
+        assert!(cfg.capture.show_cursor);
+        assert_eq!(cfg.record.format_str(), Some("webm"));
+        assert_eq!(cfg.record.clamped_fps(), Some(30));
+        assert_eq!(cfg.record.fps_or_default(), 30);
+        assert_eq!(cfg.record.audio_str(), Some("both"));
+        assert!(!cfg.record.show_cursor_or_default());
+        assert_eq!(cfg.record.save_dir_str(), Some("~/Videos/Captures"));
+        assert_eq!(cfg.record.encoder_str(), Some("h264_nvenc"));
+    }
+
+    #[test]
+    fn record_and_capture_defaults_and_fps_clamping() {
+        let def = AppConfig::from_toml_str("").unwrap();
+        assert!(!def.capture.show_cursor);
+        assert_eq!(def.record.format_str(), None);
+        assert_eq!(def.record.clamped_fps(), None);
+        assert_eq!(def.record.fps_or_default(), 60);
+        assert_eq!(def.record.audio_str(), None);
+        assert!(def.record.show_cursor_or_default());
+        assert_eq!(def.record.save_dir_str(), None);
+        assert_eq!(def.record.encoder_str(), None);
+
+        let low = AppConfig::from_toml_str("[record]\nfps = 1\nformat = \"  \"\n").unwrap();
+        assert_eq!(low.record.clamped_fps(), Some(5));
+        assert_eq!(low.record.fps_or_default(), 5);
+        assert_eq!(low.record.format_str(), None);
+
+        let high = AppConfig::from_toml_str("[record]\nfps = 500\n").unwrap();
+        assert_eq!(high.record.clamped_fps(), Some(120));
+        assert_eq!(high.record.fps_or_default(), 120);
     }
 }

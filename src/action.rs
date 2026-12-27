@@ -29,6 +29,12 @@ pub enum Action {
     CaptureWindow,
     CaptureScreen,
     CaptureDelay3s,
+    CaptureCursorToggle,
+    RecordRegion,
+    RecordScreen,
+    RecordStop,
+    RecordPauseToggle,
+    RecordCancel,
     PinClipboard,
     PinReopenLast,
     PinsToggle,
@@ -89,6 +95,12 @@ const ALL_ACTIONS: &[Action] = &[
     Action::CaptureWindow,
     Action::CaptureScreen,
     Action::CaptureDelay3s,
+    Action::CaptureCursorToggle,
+    Action::RecordRegion,
+    Action::RecordScreen,
+    Action::RecordStop,
+    Action::RecordPauseToggle,
+    Action::RecordCancel,
     Action::PinClipboard,
     Action::PinReopenLast,
     Action::PinsToggle,
@@ -144,6 +156,12 @@ impl Action {
             Self::CaptureWindow => "capture.window",
             Self::CaptureScreen => "capture.screen",
             Self::CaptureDelay3s => "capture.delay_3s",
+            Self::CaptureCursorToggle => "capture.cursor_toggle",
+            Self::RecordRegion => "record.region",
+            Self::RecordScreen => "record.screen",
+            Self::RecordStop => "record.stop",
+            Self::RecordPauseToggle => "record.pause_toggle",
+            Self::RecordCancel => "record.cancel",
             Self::PinClipboard => "pin.clipboard",
             Self::PinReopenLast => "pin.reopen_last",
             Self::PinsToggle => "pins.toggle",
@@ -205,6 +223,12 @@ impl Action {
             | Self::CaptureWindow
             | Self::CaptureScreen
             | Self::CaptureDelay3s
+            | Self::CaptureCursorToggle
+            | Self::RecordRegion
+            | Self::RecordScreen
+            | Self::RecordStop
+            | Self::RecordPauseToggle
+            | Self::RecordCancel
             | Self::PinClipboard
             | Self::PinReopenLast
             | Self::PinsToggle
@@ -263,6 +287,12 @@ impl Action {
             Self::CaptureWindow => "窗口截图",
             Self::CaptureScreen => "全屏截图",
             Self::CaptureDelay3s => "延时 3 秒截图",
+            Self::CaptureCursorToggle => "切换截图包含光标",
+            Self::RecordRegion => "区域录屏",
+            Self::RecordScreen => "全屏录屏",
+            Self::RecordStop => "停止录屏",
+            Self::RecordPauseToggle => "暂停/继续录屏",
+            Self::RecordCancel => "取消录屏",
             Self::PinClipboard => "剪贴板贴图",
             Self::PinReopenLast => "恢复上一张截图/贴图",
             Self::PinsToggle => "隐藏/显示全部贴图",
@@ -332,6 +362,7 @@ impl Action {
             Self::CaptureWindow => Some("Ctrl+F1"),
             Self::CaptureScreen => Some("Shift+F1"),
             Self::CaptureDelay3s => Some("Alt+F1"),
+            Self::RecordRegion => Some("Ctrl+Shift+R"),
             Self::PinClipboard => Some("F3"),
             Self::PinReopenLast => Some("Ctrl+Alt+F3"),
             Self::PinsToggle => Some("Shift+F3"),
@@ -549,6 +580,7 @@ impl Keymap {
         bind(Action::CaptureWindow, &["Ctrl+F1"]);
         bind(Action::CaptureScreen, &["Shift+F1"]);
         bind(Action::CaptureDelay3s, &["Alt+F1"]);
+        bind(Action::RecordRegion, &["Ctrl+Shift+R"]);
         bind(Action::PinClipboard, &["F3"]);
         bind(Action::PinReopenLast, &["Ctrl+Alt+F3"]);
         bind(Action::PinsToggle, &["Shift+F3"]);

@@ -8,6 +8,7 @@ pub mod icons;
 pub mod image_io;
 pub mod ime;
 pub mod protocol;
+pub mod record;
 pub mod session;
 pub mod shortcuts;
 pub mod text;

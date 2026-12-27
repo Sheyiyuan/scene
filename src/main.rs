@@ -15,8 +15,9 @@ use scene::action::{Action, ActionScope, KeyStroke, Keymap};
 use scene::history::{HistoryKind, HistorySummary};
 use scene::protocol::{
     AnnotateSource, CaptureCommand, CaptureDelivery, CaptureMode, DaemonRequest, DaemonStatus,
-    PinSource, PinSummary, RpcClient, RpcError, base64_encode, default_socket_path,
+    PinSource, PinSummary, RecordCommand, RpcClient, RpcError, base64_encode, default_socket_path,
 };
+use scene::record::{AudioMode, RecordFormat};
 
 const AUTOSTART_TIMEOUT: Duration = Duration::from_millis(2500);
 const AUTOSTART_POLL: Duration = Duration::from_millis(50);
@@ -38,6 +39,8 @@ enum Commands {
     Daemon,
     /// Capture screen region, active window, or full display
     Capture(CaptureArgs),
+    /// Record screen region or full display to MP4, GIF, WebP, or WebM
+    Record(RecordArgs),
     /// Annotate an existing PNG file, stdin PNG (`-`), or history entry in a standalone window
     Annotate(AnnotateArgs),
     /// Pin an image, text card, or history item onto the desktop
@@ -111,6 +114,100 @@ struct CaptureArgs {
     /// Save captured result directly to a PNG file
     #[arg(long, value_name = "PATH", group = "delivery")]
     save: Option<PathBuf>,
+
+    /// Include system mouse cursor in screenshot
+    #[arg(long, conflicts_with = "no_cursor")]
+    cursor: bool,
+
+    /// Exclude system mouse cursor from screenshot
+    #[arg(long = "no-cursor", conflicts_with = "cursor")]
+    no_cursor: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliRecordFormat {
+    Mp4,
+    Gif,
+    Webp,
+    Webm,
+}
+
+impl From<CliRecordFormat> for RecordFormat {
+    fn from(value: CliRecordFormat) -> Self {
+        match value {
+            CliRecordFormat::Mp4 => Self::Mp4,
+            CliRecordFormat::Gif => Self::Gif,
+            CliRecordFormat::Webp => Self::Webp,
+            CliRecordFormat::Webm => Self::Webm,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliAudioMode {
+    None,
+    System,
+    Mic,
+    Both,
+}
+
+impl From<CliAudioMode> for AudioMode {
+    fn from(value: CliAudioMode) -> Self {
+        match value {
+            CliAudioMode::None => Self::None,
+            CliAudioMode::System => Self::System,
+            CliAudioMode::Mic => Self::Mic,
+            CliAudioMode::Both => Self::Both,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct RecordArgs {
+    #[command(subcommand)]
+    action: Option<RecordSubcommand>,
+
+    /// Select a screen region to record (default)
+    #[arg(long, group = "record_mode")]
+    region: bool,
+
+    /// Record the primary screen immediately
+    #[arg(long, group = "record_mode")]
+    screen: bool,
+
+    /// Output format: mp4, gif, webp, or webm
+    #[arg(long, value_enum)]
+    format: Option<CliRecordFormat>,
+
+    /// Target frame rate (5..=120)
+    #[arg(long, value_name = "FPS")]
+    fps: Option<u32>,
+
+    /// Audio capture mode: none, system, mic, or both
+    #[arg(long, value_enum)]
+    audio: Option<CliAudioMode>,
+
+    /// Include mouse cursor in recording
+    #[arg(long, conflicts_with = "no_cursor")]
+    cursor: bool,
+
+    /// Hide mouse cursor in recording
+    #[arg(long = "no-cursor", conflicts_with = "cursor")]
+    no_cursor: bool,
+
+    /// Explicit output file path
+    #[arg(short = 'o', long = "out", value_name = "FILE")]
+    out: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum RecordSubcommand {
+    /// Stop the active screen recording and finalize the output file
+    Stop,
+    /// Pause or resume the active screen recording
+    Pause,
+    /// Cancel the active screen recording and discard temporary files
+    Cancel,
 }
 
 #[derive(Debug, Args)]
@@ -242,10 +339,18 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 CaptureDelivery::Interactive
             };
+            let show_cursor = if args.cursor {
+                Some(true)
+            } else if args.no_cursor {
+                Some(false)
+            } else {
+                None
+            };
             let req = DaemonRequest::Capture(CaptureCommand {
                 mode: args.mode.into(),
                 delay_secs: args.delay,
                 delivery,
+                show_cursor,
             });
             let sock = default_socket_path();
             let val = send_with_autostart(&sock, &req)?;
@@ -255,6 +360,72 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("Saved screenshot to {path}");
             } else if let Some(pin_id) = val.get("pin_id").and_then(Value::as_u64) {
                 println!("Pinned screenshot #{pin_id}");
+            }
+        }
+        Commands::Record(args) => {
+            let sock = default_socket_path();
+            match args.action {
+                Some(RecordSubcommand::Stop) => {
+                    match RpcClient::send_request(&sock, &DaemonRequest::RecordStop) {
+                        Ok(_) => println!("Stopping screen recording..."),
+                        Err(RpcError::DaemonNotRunning(_)) => {
+                            println!("Scene daemon is not running.");
+                        }
+                        Err(err) => return Err(Box::new(err)),
+                    }
+                }
+                Some(RecordSubcommand::Pause) => {
+                    match RpcClient::send_request(&sock, &DaemonRequest::RecordPauseToggle) {
+                        Ok(val) => {
+                            if val.get("paused").and_then(Value::as_bool) == Some(true) {
+                                println!("Recording paused.");
+                            } else {
+                                println!("Recording resumed.");
+                            }
+                        }
+                        Err(RpcError::DaemonNotRunning(_)) => {
+                            println!("Scene daemon is not running.");
+                        }
+                        Err(err) => return Err(Box::new(err)),
+                    }
+                }
+                Some(RecordSubcommand::Cancel) => {
+                    match RpcClient::send_request(&sock, &DaemonRequest::RecordCancel) {
+                        Ok(_) => println!("Cancelled screen recording."),
+                        Err(RpcError::DaemonNotRunning(_)) => {
+                            println!("Scene daemon is not running.");
+                        }
+                        Err(err) => return Err(Box::new(err)),
+                    }
+                }
+                None => {
+                    let mode = if args.screen {
+                        CaptureMode::Screen
+                    } else {
+                        let _ = args.region;
+                        CaptureMode::Region
+                    };
+                    let show_cursor = if args.cursor {
+                        Some(true)
+                    } else if args.no_cursor {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    let out = args.out.as_deref().map(resolve_cli_path).transpose()?;
+                    let cmd = RecordCommand {
+                        mode,
+                        format: args.format.map(Into::into),
+                        fps: args.fps,
+                        audio: args.audio.map(Into::into),
+                        show_cursor,
+                        out,
+                    };
+                    let val = send_with_autostart(&sock, &DaemonRequest::RecordStart(cmd))?;
+                    if let Some(path) = val.get("path").and_then(Value::as_str) {
+                        println!("Recording to {path}");
+                    }
+                }
             }
         }
         Commands::Annotate(args) => {
@@ -498,13 +669,17 @@ fn print_status(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 let status: DaemonStatus = serde_json::from_value(val)?;
                 println!(
-                    "running: true (pid {})\npins: {} (ghost: {}, hidden: {})\nhistory: {}\noverlay_active: {}",
+                    "running: true (pid {})\npins: {} (ghost: {}, hidden: {})\nhistory: {}\noverlay_active: {}\nrecording: {} (paused: {}, elapsed: {}s)\ncapture_show_cursor: {}",
                     status.pid,
                     status.pin_count,
                     status.ghost_count,
                     status.hidden,
                     status.history_count,
-                    status.overlay_active
+                    status.overlay_active,
+                    status.recording,
+                    status.recording_paused,
+                    status.recording_elapsed_secs,
+                    status.capture_show_cursor,
                 );
             }
             Ok(())
@@ -518,6 +693,10 @@ fn print_status(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
                 hidden: false,
                 overlay_active: false,
                 history_count: 0,
+                recording: false,
+                recording_paused: false,
+                recording_elapsed_secs: 0,
+                capture_show_cursor: false,
             };
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&offline)?);
@@ -601,5 +780,104 @@ mod tests {
             }
             other => panic!("expected Trigger command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_parses_record_flags_subcommands_and_capture_cursor() {
+        // Default `scene record` -> region mode, no overrides.
+        let rec_def = Cli::try_parse_from(["scene", "record"]).unwrap();
+        match rec_def.command {
+            Commands::Record(a) => {
+                assert!(a.action.is_none());
+                assert!(!a.screen);
+                assert!(a.format.is_none());
+                assert!(a.fps.is_none());
+                assert!(a.audio.is_none());
+                assert!(!a.cursor && !a.no_cursor);
+                assert!(a.out.is_none());
+            }
+            other => panic!("expected Record, got {other:?}"),
+        }
+
+        // Full flags.
+        let rec_full = Cli::try_parse_from([
+            "scene",
+            "record",
+            "--screen",
+            "--format",
+            "gif",
+            "--fps",
+            "24",
+            "--audio",
+            "both",
+            "--no-cursor",
+            "-o",
+            "/tmp/clip.gif",
+        ])
+        .unwrap();
+        match rec_full.command {
+            Commands::Record(a) => {
+                assert!(a.action.is_none());
+                assert!(a.screen);
+                assert!(matches!(a.format, Some(CliRecordFormat::Gif)));
+                assert_eq!(a.fps, Some(24));
+                assert!(matches!(a.audio, Some(CliAudioMode::Both)));
+                assert!(a.no_cursor && !a.cursor);
+                assert_eq!(a.out, Some(PathBuf::from("/tmp/clip.gif")));
+            }
+            other => panic!("expected Record, got {other:?}"),
+        }
+
+        // Control subcommands: stop, pause, cancel.
+        assert!(matches!(
+            Cli::try_parse_from(["scene", "record", "stop"])
+                .unwrap()
+                .command,
+            Commands::Record(RecordArgs {
+                action: Some(RecordSubcommand::Stop),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["scene", "record", "pause"])
+                .unwrap()
+                .command,
+            Commands::Record(RecordArgs {
+                action: Some(RecordSubcommand::Pause),
+                ..
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["scene", "record", "cancel"])
+                .unwrap()
+                .command,
+            Commands::Record(RecordArgs {
+                action: Some(RecordSubcommand::Cancel),
+                ..
+            })
+        ));
+
+        // Capture --cursor / --no-cursor (mutually exclusive).
+        let cap_on = Cli::try_parse_from(["scene", "capture", "--cursor"]).unwrap();
+        assert!(matches!(
+            cap_on.command,
+            Commands::Capture(CaptureArgs {
+                cursor: true,
+                no_cursor: false,
+                ..
+            })
+        ));
+        let cap_off = Cli::try_parse_from(["scene", "capture", "--no-cursor"]).unwrap();
+        assert!(matches!(
+            cap_off.command,
+            Commands::Capture(CaptureArgs {
+                cursor: false,
+                no_cursor: true,
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["scene", "capture", "--cursor", "--no-cursor"]).is_err());
+        assert!(Cli::try_parse_from(["scene", "record", "--cursor", "--no-cursor"]).is_err());
+        assert!(Cli::try_parse_from(["scene", "record", "--region", "--screen"]).is_err());
     }
 }

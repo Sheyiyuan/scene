@@ -92,6 +92,12 @@ pub enum IconKind {
     GripVertical,
     Play,
     Pause,
+    StopRecord,
+    VolumeOn,
+    VolumeOff,
+    MicOn,
+    MicOff,
+    CursorToggle,
 }
 
 impl IconKind {
@@ -135,6 +141,12 @@ impl IconKind {
         Self::GripVertical,
         Self::Play,
         Self::Pause,
+        Self::StopRecord,
+        Self::VolumeOn,
+        Self::VolumeOff,
+        Self::MicOn,
+        Self::MicOff,
+        Self::CursorToggle,
     ];
 }
 

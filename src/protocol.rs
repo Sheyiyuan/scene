@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::action::Action;
+use crate::record::{AudioMode, RecordFormat, RecordOptions};
 
 const MAX_RPC_LINE_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -51,6 +52,7 @@ pub enum CaptureDelivery {
     Copy,
     Pin,
     Save(PathBuf),
+    Record(RecordOptions),
 }
 
 /// Parameters for the `"capture"` RPC command.
@@ -62,6 +64,25 @@ pub struct CaptureCommand {
     pub delay_secs: u64,
     #[serde(default)]
     pub delivery: CaptureDelivery,
+    #[serde(default)]
+    pub show_cursor: Option<bool>,
+}
+
+/// Parameters for the `"record.start"` RPC command.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RecordCommand {
+    #[serde(default)]
+    pub mode: CaptureMode,
+    #[serde(default)]
+    pub format: Option<RecordFormat>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub audio: Option<AudioMode>,
+    #[serde(default)]
+    pub show_cursor: Option<bool>,
+    #[serde(default)]
+    pub out: Option<PathBuf>,
 }
 
 /// Source content for creating a new floating pin window.
@@ -119,6 +140,14 @@ pub struct DaemonStatus {
     pub overlay_active: bool,
     #[serde(default)]
     pub history_count: usize,
+    #[serde(default)]
+    pub recording: bool,
+    #[serde(default)]
+    pub recording_paused: bool,
+    #[serde(default)]
+    pub recording_elapsed_secs: u64,
+    #[serde(default)]
+    pub capture_show_cursor: bool,
 }
 
 /// Parsed daemon RPC request delivered to the main calloop event loop.
@@ -128,6 +157,10 @@ pub enum DaemonRequest {
     Trigger(Action),
     ListActions,
     Capture(CaptureCommand),
+    RecordStart(RecordCommand),
+    RecordStop,
+    RecordPauseToggle,
+    RecordCancel,
     Pin(PinSource),
     Annotate {
         source: AnnotateSource,
@@ -152,6 +185,13 @@ impl DaemonRequest {
             Self::Trigger(action) => ("trigger", json!({ "action": action.id() })),
             Self::ListActions => ("list_actions", Value::Null),
             Self::Capture(cmd) => ("capture", serde_json::to_value(cmd).unwrap_or(Value::Null)),
+            Self::RecordStart(cmd) => (
+                "record.start",
+                serde_json::to_value(cmd).unwrap_or(Value::Null),
+            ),
+            Self::RecordStop => ("record.stop", Value::Null),
+            Self::RecordPauseToggle => ("record.pause_toggle", Value::Null),
+            Self::RecordCancel => ("record.cancel", Value::Null),
             Self::Pin(src) => ("pin", serde_json::to_value(src).unwrap_or(Value::Null)),
             Self::Annotate { source, delivery } => (
                 "annotate",
@@ -185,6 +225,9 @@ impl DaemonRequest {
             "pins.toggle" => Ok(Self::PinsToggle),
             "pins.clear" => Ok(Self::PinsClear),
             "pins.unghost" => Ok(Self::PinsUnghost),
+            "record.stop" => Ok(Self::RecordStop),
+            "record.pause_toggle" => Ok(Self::RecordPauseToggle),
+            "record.cancel" => Ok(Self::RecordCancel),
             "reauth" => Ok(Self::Reauth),
             "quit" => Ok(Self::Quit),
             "trigger" => {
@@ -222,6 +265,15 @@ impl DaemonRequest {
                         .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid capture params: {e}")))?
                 };
                 Ok(Self::Capture(cmd))
+            }
+            "record.start" => {
+                let cmd = if params.is_null() {
+                    RecordCommand::default()
+                } else {
+                    serde_json::from_value(params)
+                        .map_err(|e| (ERR_INVALID_PARAMS, format!("invalid record params: {e}")))?
+                };
+                Ok(Self::RecordStart(cmd))
             }
             "pin" => {
                 let src = if params.is_null() {
@@ -798,6 +850,10 @@ mod tests {
                                 hidden: false,
                                 overlay_active: false,
                                 history_count: 3,
+                                recording: false,
+                                recording_paused: false,
+                                recording_elapsed_secs: 0,
+                                capture_show_cursor: false,
                             }),
                             DaemonRequest::Trigger(action) => {
                                 RpcResult::ok(json!({ "triggered": action.id() }))
@@ -835,6 +891,7 @@ mod tests {
             mode: CaptureMode::Window,
             delay_secs: 3,
             delivery: CaptureDelivery::Save(PathBuf::from("/tmp/out.png")),
+            show_cursor: Some(true),
         };
         let cap_val = RpcClient::send_request(&sock, &DaemonRequest::Capture(cmd.clone())).unwrap();
         let cap_back: CaptureCommand = serde_json::from_value(cap_val).unwrap();
@@ -911,5 +968,76 @@ mod tests {
         let (m4, p4) = reauth.to_method_params();
         assert_eq!(m4, "reauth");
         assert_eq!(DaemonRequest::from_method_params(m4, p4).unwrap(), reauth);
+    }
+
+    #[test]
+    fn record_and_cursor_protocol_roundtrip() {
+        let start = DaemonRequest::RecordStart(RecordCommand {
+            mode: CaptureMode::Screen,
+            format: Some(RecordFormat::Webm),
+            fps: Some(30),
+            audio: Some(AudioMode::Both),
+            show_cursor: Some(false),
+            out: Some(PathBuf::from("/tmp/demo.webm")),
+        });
+        let (m, p) = start.to_method_params();
+        assert_eq!(m, "record.start");
+        assert_eq!(DaemonRequest::from_method_params(m, p).unwrap(), start);
+
+        // Null params decode cleanly to default RecordCommand.
+        assert_eq!(
+            DaemonRequest::from_method_params("record.start", Value::Null).unwrap(),
+            DaemonRequest::RecordStart(RecordCommand::default())
+        );
+
+        for (req, expected_method) in [
+            (DaemonRequest::RecordStop, "record.stop"),
+            (DaemonRequest::RecordPauseToggle, "record.pause_toggle"),
+            (DaemonRequest::RecordCancel, "record.cancel"),
+        ] {
+            let (method, params) = req.to_method_params();
+            assert_eq!(method, expected_method);
+            assert_eq!(
+                DaemonRequest::from_method_params(method, params).unwrap(),
+                req
+            );
+        }
+
+        // Legacy CaptureCommand without `show_cursor` deserializes cleanly to `None`.
+        let legacy_json = json!({
+            "mode": "region",
+            "delay_secs": 0,
+            "delivery": "interactive"
+        });
+        let decoded = DaemonRequest::from_method_params("capture", legacy_json).unwrap();
+        assert_eq!(
+            decoded,
+            DaemonRequest::Capture(CaptureCommand {
+                mode: CaptureMode::Region,
+                delay_secs: 0,
+                delivery: CaptureDelivery::Interactive,
+                show_cursor: None,
+            })
+        );
+
+        // CaptureCommand with explicit `show_cursor: Some(true)` and Record delivery roundtrips.
+        let with_cursor = DaemonRequest::Capture(CaptureCommand {
+            mode: CaptureMode::Region,
+            delay_secs: 0,
+            delivery: CaptureDelivery::Record(RecordOptions {
+                format: RecordFormat::Gif,
+                fps: 15,
+                audio: AudioMode::None,
+                show_cursor: true,
+                out_path: Some(PathBuf::from("/tmp/clip.gif")),
+                encoder: None,
+            }),
+            show_cursor: Some(true),
+        });
+        let (cm, cp) = with_cursor.to_method_params();
+        assert_eq!(
+            DaemonRequest::from_method_params(cm, cp).unwrap(),
+            with_cursor
+        );
     }
 }

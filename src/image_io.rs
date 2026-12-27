@@ -74,31 +74,8 @@ impl RgbaImage {
     /// Crop this physical-resolution image using a logical rectangle relative to
     /// `(logical_w, logical_h)`, preserving exact physical/logical scaling ratios.
     pub fn crop_logical(&self, logical_w: u32, logical_h: u32, crop: RectI) -> Option<Self> {
-        if self.width == 0
-            || self.height == 0
-            || logical_w == 0
-            || logical_h == 0
-            || crop.is_empty()
-        {
-            return None;
-        }
-
-        let bounds = RectI::new(0, 0, logical_w, logical_h);
-        let clipped = crop.intersection(bounds)?;
-
-        let map_axis =
-            |offset: u32, span: u32, logical: u32, physical: u32| -> Option<(u32, u32)> {
-                let max_idx = physical.saturating_sub(1) as u64;
-                let start =
-                    ((offset as u64 * physical as u64) / logical as u64).min(max_idx) as u32;
-                let end = ((offset as u64 + span as u64) * physical as u64)
-                    .div_ceil(logical as u64)
-                    .clamp(start as u64 + 1, physical as u64) as u32;
-                (start < end && end <= physical).then_some((start, end))
-            };
-
-        let (x0, x1) = map_axis(clipped.x as u32, clipped.w, logical_w, self.width)?;
-        let (y0, y1) = map_axis(clipped.y as u32, clipped.h, logical_h, self.height)?;
+        let (x0, y0, x1, y1) =
+            logical_rect_to_physical_bounds(self.width, self.height, logical_w, logical_h, crop)?;
 
         let out_w = x1 - x0;
         let out_h = y1 - y0;
@@ -228,6 +205,36 @@ impl RgbaImage {
             pixels: out,
         }
     }
+}
+
+/// Map a logical rectangle relative to `(logical_w, logical_h)` onto physical pixel bounds
+/// `(x0, y0, x1, y1)` within `(physical_w, physical_h)`, preserving exact fractional/HiDPI scaling.
+pub fn logical_rect_to_physical_bounds(
+    physical_w: u32,
+    physical_h: u32,
+    logical_w: u32,
+    logical_h: u32,
+    crop: RectI,
+) -> Option<(u32, u32, u32, u32)> {
+    if physical_w == 0 || physical_h == 0 || logical_w == 0 || logical_h == 0 || crop.is_empty() {
+        return None;
+    }
+
+    let bounds = RectI::new(0, 0, logical_w, logical_h);
+    let clipped = crop.intersection(bounds)?;
+
+    let map_axis = |offset: u32, span: u32, logical: u32, physical: u32| -> Option<(u32, u32)> {
+        let max_idx = physical.saturating_sub(1) as u64;
+        let start = ((offset as u64 * physical as u64) / logical as u64).min(max_idx) as u32;
+        let end = ((offset as u64 + span as u64) * physical as u64)
+            .div_ceil(logical as u64)
+            .clamp(start as u64 + 1, physical as u64) as u32;
+        (start < end && end <= physical).then_some((start, end))
+    };
+
+    let (x0, x1) = map_axis(clipped.x as u32, clipped.w, logical_w, physical_w)?;
+    let (y0, y1) = map_axis(clipped.y as u32, clipped.h, logical_h, physical_h)?;
+    Some((x0, y0, x1, y1))
 }
 
 /// Default directory for silent screenshot saves: `$HOME/Pictures/Scene`.
@@ -395,7 +402,7 @@ unsafe extern "C" {
     fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
 }
 
-fn local_timestamp_compact() -> String {
+pub(crate) fn local_timestamp_parts() -> Option<(i32, i32, i32, i32, i32, i32)> {
     let mut now: i64 = 0;
     let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
     // SAFETY: `time` and `localtime_r` are thread-safe POSIX C library functions on Linux.
@@ -406,17 +413,28 @@ fn local_timestamp_compact() -> String {
     if ok {
         // SAFETY: `localtime_r` succeeded and initialized `tm`.
         let tm = unsafe { tm.assume_init() };
-        format!(
-            "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        Some((
             tm.tm_year + 1900,
             tm.tm_mon + 1,
             tm.tm_mday,
             tm.tm_hour,
             tm.tm_min,
-            tm.tm_sec
-        )
+            tm.tm_sec,
+        ))
     } else {
-        format!("{now}")
+        None
+    }
+}
+
+fn local_timestamp_compact() -> String {
+    if let Some((y, mo, d, h, mi, s)) = local_timestamp_parts() {
+        format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
+    } else {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("{secs}")
     }
 }
 

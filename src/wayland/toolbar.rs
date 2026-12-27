@@ -4,6 +4,8 @@
 //! Used uniformly by [`super::overlay::CaptureOverlay`] (screen capture & standalone `scene annotate`)
 //! and [`super::pin::PinToolbarSurface`] (in-place second-pass pin annotation).
 
+use std::path::PathBuf;
+
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 
@@ -12,11 +14,15 @@ use crate::{
     annotate::{
         AnnotationStyle, AnnotationTool, LOUPE_ZOOM_MAX, LOUPE_ZOOM_MIN, LoupeShape, PICKER_PRESETS,
     },
+    config::RecordConfig,
     geometry::RectI,
     ime::{CaretRectLogical, ComposedView},
+    record::{AudioMode, RecordFormat, RecordOptions},
     text::TextEngine,
     theme::{self, ACCENT_LIME, IconKind, ON_ACCENT, STATUS_RED, TEXT_PRIMARY, TEXT_SECONDARY},
 };
+
+use super::record_hud::{RECORD_CORAL, format_badge_label};
 
 /// Toolbar action-cluster layout variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +39,7 @@ pub enum ToolbarMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarAction {
     LiveToggle,
+    Record,
     Pin,
     Save,
     Copy,
@@ -82,7 +89,8 @@ pub struct FontPickerEntry {
     pub is_recent: bool,
 }
 
-/// Interactive hit-test result across main capsule, secondary attribute capsule, HSV picker, and font picker.
+/// Interactive hit-test result across main capsule, secondary attribute capsule, HSV picker,
+/// font picker, and pre-record setup popover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarHit {
     DragHandle,
@@ -104,6 +112,81 @@ pub enum ToolbarHit {
     PickerSv,
     PickerHue,
     PickerPreset(usize),
+    RecordPopoverPanel,
+    RecordFormat(RecordFormat),
+    RecordFps(u32),
+    RecordSystemAudio,
+    RecordMicAudio,
+    RecordCursor,
+    RecordStart,
+}
+
+/// Interactive state for the Pre-Record Setup Popover anchored to [`ToolbarAction::Record`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordPopoverState {
+    pub open: bool,
+    pub format: RecordFormat,
+    pub fps: u32,
+    pub system_audio: bool,
+    pub mic_audio: bool,
+    pub show_cursor: bool,
+}
+
+impl Default for RecordPopoverState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            format: RecordFormat::Mp4,
+            fps: RecordFormat::Mp4.default_fps(),
+            system_audio: false,
+            mic_audio: false,
+            show_cursor: true,
+        }
+    }
+}
+
+impl RecordPopoverState {
+    /// Seed popover defaults from [`RecordConfig`] (initially closed).
+    pub fn from_config(cfg: &RecordConfig) -> Self {
+        let opts = RecordOptions::from_config(cfg);
+        Self::from_options(&opts, false)
+    }
+
+    /// Seed popover state from an explicit [`RecordOptions`] payload.
+    pub fn from_options(opts: &RecordOptions, open: bool) -> Self {
+        Self {
+            open,
+            format: opts.format,
+            fps: opts.fps.clamp(RecordConfig::MIN_FPS, RecordConfig::MAX_FPS),
+            system_audio: opts.audio.has_system(),
+            mic_audio: opts.audio.has_mic(),
+            show_cursor: opts.show_cursor,
+        }
+    }
+
+    /// Switch recording format and auto-adjust FPS to the format's recommended default
+    /// (`GIF -> 15`, `WebP -> 24`, `MP4/WebM -> 60`).
+    pub fn select_format(&mut self, format: RecordFormat) {
+        self.format = format;
+        self.fps = format.default_fps();
+    }
+
+    /// Materialize [`RecordOptions`] from the current popover toggles.
+    pub fn to_options(&self, out_path: Option<PathBuf>, encoder: Option<String>) -> RecordOptions {
+        let audio = if self.format.supports_audio() {
+            AudioMode::from_flags(self.system_audio, self.mic_audio)
+        } else {
+            AudioMode::None
+        };
+        RecordOptions {
+            format: self.format,
+            fps: self.fps.clamp(RecordConfig::MIN_FPS, RecordConfig::MAX_FPS),
+            audio,
+            show_cursor: self.show_cursor,
+            out_path,
+            encoder,
+        }
+    }
 }
 
 /// Read-only snapshot of editor state driving toolbar layout, slider readouts, and popovers.
@@ -125,6 +208,7 @@ pub struct ToolbarState {
     pub eyedropper_active: bool,
     pub picker_hsv: (f32, f32, f32),
     pub live_mode: bool,
+    pub record: RecordPopoverState,
 }
 
 impl ToolbarState {
@@ -156,14 +240,20 @@ impl ToolbarState {
         self.effective_tool() == Some(AnnotationTool::Text)
     }
 
+    /// Whether the Pre-Record Setup Popover should currently be rendered.
+    pub fn show_record_popover(&self) -> bool {
+        !self.live_mode && self.record.open
+    }
+
     /// Whether the searchable font picker popover should currently be rendered.
     pub fn show_font_picker(&self) -> bool {
-        !self.live_mode && self.font_picker_open && self.has_font_control()
+        !self.live_mode && !self.record.open && self.font_picker_open && self.has_font_control()
     }
 
     /// Whether the collapsible HSV color picker popover should currently be rendered.
     pub fn show_color_picker(&self) -> bool {
         !self.live_mode
+            && !self.record.open
             && self.color_picker_open
             && self.has_color_control()
             && !self.show_font_picker()
@@ -376,6 +466,7 @@ const SEP_W: f32 = 9.0;
 const ACT_GAP: f32 = 5.0;
 
 const BTN_LIVE_W: f32 = 28.0;
+const BTN_RECORD_W: f32 = 28.0;
 const BTN_PIN_W: f32 = 58.0;
 const BTN_SAVE_W: f32 = 58.0;
 const BTN_COPY_W: f32 = 64.0;
@@ -416,6 +507,21 @@ const FONT_PICKER_PAD: f32 = 10.0;
 const FONT_SEARCH_H: f32 = 28.0;
 const FONT_LIST_TOP_OFF: f32 = 48.0;
 const FONT_ROW_H: f32 = 28.0;
+
+const RECORD_POPOVER_W: f32 = 256.0;
+const RECORD_POPOVER_H: f32 = 188.0;
+const RECORD_POPOVER_PAD: f32 = 12.0;
+
+/// Ordered format pills displayed in Row 1 of the Pre-Record Setup Popover.
+pub const RECORD_FORMATS: [RecordFormat; 4] = [
+    RecordFormat::Mp4,
+    RecordFormat::Gif,
+    RecordFormat::Webp,
+    RecordFormat::Webm,
+];
+
+/// Ordered frame-rate presets displayed in Row 2 of the Pre-Record Setup Popover.
+pub const RECORD_FPS_OPTIONS: [u32; 4] = [15, 24, 30, 60];
 
 /// Ordered list of the 11 tool buttons in the main capsule.
 pub const TOOLBAR_TOOLS: [(AnnotationTool, IconKind); 11] = [
@@ -717,14 +823,17 @@ impl AttrBlueprint {
     }
 }
 
-/// Computed logical geometry for main capsule, secondary attribute capsule, HSV picker, and font picker.
+/// Computed logical geometry for main capsule, secondary attribute capsule, HSV picker,
+/// font picker, and pre-record setup popover.
 #[derive(Debug, Clone)]
 pub struct ToolbarLayout {
     pub main_rect: (f32, f32, f32, f32),
     pub attr_rect: Option<(f32, f32, f32, f32)>,
     pub picker_rect: Option<(f32, f32, f32, f32)>,
     pub font_picker_rect: Option<(f32, f32, f32, f32)>,
+    pub record_popover_rect: Option<(f32, f32, f32, f32)>,
     live_mode: bool,
+    record_audio_supported: bool,
     main_seps: [f32; 2],
     attr_seps: Vec<f32>,
     sliders: Vec<SnapSlider>,
@@ -736,6 +845,14 @@ pub struct ToolbarLayout {
 }
 
 impl ToolbarLayout {
+    /// Horizontal offset of [`ToolbarAction::Record`] inside the main capsule in `Overlay` mode.
+    fn record_btn_offset_x() -> f32 {
+        let count = TOOLBAR_TOOLS.len() as f32;
+        let tools_w = count * TOOL_SIZE + (count - 1.0).max(0.0) * TOOL_GAP;
+        let undo_redo_w = 2.0 * TOOL_SIZE + TOOL_GAP;
+        MAIN_PAD + GRIP_W + GRIP_GAP + tools_w + SEP_W + undo_redo_w + SEP_W + BTN_LIVE_W + ACT_GAP
+    }
+
     /// Main capsule logical dimensions `(width, height)` for `mode`.
     pub fn main_size(mode: ToolbarMode) -> (f32, f32) {
         let count = TOOLBAR_TOOLS.len() as f32;
@@ -743,7 +860,13 @@ impl ToolbarLayout {
         let undo_redo_w = 2.0 * TOOL_SIZE + TOOL_GAP;
         let actions_w = match mode {
             ToolbarMode::Overlay => {
-                BTN_LIVE_W + BTN_PIN_W + BTN_SAVE_W + BTN_COPY_W + BTN_CANCEL_W + 4.0 * ACT_GAP
+                BTN_LIVE_W
+                    + BTN_RECORD_W
+                    + BTN_PIN_W
+                    + BTN_SAVE_W
+                    + BTN_COPY_W
+                    + BTN_CANCEL_W
+                    + 5.0 * ACT_GAP
             }
             ToolbarMode::Standalone => {
                 BTN_PIN_W + BTN_SAVE_W + BTN_COPY_W + BTN_CANCEL_W + 3.0 * ACT_GAP
@@ -961,12 +1084,32 @@ impl ToolbarLayout {
             None
         };
 
+        let record_popover_origin = if mode == ToolbarMode::Overlay && state.show_record_popover() {
+            let rec_center_x = main_x + Self::record_btn_offset_x() + BTN_RECORD_W * 0.5;
+            let px = (rec_center_x - RECORD_POPOVER_W * 0.5)
+                .clamp(margin, (bw - RECORD_POPOVER_W - margin).max(margin));
+            let bottom_most = attr_origin.map_or(main_y + mh, |(_, ay)| (ay + ah).max(main_y + mh));
+            let top_most = attr_origin.map_or(main_y, |(_, ay)| main_y.min(ay));
+            let below_y = bottom_most + ATTR_GAP_Y;
+            let py = if below_y + RECORD_POPOVER_H + margin <= bh {
+                below_y
+            } else if top_most - ATTR_GAP_Y - RECORD_POPOVER_H >= margin {
+                top_most - ATTR_GAP_Y - RECORD_POPOVER_H
+            } else {
+                (bh - RECORD_POPOVER_H - margin).max(margin)
+            };
+            Some((px, py))
+        } else {
+            None
+        };
+
         Self::build(
             main_x,
             main_y,
             attr_origin,
             picker_origin,
             font_picker_origin,
+            record_popover_origin,
             mode,
             state,
         )
@@ -1056,6 +1199,7 @@ impl ToolbarLayout {
             attr_origin,
             picker_origin,
             font_picker_origin,
+            None,
             mode,
             state,
         )
@@ -1068,6 +1212,7 @@ impl ToolbarLayout {
         attr_origin: Option<(f32, f32)>,
         picker_origin: Option<(f32, f32)>,
         font_picker_origin: Option<(f32, f32)>,
+        record_popover_origin: Option<(f32, f32)>,
         mode: ToolbarMode,
         state: &ToolbarState,
     ) -> Self {
@@ -1133,6 +1278,14 @@ impl ToolbarLayout {
                     h: TOOL_SIZE,
                 });
                 cx += BTN_LIVE_W + ACT_GAP;
+                items.push(HitItem {
+                    hit: ToolbarHit::Action(ToolbarAction::Record),
+                    x: cx,
+                    y: cy,
+                    w: BTN_RECORD_W,
+                    h: TOOL_SIZE,
+                });
+                cx += BTN_RECORD_W + ACT_GAP;
                 items.push(HitItem {
                     hit: ToolbarHit::Action(ToolbarAction::Pin),
                     x: cx,
@@ -1484,12 +1637,90 @@ impl ToolbarLayout {
             }
         }
 
+        let mut record_popover_rect = None;
+        if let Some((rx, ry)) = record_popover_origin {
+            record_popover_rect = Some((rx, ry, RECORD_POPOVER_W, RECORD_POPOVER_H));
+            items.push(HitItem {
+                hit: ToolbarHit::RecordPopoverPanel,
+                x: rx,
+                y: ry,
+                w: RECORD_POPOVER_W,
+                h: RECORD_POPOVER_H,
+            });
+
+            let inner_x = rx + RECORD_POPOVER_PAD;
+            let inner_w = RECORD_POPOVER_W - RECORD_POPOVER_PAD * 2.0; // 232.0
+            let label_w = 34.0_f32;
+            let seg_x0 = inner_x + label_w + 4.0;
+            let seg_total_w = inner_w - label_w - 4.0; // 194.0
+            let seg_gap = 4.0_f32;
+            let seg_w = (seg_total_w - seg_gap * 3.0) / 4.0; // 45.5
+
+            // Row 1: Format segmented pills (MP4, GIF, WebP, WebM).
+            let row1_y = ry + 14.0;
+            let seg_h = 26.0_f32;
+            for (i, &fmt) in RECORD_FORMATS.iter().enumerate() {
+                items.push(HitItem {
+                    hit: ToolbarHit::RecordFormat(fmt),
+                    x: seg_x0 + i as f32 * (seg_w + seg_gap),
+                    y: row1_y,
+                    w: seg_w,
+                    h: seg_h,
+                });
+            }
+
+            // Row 2: FPS pills (15, 24, 30, 60).
+            let row2_y = ry + 48.0;
+            for (i, &fps) in RECORD_FPS_OPTIONS.iter().enumerate() {
+                items.push(HitItem {
+                    hit: ToolbarHit::RecordFps(fps),
+                    x: seg_x0 + i as f32 * (seg_w + seg_gap),
+                    y: row2_y,
+                    w: seg_w,
+                    h: seg_h,
+                });
+            }
+
+            // Row 3: Option toggles (系统音, 麦克风, 光标).
+            let row3_y = ry + 86.0;
+            let opt_h = 34.0_f32;
+            let opt_gap = 6.0_f32;
+            let opt_w = (inner_w - opt_gap * 2.0) / 3.0;
+            for (i, hit) in [
+                ToolbarHit::RecordSystemAudio,
+                ToolbarHit::RecordMicAudio,
+                ToolbarHit::RecordCursor,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                items.push(HitItem {
+                    hit,
+                    x: inner_x + i as f32 * (opt_w + opt_gap),
+                    y: row3_y,
+                    w: opt_w,
+                    h: opt_h,
+                });
+            }
+
+            // Row 4: Primary CTA ("开始录制").
+            items.push(HitItem {
+                hit: ToolbarHit::RecordStart,
+                x: inner_x,
+                y: ry + 136.0,
+                w: inner_w,
+                h: 36.0,
+            });
+        }
+
         Self {
             main_rect: (main_x, main_y, mw, mh),
             attr_rect,
             picker_rect,
             font_picker_rect,
+            record_popover_rect,
             live_mode: state.live_mode,
+            record_audio_supported: state.record.format.supports_audio(),
             main_seps: [sep1, sep2],
             attr_seps,
             sliders,
@@ -1548,7 +1779,18 @@ impl ToolbarLayout {
             if self.live_mode
                 && matches!(
                     item.hit,
-                    ToolbarHit::Tool(_) | ToolbarHit::Undo | ToolbarHit::Redo
+                    ToolbarHit::Tool(_)
+                        | ToolbarHit::Undo
+                        | ToolbarHit::Redo
+                        | ToolbarHit::Action(ToolbarAction::Record)
+                )
+            {
+                continue;
+            }
+            if !self.record_audio_supported
+                && matches!(
+                    item.hit,
+                    ToolbarHit::RecordSystemAudio | ToolbarHit::RecordMicAudio
                 )
             {
                 continue;
@@ -1579,6 +1821,7 @@ impl ToolbarLayout {
             || self.attr_rect.is_some_and(in_rect)
             || self.picker_rect.is_some_and(in_rect)
             || self.font_picker_rect.is_some_and(in_rect)
+            || self.record_popover_rect.is_some_and(in_rect)
     }
 
     /// Draw a floating hover tooltip bubble for `hovered` clamped within `(bounds_w, bounds_h)`.
@@ -1758,6 +2001,63 @@ impl ToolbarLayout {
                         );
                     }
                 }
+                ToolbarHit::Action(ToolbarAction::Record) => {
+                    if state.live_mode {
+                        theme::draw_icon(
+                            pixmap,
+                            IconKind::Record,
+                            item.x + item.w * 0.5,
+                            item.y + item.h * 0.5,
+                            13.0,
+                            (232, 238, 246, 96),
+                            scale,
+                        );
+                    } else if state.record.open {
+                        let r = item.h * 0.5;
+                        if let Some(path) =
+                            theme::rounded_rect_path(item.x, item.y, item.w, item.h, r)
+                        {
+                            let mut fill = Paint {
+                                anti_alias: true,
+                                ..Paint::default()
+                            };
+                            fill.set_color_rgba8(
+                                RECORD_CORAL.0,
+                                RECORD_CORAL.1,
+                                RECORD_CORAL.2,
+                                if is_hovered { 255 } else { 232 },
+                            );
+                            pixmap.fill_path(&path, &fill, FillRule::Winding, xf, None);
+                        }
+                        theme::draw_icon(
+                            pixmap,
+                            IconKind::Record,
+                            item.x + item.w * 0.5,
+                            item.y + item.h * 0.5,
+                            13.0,
+                            (255, 255, 255, 255),
+                            scale,
+                        );
+                    } else {
+                        theme::draw_pill_button(
+                            pixmap, item.x, item.y, item.w, item.h, is_hovered, false, false, scale,
+                        );
+                        let fg = if is_hovered {
+                            RECORD_CORAL
+                        } else {
+                            TEXT_PRIMARY
+                        };
+                        theme::draw_icon(
+                            pixmap,
+                            IconKind::Record,
+                            item.x + item.w * 0.5,
+                            item.y + item.h * 0.5,
+                            13.0,
+                            fg,
+                            scale,
+                        );
+                    }
+                }
                 ToolbarHit::Action(act) => {
                     let primary = act == ToolbarAction::Copy
                         || (act == ToolbarAction::LiveToggle && state.live_mode);
@@ -1766,6 +2066,7 @@ impl ToolbarLayout {
                         pixmap, item.x, item.y, item.w, item.h, is_hovered, primary, danger, scale,
                     );
                     match act {
+                        ToolbarAction::Record => unreachable!(),
                         ToolbarAction::LiveToggle => {
                             let (icon, fg) = if state.live_mode {
                                 (IconKind::Pause, ON_ACCENT)
@@ -2003,7 +2304,14 @@ impl ToolbarLayout {
                 | ToolbarHit::FontPickerPanel
                 | ToolbarHit::FontSearchInput
                 | ToolbarHit::FontSearchClear
-                | ToolbarHit::FontListItem(_) => {}
+                | ToolbarHit::FontListItem(_)
+                | ToolbarHit::RecordPopoverPanel
+                | ToolbarHit::RecordFormat(_)
+                | ToolbarHit::RecordFps(_)
+                | ToolbarHit::RecordSystemAudio
+                | ToolbarHit::RecordMicAudio
+                | ToolbarHit::RecordCursor
+                | ToolbarHit::RecordStart => {}
             }
         }
 
@@ -2029,6 +2337,11 @@ impl ToolbarLayout {
             );
         }
 
+        // Draw Pre-Record Setup Popover on top when open.
+        if let Some(rr) = self.record_popover_rect {
+            draw_record_popover(pixmap, rr, state, hovered, &self.items, text, scale);
+        }
+
         // Draw searchable system font picker popover on top.
         if let (Some(fr), Some(sr), Some(lr)) = (
             self.font_picker_rect,
@@ -2051,7 +2364,7 @@ pub fn cursor_shape_for_toolbar_hit(hit: ToolbarHit, can_undo: bool, can_redo: b
         ToolbarHit::Redo if !can_redo => Shape::Default,
         ToolbarHit::PickerSv => Shape::Crosshair,
         ToolbarHit::FontSearchInput => Shape::Text,
-        ToolbarHit::FontPickerPanel => Shape::Default,
+        ToolbarHit::FontPickerPanel | ToolbarHit::RecordPopoverPanel => Shape::Default,
         _ => Shape::Pointer,
     }
 }
@@ -2102,6 +2415,10 @@ pub fn tooltip_for_hit(
                 let label = if live_mode { "定格" } else { "播放" };
                 Some((label.to_owned(), None))
             }
+            ToolbarAction::Record => Some((
+                "录屏".to_owned(),
+                keymap.display_shortcut(Action::RecordRegion),
+            )),
             ToolbarAction::Pin => Some((
                 "贴图".to_owned(),
                 keymap.display_shortcut(Action::OverlayPin),
@@ -2135,9 +2452,16 @@ pub fn tooltip_for_hit(
         ToolbarHit::Eyedropper => Some(("吸管".to_owned(), None)),
         ToolbarHit::FontButton => Some(("字体".to_owned(), None)),
         ToolbarHit::FontSearchClear => Some(("清空".to_owned(), None)),
-        ToolbarHit::FontPickerPanel | ToolbarHit::FontSearchInput | ToolbarHit::FontListItem(_) => {
-            None
-        }
+        ToolbarHit::FontPickerPanel
+        | ToolbarHit::FontSearchInput
+        | ToolbarHit::FontListItem(_)
+        | ToolbarHit::RecordPopoverPanel
+        | ToolbarHit::RecordFormat(_)
+        | ToolbarHit::RecordFps(_) => None,
+        ToolbarHit::RecordSystemAudio => Some(("系统音".to_owned(), None)),
+        ToolbarHit::RecordMicAudio => Some(("麦克风".to_owned(), None)),
+        ToolbarHit::RecordCursor => Some(("录制光标".to_owned(), None)),
+        ToolbarHit::RecordStart => Some(("开始录制".to_owned(), None)),
         ToolbarHit::Slider(kind) => {
             let label = match kind {
                 SliderKind::StrokeWidth => "粗细",
@@ -3529,6 +3853,258 @@ fn fill_checker_rect(pixmap: &mut Pixmap, rect: (f32, f32, f32, f32), corner_r: 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_record_popover(
+    pixmap: &mut Pixmap,
+    panel_rect: (f32, f32, f32, f32),
+    state: &ToolbarState,
+    hovered: Option<ToolbarHit>,
+    items: &[HitItem],
+    text: &mut TextEngine,
+    scale: f32,
+) {
+    let (rx, ry, rw, rh) = panel_rect;
+    let xf = Transform::from_scale(scale, scale);
+
+    // 1. SkyPath Apple Modern Dark floating popover card.
+    theme::draw_capsule(pixmap, rx, ry, rw, rh, 12.0, true, scale);
+
+    let inner_x = rx + RECORD_POPOVER_PAD;
+    let inner_w = rw - RECORD_POPOVER_PAD * 2.0;
+
+    // Row 1 & Row 2 section labels.
+    text.draw_label(
+        pixmap,
+        "格式",
+        inner_x,
+        ry + 19.0,
+        34.0,
+        11.5,
+        false,
+        TEXT_SECONDARY,
+        scale,
+    );
+    text.draw_label(
+        pixmap,
+        "帧率",
+        inner_x,
+        ry + 53.0,
+        34.0,
+        11.5,
+        false,
+        TEXT_SECONDARY,
+        scale,
+    );
+
+    // Subtle divider before Row 3 options.
+    let px = 1.0 / scale.max(0.5);
+    if let Some(div) = Rect::from_xywh(inner_x, ry + 79.0, inner_w, px.max(0.75)) {
+        let mut dp = Paint::default();
+        dp.set_color_rgba8(255, 255, 255, 22);
+        pixmap.fill_rect(div, &dp, xf, None);
+    }
+
+    let audio_supported = state.record.format.supports_audio();
+
+    for item in items {
+        let is_hov = hovered == Some(item.hit);
+        match item.hit {
+            ToolbarHit::RecordFormat(fmt) => {
+                let selected = state.record.format == fmt;
+                draw_compact_pill(
+                    pixmap, item.x, item.y, item.w, item.h, selected, is_hov, scale,
+                );
+                let fg = if selected { ON_ACCENT } else { TEXT_PRIMARY };
+                text.draw_label_centered(
+                    pixmap,
+                    format_badge_label(fmt),
+                    item.x,
+                    item.y,
+                    item.w,
+                    item.h,
+                    10.5,
+                    true,
+                    fg,
+                    scale,
+                );
+            }
+            ToolbarHit::RecordFps(fps) => {
+                let selected = state.record.fps == fps;
+                draw_compact_pill(
+                    pixmap, item.x, item.y, item.w, item.h, selected, is_hov, scale,
+                );
+                let fg = if selected { ON_ACCENT } else { TEXT_PRIMARY };
+                let label = format!("{fps}");
+                text.draw_label_centered(
+                    pixmap, &label, item.x, item.y, item.w, item.h, 10.5, true, fg, scale,
+                );
+            }
+            ToolbarHit::RecordSystemAudio => {
+                draw_record_option_pill(
+                    pixmap,
+                    item,
+                    if state.record.system_audio && audio_supported {
+                        IconKind::VolumeOn
+                    } else {
+                        IconKind::VolumeOff
+                    },
+                    "系统音",
+                    state.record.system_audio && audio_supported,
+                    is_hov,
+                    !audio_supported,
+                    text,
+                    scale,
+                );
+            }
+            ToolbarHit::RecordMicAudio => {
+                draw_record_option_pill(
+                    pixmap,
+                    item,
+                    if state.record.mic_audio && audio_supported {
+                        IconKind::MicOn
+                    } else {
+                        IconKind::MicOff
+                    },
+                    "麦克风",
+                    state.record.mic_audio && audio_supported,
+                    is_hov,
+                    !audio_supported,
+                    text,
+                    scale,
+                );
+            }
+            ToolbarHit::RecordCursor => {
+                draw_record_option_pill(
+                    pixmap,
+                    item,
+                    IconKind::CursorToggle,
+                    "光标",
+                    state.record.show_cursor,
+                    is_hov,
+                    false,
+                    text,
+                    scale,
+                );
+            }
+            ToolbarHit::RecordStart => {
+                theme::draw_pill_button(
+                    pixmap, item.x, item.y, item.w, item.h, is_hov, true, false, scale,
+                );
+                let icon_x = item.x + item.w * 0.5 - 32.0;
+                let center_y = item.y + item.h * 0.5;
+                theme::draw_icon(
+                    pixmap,
+                    IconKind::Record,
+                    icon_x,
+                    center_y,
+                    14.0,
+                    ON_ACCENT,
+                    scale,
+                );
+                text.draw_label_centered(
+                    pixmap,
+                    "开始录制",
+                    item.x + 14.0,
+                    item.y,
+                    item.w - 14.0,
+                    item.h,
+                    12.5,
+                    false,
+                    ON_ACCENT,
+                    scale,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_record_option_pill(
+    pixmap: &mut Pixmap,
+    item: &HitItem,
+    icon: IconKind,
+    label: &str,
+    active: bool,
+    hovered: bool,
+    disabled: bool,
+    text: &mut TextEngine,
+    scale: f32,
+) {
+    let xf = Transform::from_scale(scale, scale);
+    let r = 8.0_f32;
+    let (fill, border, fg) = if disabled {
+        (
+            (255, 255, 255, 10),
+            Some((255, 255, 255, 16)),
+            (248, 250, 252, 74),
+        )
+    } else if active {
+        (
+            (
+                ACCENT_LIME.0,
+                ACCENT_LIME.1,
+                ACCENT_LIME.2,
+                if hovered { 68 } else { 50 },
+            ),
+            Some((ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 178)),
+            ACCENT_LIME,
+        )
+    } else if hovered {
+        ((255, 255, 255, 34), Some((255, 255, 255, 52)), TEXT_PRIMARY)
+    } else {
+        (
+            (255, 255, 255, 16),
+            Some((255, 255, 255, 26)),
+            TEXT_SECONDARY,
+        )
+    };
+
+    if let Some(path) = theme::rounded_rect_path(item.x, item.y, item.w, item.h, r) {
+        let mut p = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        p.set_color_rgba8(fill.0, fill.1, fill.2, fill.3);
+        pixmap.fill_path(&path, &p, FillRule::Winding, xf, None);
+
+        if let Some(b_rgba) = border {
+            let mut bp = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            bp.set_color_rgba8(b_rgba.0, b_rgba.1, b_rgba.2, b_rgba.3);
+            let st = Stroke {
+                width: (1.0 / scale.max(0.5)).max(0.75),
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &bp, &st, xf, None);
+        }
+    }
+
+    theme::draw_icon(
+        pixmap,
+        icon,
+        item.x + 15.0,
+        item.y + item.h * 0.5,
+        13.0,
+        fg,
+        scale,
+    );
+    text.draw_label_centered(
+        pixmap,
+        label,
+        item.x + 22.0,
+        item.y,
+        item.w - 25.0,
+        item.h,
+        10.5,
+        false,
+        fg,
+        scale,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3561,6 +4137,7 @@ mod tests {
             eyedropper_active: false,
             picker_hsv: rgb_to_hsv(200, 245, 38),
             live_mode: false,
+            record: RecordPopoverState::default(),
         }
     }
 
@@ -3917,6 +4494,7 @@ mod tests {
             eyedropper_active: false,
             picker_hsv: rgb_to_hsv(0xF5, 0xB8, 0x2E),
             live_mode: false,
+            record: RecordPopoverState::default(),
         };
         assert_eq!(state.active_channel_rgba(), [0xF5, 0xB8, 0x2E, 128]);
 
@@ -4213,6 +4791,162 @@ mod tests {
         assert!(
             px.green() > 210 && px.red() > 170 && px.blue() < 80,
             "LiveToggle in live_mode must render Scene lime pill, got {px:?}"
+        );
+    }
+
+    #[test]
+    fn record_popover_layout_hit_test_format_fps_audio_disabling_and_exclusivity() {
+        let mut state = sample_state(Some(AnnotationTool::Text), true);
+        state.font_picker_open = true;
+        state.record.open = true;
+
+        // Mutual exclusivity: opening Record popover hides both HSV Color Picker and Font Picker.
+        assert!(state.show_record_popover());
+        assert!(!state.show_color_picker());
+        assert!(!state.show_font_picker());
+
+        // Overlay mode includes Record button & popover; Standalone & Pin omit Record button.
+        let layout = ToolbarLayout::compute_for_overlay(
+            RectI::new(200, 140, 640, 360),
+            1920,
+            1080,
+            ToolbarMode::Overlay,
+            &state,
+        );
+        assert!(
+            layout
+                .item_rect(ToolbarHit::Action(ToolbarAction::Record))
+                .is_some()
+        );
+        let panel = layout.record_popover_rect.expect("record popover rect");
+        assert!((panel.2 - RECORD_POPOVER_W).abs() < 0.1);
+        assert!((panel.3 - RECORD_POPOVER_H).abs() < 0.1);
+        assert!(layout.picker_rect.is_none());
+        assert!(layout.font_picker_rect.is_none());
+        assert!(layout.contains_any_capsule((panel.0 + 4.0) as f64, (panel.1 + 4.0) as f64));
+
+        // Standalone & Pin modes omit Record button and record popover.
+        for mode in [ToolbarMode::Standalone, ToolbarMode::Pin] {
+            let other = ToolbarLayout::compute_for_overlay(
+                RectI::new(200, 140, 640, 360),
+                1920,
+                1080,
+                mode,
+                &state,
+            );
+            assert!(
+                other
+                    .item_rect(ToolbarHit::Action(ToolbarAction::Record))
+                    .is_none()
+            );
+            assert!(other.record_popover_rect.is_none());
+        }
+
+        // MP4 supports audio: all format, fps, option, and Start buttons hit-test cleanly.
+        for hit in [
+            ToolbarHit::RecordFormat(RecordFormat::Mp4),
+            ToolbarHit::RecordFormat(RecordFormat::Gif),
+            ToolbarHit::RecordFormat(RecordFormat::Webp),
+            ToolbarHit::RecordFormat(RecordFormat::Webm),
+            ToolbarHit::RecordFps(15),
+            ToolbarHit::RecordFps(24),
+            ToolbarHit::RecordFps(30),
+            ToolbarHit::RecordFps(60),
+            ToolbarHit::RecordSystemAudio,
+            ToolbarHit::RecordMicAudio,
+            ToolbarHit::RecordCursor,
+            ToolbarHit::RecordStart,
+        ] {
+            let r = layout.item_rect(hit).unwrap();
+            assert_eq!(
+                layout.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
+                Some(hit)
+            );
+        }
+
+        // Format -> FPS auto-adjustment & GIF/WebP audio disabling.
+        state.record.system_audio = true;
+        state.record.mic_audio = true;
+        state.record.select_format(RecordFormat::Gif);
+        assert_eq!(state.record.fps, 15);
+        assert_eq!(state.record.to_options(None, None).audio, AudioMode::None);
+
+        let gif_layout = ToolbarLayout::compute_for_overlay(
+            RectI::new(200, 140, 640, 360),
+            1920,
+            1080,
+            ToolbarMode::Overlay,
+            &state,
+        );
+        // Audio toggles are non-interactive when GIF is selected (fall through to panel).
+        let sys_r = gif_layout.item_rect(ToolbarHit::RecordSystemAudio).unwrap();
+        assert_eq!(
+            gif_layout.hit_test(
+                (sys_r.0 + sys_r.2 * 0.5) as f64,
+                (sys_r.1 + sys_r.3 * 0.5) as f64
+            ),
+            Some(ToolbarHit::RecordPopoverPanel)
+        );
+        let mic_r = gif_layout.item_rect(ToolbarHit::RecordMicAudio).unwrap();
+        assert_eq!(
+            gif_layout.hit_test(
+                (mic_r.0 + mic_r.2 * 0.5) as f64,
+                (mic_r.1 + mic_r.3 * 0.5) as f64
+            ),
+            Some(ToolbarHit::RecordPopoverPanel)
+        );
+        // Cursor toggle & Start remain interactive in GIF mode.
+        let cur_r = gif_layout.item_rect(ToolbarHit::RecordCursor).unwrap();
+        assert_eq!(
+            gif_layout.hit_test(
+                (cur_r.0 + cur_r.2 * 0.5) as f64,
+                (cur_r.1 + cur_r.3 * 0.5) as f64
+            ),
+            Some(ToolbarHit::RecordCursor)
+        );
+
+        state.record.select_format(RecordFormat::Webp);
+        assert_eq!(state.record.fps, 24);
+        assert_eq!(state.record.to_options(None, None).audio, AudioMode::None);
+
+        state.record.select_format(RecordFormat::Webm);
+        assert_eq!(state.record.fps, 60);
+        assert_eq!(state.record.to_options(None, None).audio, AudioMode::Both);
+
+        // Concise tooltips have zero parentheses.
+        let km = Keymap::default_map();
+        for hit in [
+            ToolbarHit::Action(ToolbarAction::Record),
+            ToolbarHit::RecordSystemAudio,
+            ToolbarHit::RecordMicAudio,
+            ToolbarHit::RecordCursor,
+            ToolbarHit::RecordStart,
+        ] {
+            let (label, _) = tooltip_for_hit(hit, ToolbarMode::Overlay, false, &km).unwrap();
+            assert!(!label.is_empty());
+            assert!(!label.contains('(') && !label.contains(')') && !label.contains('（'));
+        }
+
+        // Render popover cleanly into a pixmap.
+        let mut pix = Pixmap::new(1920, 1080).unwrap();
+        let mut text = TextEngine::new();
+        layout.draw(
+            &mut pix,
+            &state,
+            Some(ToolbarHit::RecordStart),
+            &mut text,
+            1.0,
+        );
+        let start_r = layout.item_rect(ToolbarHit::RecordStart).unwrap();
+        let px = pix
+            .pixel(
+                (start_r.0 + 12.0).round() as u32,
+                (start_r.1 + start_r.3 * 0.5).round() as u32,
+            )
+            .unwrap();
+        assert!(
+            px.green() > 210 && px.red() > 170 && px.blue() < 80,
+            "RecordStart CTA must render Scene lime fill, got {px:?}"
         );
     }
 }

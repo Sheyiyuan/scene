@@ -4,11 +4,13 @@
 pub mod editor;
 pub mod overlay;
 pub mod pin;
+pub mod record_hud;
 pub mod toolbar;
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use calloop::{
@@ -83,17 +85,18 @@ use crate::{
     action::{Action, ActionScope, KeyStroke, Keymap},
     annotate::{self, AnnotationDoc, AnnotationStyle, AnnotationTool, PersistedStyle},
     clipboard::{self, ClipboardContent, WaylandClipboard},
-    config::AppConfig,
+    config::{AppConfig, RecordConfig},
     geometry::{LayerDragTarget, MonitorRect, RectI, resolve_layer_drag},
     history::{HistoryKind, HistoryStore},
     image_io::{self, RgbaImage},
     ime::{CaretRectLogical, TextInputState},
     protocol::{
         self, AnnotateSource, CaptureCommand, CaptureDelivery, CaptureMode, DaemonRequest,
-        DaemonStatus, ERR_INTERNAL_ERROR, IncomingRpc, PinSource, PinSummary, RpcResult,
-        base64_decode,
+        DaemonStatus, ERR_INTERNAL_ERROR, IncomingRpc, PinSource, PinSummary, RecordCommand,
+        RpcResult, base64_decode,
     },
-    session::{CaptureSession, detect_combined_workspace},
+    record::{self, RecordCompletion, RecordError, RecordOptions, RecorderHandle},
+    session::{CaptureSession, captures_cover_monitors, detect_combined_workspace},
     shortcuts,
     text::TextEngine,
     tray::{TrayHandle, TraySnapshot},
@@ -103,6 +106,7 @@ use self::{
     editor::{EditorPointerEvent, FontKeyOutcome, TextKeyOutcome},
     overlay::{CaptureOverlay, OverlayMonitor, OverlayPointerOutcome},
     pin::{ContextMenu, PIN_SHADOW_PAD, PinToolbarSurface, PinWindow, scroll_steps},
+    record_hud::{RecordHud, RecordHudAction},
     toolbar::{ToolbarAction, ToolbarHit},
 };
 
@@ -115,6 +119,17 @@ pub enum ScaleTarget {
     Pin(u64),
     PinToolbar(u64),
     Menu(u64),
+    RecordHud(u64),
+}
+
+struct ActiveRecording {
+    session_id: u64,
+    recorder: RecorderHandle,
+    hud: RecordHud,
+    finalizing: bool,
+    stop_serial: Option<u32>,
+    last_synced_secs: u64,
+    last_synced_paused: bool,
 }
 
 /// Marker user-data for `wl_display.sync()` barrier used by the fallback drag path.
@@ -189,6 +204,11 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let (shortcut_tx, shortcut_rx) = calloop::channel::channel::<Action>();
     shortcuts::spawn_global_shortcuts(shortcut_tx);
 
+    // 4. Asynchronous screen recording completion channel (never blocks the Wayland loop).
+    let (record_done_tx, record_done_rx) =
+        calloop::channel::channel::<(u64, Result<RecordCompletion, RecordError>)>();
+
+    let initial_capture_cursor = app_config.capture.show_cursor;
     let mut state = DaemonState {
         conn: conn.clone(),
         registry_state: RegistryState::new(&globals),
@@ -253,6 +273,11 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         context_menu: None,
         next_menu_id: 1,
 
+        capture_show_cursor: initial_capture_cursor,
+        active_recording: None,
+        next_record_session_id: 1,
+        record_done_tx,
+
         exit: false,
     };
 
@@ -277,6 +302,12 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     loop_handle.insert_source(shortcut_rx, |evt, _, app| {
         if let ChannelEvent::Msg(action) = evt {
             app.dispatch_action(action, None);
+        }
+    })?;
+
+    loop_handle.insert_source(record_done_rx, |evt, _, app| {
+        if let ChannelEvent::Msg((session_id, result)) = evt {
+            app.on_recording_done(session_id, result);
         }
     })?;
 
@@ -360,6 +391,11 @@ pub struct DaemonState {
     context_menu: Option<ContextMenu>,
     next_menu_id: u64,
 
+    capture_show_cursor: bool,
+    active_recording: Option<ActiveRecording>,
+    next_record_session_id: u64,
+    record_done_tx: calloop::channel::Sender<(u64, Result<RecordCompletion, RecordError>)>,
+
     exit: bool,
 }
 
@@ -400,6 +436,10 @@ impl DaemonState {
         self.close_context_menu();
         self.close_pin_toolbar();
         self.close_overlay();
+        if let Some(mut rec) = self.active_recording.take() {
+            rec.hud.destroy();
+            rec.recorder.cancel();
+        }
         for pin in &mut self.pins {
             pin.destroy();
         }
@@ -427,16 +467,34 @@ impl DaemonState {
     fn sync_tray(&self) {
         if let Some(tray) = &self.tray {
             let ghost_count = self.pins.iter().filter(|p| p.transform.ghost).count();
+            let (recording, recording_paused, recording_elapsed_secs) =
+                if let Some(rec) = &self.active_recording {
+                    let st = rec.recorder.status();
+                    (true, st.paused, st.elapsed.as_secs())
+                } else {
+                    (false, false, 0)
+                };
             tray.update(TraySnapshot {
                 pin_count: self.pins.len(),
                 ghost_count,
                 pins_hidden: self.pins_hidden,
                 history_count: self.history.len(),
+                recording,
+                recording_paused,
+                recording_elapsed_secs,
+                capture_show_cursor: self.capture_show_cursor,
             });
         }
     }
 
     fn status(&self) -> DaemonStatus {
+        let (recording, recording_paused, recording_elapsed_secs) =
+            if let Some(rec) = &self.active_recording {
+                let st = rec.recorder.status();
+                (true, st.paused, st.elapsed.as_secs())
+            } else {
+                (false, false, 0)
+            };
         DaemonStatus {
             running: true,
             pid: std::process::id(),
@@ -445,6 +503,10 @@ impl DaemonState {
             hidden: self.pins_hidden,
             overlay_active: self.overlay.is_some(),
             history_count: self.history.len(),
+            recording,
+            recording_paused,
+            recording_elapsed_secs,
+            capture_show_cursor: self.capture_show_cursor,
         }
     }
 
@@ -519,6 +581,11 @@ impl DaemonState {
     }
 
     fn compute_cursor_shape(&self, surface: &wl_surface::WlSurface, pos: (f64, f64)) -> Shape {
+        if let Some(rec) = &self.active_recording
+            && rec.hud.wl_surface() == surface
+        {
+            return rec.hud.cursor_shape_at(pos);
+        }
         if let Some(ov) = &self.overlay
             && let Some(mon_idx) = ov.monitor_index_for_surface(surface)
         {
@@ -910,6 +977,21 @@ impl DaemonState {
         {
             tb.needs_redraw = true;
         }
+        let mut need_tray_sync = false;
+        if let Some(rec) = &mut self.active_recording {
+            let status = rec.recorder.status();
+            rec.hud
+                .update_status(status.elapsed, status.paused, rec.finalizing);
+            let secs = status.elapsed.as_secs();
+            if secs != rec.last_synced_secs || status.paused != rec.last_synced_paused {
+                rec.last_synced_secs = secs;
+                rec.last_synced_paused = status.paused;
+                need_tray_sync = true;
+            }
+        }
+        if need_tray_sync {
+            self.sync_tray();
+        }
     }
 
     fn redraw_active_text_surface_now(&mut self, target: ActiveTextTarget) {
@@ -980,6 +1062,16 @@ impl DaemonState {
         }
     }
 
+    fn copy_file_uri_to_clipboard(&mut self, path: &Path, serial: Option<u32>) {
+        if let (Some(serial), Some(data_device)) = (serial, self.data_device.as_ref()) {
+            self.clipboard
+                .set_file_uri(&self.data_device_mgr, data_device, &self.qh, serial, path);
+            let _ = self.conn.flush();
+        } else if let Err(err) = clipboard::copy_file_uri(path) {
+            eprintln!("scene: external file URI clipboard write failed: {err}");
+        }
+    }
+
     fn save_image_silent(
         &self,
         image: &RgbaImage,
@@ -1011,6 +1103,7 @@ impl DaemonState {
                         mode: CaptureMode::Region,
                         delay_secs: 0,
                         delivery: CaptureDelivery::Interactive,
+                        show_cursor: None,
                     },
                     serial,
                 );
@@ -1021,6 +1114,7 @@ impl DaemonState {
                         mode: CaptureMode::Window,
                         delay_secs: 0,
                         delivery: CaptureDelivery::Interactive,
+                        show_cursor: None,
                     },
                     serial,
                 );
@@ -1031,6 +1125,7 @@ impl DaemonState {
                         mode: CaptureMode::Screen,
                         delay_secs: 0,
                         delivery: CaptureDelivery::Interactive,
+                        show_cursor: None,
                     },
                     serial,
                 );
@@ -1041,9 +1136,53 @@ impl DaemonState {
                         mode: CaptureMode::Region,
                         delay_secs: 3,
                         delivery: CaptureDelivery::Interactive,
+                        show_cursor: None,
                     },
                     serial,
                 );
+            }
+            Action::CaptureCursorToggle => {
+                self.capture_show_cursor = !self.capture_show_cursor;
+                eprintln!(
+                    "scene: screenshot cursor capture {}",
+                    if self.capture_show_cursor {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                );
+                self.sync_tray();
+            }
+            Action::RecordRegion => {
+                if let Err(err) = self.start_record_command(RecordCommand {
+                    mode: CaptureMode::Region,
+                    ..RecordCommand::default()
+                }) {
+                    eprintln!("scene: {err}");
+                }
+            }
+            Action::RecordScreen => {
+                if let Err(err) = self.start_record_command(RecordCommand {
+                    mode: CaptureMode::Screen,
+                    ..RecordCommand::default()
+                }) {
+                    eprintln!("scene: {err}");
+                }
+            }
+            Action::RecordStop => {
+                if let Err(err) = self.stop_recording(serial) {
+                    eprintln!("scene: {err}");
+                }
+            }
+            Action::RecordPauseToggle => {
+                if let Err(err) = self.toggle_pause_recording() {
+                    eprintln!("scene: {err}");
+                }
+            }
+            Action::RecordCancel => {
+                if let Err(err) = self.cancel_recording() {
+                    eprintln!("scene: {err}");
+                }
             }
             Action::PinClipboard => {
                 if let Err(err) = self.pin_from_source(PinSource::Clipboard) {
@@ -1222,6 +1361,13 @@ impl DaemonState {
                 }
             }
             Action::OverlayCancel => {
+                if let Some(ov) = &mut self.overlay
+                    && ov.close_record_popover()
+                {
+                    ov.mark_all_dirty();
+                    self.refresh_cursor_at_last_pointer();
+                    return;
+                }
                 if let Some(ov) = &mut self.overlay
                     && ov.editor.close_font_picker()
                 {
@@ -1669,6 +1815,7 @@ impl DaemonState {
     fn reauthorize_displays(&mut self) -> Result<usize, String> {
         self.close_overlay();
         self.reauth_attempted_topology = None;
+        self.session.reset_all(true);
         match self.session.reauthorize() {
             Ok(displays) => {
                 let count = displays.len();
@@ -1676,7 +1823,7 @@ impl DaemonState {
                 Ok(count)
             }
             Err(err) => {
-                self.session.reset(false);
+                self.session.reset_all(false);
                 Err(format!("re-authorization failed: {err}"))
             }
         }
@@ -1725,9 +1872,10 @@ impl DaemonState {
         let topology_key = monitor_topology_key(&monitor_rects);
         let allow_reauth = self.reauth_attempted_topology.as_ref() != Some(&topology_key);
 
+        let show_cursor = cmd.show_cursor.unwrap_or(self.capture_show_cursor);
         let (captures, reauthed) = self
             .session
-            .capture_all_displays_with_expected(&monitor_rects, allow_reauth)
+            .capture_all_displays_with_cursor(&monitor_rects, allow_reauth, show_cursor)
             .map_err(|e| format!("screen capture failed: {e}"))?;
         if reauthed {
             self.reauth_attempted_topology = Some(topology_key);
@@ -1756,7 +1904,11 @@ impl DaemonState {
         let window_rects: Vec<ScreenRect> =
             visible_windows.iter().filter_map(|w| w.bounds).collect();
 
-        if cmd.delivery != CaptureDelivery::Interactive && cmd.mode != CaptureMode::Region {
+        if !matches!(
+            cmd.delivery,
+            CaptureDelivery::Interactive | CaptureDelivery::Record(_)
+        ) && cmd.mode != CaptureMode::Region
+        {
             return match cmd.mode {
                 CaptureMode::Screen => {
                     let cap = prepared
@@ -1916,6 +2068,8 @@ impl DaemonState {
             initial_selection,
             self.persisted_style.style.clone(),
             self.persisted_style.recent_fonts.clone(),
+            &self.app_config.record,
+            show_cursor,
         ));
         let _ = self.conn.flush();
         Ok(json!({ "overlay_active": true }))
@@ -2102,11 +2256,20 @@ impl DaemonState {
                 );
                 Ok(json!({ "delivered": "save", "path": saved }))
             }
-            CaptureDelivery::Interactive => Ok(json!({ "ok": true })),
+            CaptureDelivery::Interactive | CaptureDelivery::Record(_) => Ok(json!({ "ok": true })),
         }
     }
 
     fn deliver_overlay_selection(&mut self, serial: Option<u32>) {
+        if let Some(opts) = self.overlay.as_ref().and_then(|ov| {
+            (ov.is_record_popover_open() || matches!(ov.delivery, CaptureDelivery::Record(_)))
+                .then(|| ov.current_record_options())
+        }) {
+            if let Err(err) = self.start_recording_from_overlay(opts) {
+                eprintln!("scene: {err}");
+            }
+            return;
+        }
         let Some(delivery) = self.overlay.as_ref().map(|ov| ov.delivery.clone()) else {
             return;
         };
@@ -2116,6 +2279,11 @@ impl DaemonState {
             }
             CaptureDelivery::Pin => {
                 self.dispatch_action(Action::OverlayPin, serial);
+            }
+            CaptureDelivery::Record(opts) => {
+                if let Err(err) = self.start_recording_from_overlay(opts) {
+                    eprintln!("scene: {err}");
+                }
             }
             CaptureDelivery::Save(path) => {
                 let selection = self
@@ -2166,7 +2334,10 @@ impl DaemonState {
                             AnnotationDoc::new(),
                         )
                     }
-                    ClipboardContent::Text(text) => {
+                    ClipboardContent::Text(text)
+                    | ClipboardContent::FileUri {
+                        path_text: text, ..
+                    } => {
                         let (w, h, pixels) = self.text_engine.render_text_pin_card(&text, 520);
                         let img = RgbaImage::new(w, h, pixels)
                             .map_err(|e| format!("failed to build text card image: {e}"))?;
@@ -2456,6 +2627,22 @@ impl DaemonState {
                 RpcResult::ok(json!({ "triggered": action.id() }))
             }
             DaemonRequest::Capture(cmd) => match self.start_capture(cmd, None) {
+                Ok(v) => RpcResult::ok(v),
+                Err(msg) => RpcResult::err(ERR_INTERNAL_ERROR, msg),
+            },
+            DaemonRequest::RecordStart(cmd) => match self.start_record_command(cmd) {
+                Ok(v) => RpcResult::ok(v),
+                Err(msg) => RpcResult::err(ERR_INTERNAL_ERROR, msg),
+            },
+            DaemonRequest::RecordStop => match self.stop_recording(None) {
+                Ok(v) => RpcResult::ok(v),
+                Err(msg) => RpcResult::err(ERR_INTERNAL_ERROR, msg),
+            },
+            DaemonRequest::RecordPauseToggle => match self.toggle_pause_recording() {
+                Ok(v) => RpcResult::ok(v),
+                Err(msg) => RpcResult::err(ERR_INTERNAL_ERROR, msg),
+            },
+            DaemonRequest::RecordCancel => match self.cancel_recording() {
                 Ok(v) => RpcResult::ok(v),
                 Err(msg) => RpcResult::err(ERR_INTERNAL_ERROR, msg),
             },
@@ -2752,6 +2939,14 @@ impl DaemonState {
             menu.draw(&mut self.text_engine, &self.qh);
         }
 
+        if let Some(rec) = &mut self.active_recording
+            && rec.hud.configured
+            && rec.hud.needs_redraw
+            && !rec.hud.frame_pending
+        {
+            rec.hud.draw(&mut self.text_engine, &self.qh);
+        }
+
         if drew_active_text {
             self.sync_ime_state(None, true);
         }
@@ -3046,6 +3241,13 @@ impl CompositorHandler for DaemonState {
         {
             menu.integer_scale = scale;
             menu.needs_redraw = true;
+            return;
+        }
+        if let Some(rec) = &mut self.active_recording
+            && rec.hud.wl_surface() == surface
+        {
+            rec.hud.integer_scale = scale;
+            rec.hud.needs_redraw = true;
         }
     }
 
@@ -3107,6 +3309,15 @@ impl CompositorHandler for DaemonState {
             if menu.configured && menu.needs_redraw {
                 menu.draw(&mut self.text_engine, &self.qh);
             }
+            return;
+        }
+        if let Some(rec) = &mut self.active_recording
+            && rec.hud.wl_surface() == surface
+        {
+            rec.hud.frame_pending = false;
+            if rec.hud.configured && rec.hud.needs_redraw {
+                rec.hud.draw(&mut self.text_engine, &self.qh);
+            }
         }
     }
 
@@ -3148,7 +3359,7 @@ impl OutputHandler for DaemonState {
     ) {
         if self.initial_outputs_seen {
             eprintln!("scene: display added; resetting cached ScreenCast streams");
-            self.session.reset(false);
+            self.session.reset_all(false);
             self.reauth_attempted_topology = None;
         }
     }
@@ -3174,7 +3385,7 @@ impl OutputHandler for DaemonState {
         }
         if self.initial_outputs_seen {
             eprintln!("scene: display removed; resetting cached ScreenCast streams");
-            self.session.reset(false);
+            self.session.reset_all(false);
             self.reauth_attempted_topology = None;
         }
     }
@@ -3183,6 +3394,15 @@ impl OutputHandler for DaemonState {
 impl LayerShellHandler for DaemonState {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
         let surface = layer.wl_surface();
+        if self
+            .active_recording
+            .as_ref()
+            .is_some_and(|rec| rec.hud.wl_surface() == surface)
+        {
+            eprintln!("scene: compositor closed recording HUD surface");
+            let _ = self.stop_recording(None);
+            return;
+        }
         if self
             .overlay
             .as_ref()
@@ -3231,6 +3451,26 @@ impl LayerShellHandler for DaemonState {
         _serial: u32,
     ) {
         let surface = layer.wl_surface();
+
+        // 0. Recording HUD configure.
+        if let Some(rec) = &mut self.active_recording
+            && rec.hud.wl_surface() == surface
+        {
+            let first_configure = !rec.hud.configured;
+            if configure.new_size.0 > 0 && configure.new_size.1 > 0 {
+                rec.hud.logical_w = configure.new_size.0;
+                rec.hud.logical_h = configure.new_size.1;
+            }
+            rec.hud.configured = true;
+            rec.hud.needs_redraw = true;
+            if first_configure {
+                rec.hud.apply_input_region(&self.compositor_state);
+            }
+            if !rec.hud.frame_pending {
+                rec.hud.draw(&mut self.text_engine, &self.qh);
+            }
+            return;
+        }
 
         // 1. Overlay monitor configure.
         if let Some(ov) = &mut self.overlay
@@ -3622,6 +3862,66 @@ impl PointerHandler for DaemonState {
                         }
                     }
                 }
+                if self
+                    .active_recording
+                    .as_ref()
+                    .is_some_and(|rec| rec.hud.is_dragging())
+                {
+                    if let Some(rec) = &mut self.active_recording {
+                        let _ = rec.hud.on_left_release(event.position);
+                        rec.hud.apply_input_region(&self.compositor_state);
+                    }
+                    let _ = self.conn.flush();
+                }
+            }
+
+            // 0. Active screen recording HUD pointer handling.
+            if self
+                .active_recording
+                .as_ref()
+                .is_some_and(|rec| rec.hud.wl_surface() == surface)
+            {
+                let mut hud_action = RecordHudAction::None;
+                let mut hud_serial = None;
+                if let Some(rec) = &mut self.active_recording {
+                    match event.kind {
+                        PointerEventKind::Enter { .. } => rec.hud.on_pointer_enter(event.position),
+                        PointerEventKind::Leave { .. } => rec.hud.on_pointer_leave(),
+                        PointerEventKind::Motion { .. } => {
+                            rec.hud.on_pointer_motion(event.position)
+                        }
+                        PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
+                            hud_action = rec.hud.on_left_press(event.position);
+                            hud_serial = Some(serial);
+                        }
+                        PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
+                            hud_action = rec.hud.on_left_release(event.position);
+                        }
+                        _ => {}
+                    }
+                }
+                match hud_action {
+                    RecordHudAction::None => {}
+                    RecordHudAction::TogglePause => {
+                        let _ = self.toggle_pause_recording();
+                    }
+                    RecordHudAction::Stop => {
+                        let _ = self.stop_recording(hud_serial);
+                    }
+                    RecordHudAction::Cancel => {
+                        let _ = self.cancel_recording();
+                    }
+                    RecordHudAction::SyncInputRegion => {
+                        if let Some(rec) = &self.active_recording {
+                            rec.hud.apply_input_region(&self.compositor_state);
+                            let _ = self.conn.flush();
+                        }
+                    }
+                }
+                if !is_leave {
+                    self.refresh_cursor_shape_for(surface, event.position);
+                }
+                continue;
             }
 
             // 1. Capture overlay / standalone annotate pointer handling.
@@ -4346,25 +4646,30 @@ impl DaemonState {
         let output_descs: Vec<OutputDescriptor> = output_entries.iter().map(|(_, d)| *d).collect();
         let monitor_rects: Vec<MonitorRect> = output_descs.iter().map(|d| d.rect).collect();
 
-        let captures = match self
-            .session
-            .capture_all_displays_with_expected(&monitor_rects, false)
-        {
-            Ok((caps, _)) => caps,
-            Err(err) => {
-                eprintln!("scene: live frame capture failed: {err}");
-                if let Some(ov) = &mut self.overlay
-                    && ov.session_id == expected_session_id
-                {
-                    ov.capturing_live_frame = false;
-                    ov.live_mode = false;
-                    ov.mark_all_dirty();
+        let show_cursor = self
+            .overlay
+            .as_ref()
+            .map_or(self.capture_show_cursor, |ov| ov.capture_show_cursor);
+        let captures =
+            match self
+                .session
+                .capture_all_displays_with_cursor(&monitor_rects, false, show_cursor)
+            {
+                Ok((caps, _)) => caps,
+                Err(err) => {
+                    eprintln!("scene: live frame capture failed: {err}");
+                    if let Some(ov) = &mut self.overlay
+                        && ov.session_id == expected_session_id
+                    {
+                        ov.capturing_live_frame = false;
+                        ov.live_mode = false;
+                        ov.mark_all_dirty();
+                    }
+                    self.sync_overlay_live_input_regions();
+                    self.refresh_cursor_at_last_pointer();
+                    return;
                 }
-                self.sync_overlay_live_input_regions();
-                self.refresh_cursor_at_last_pointer();
-                return;
-            }
-        };
+            };
 
         let raw_displays: Vec<(DisplayInfo, RgbaImage)> = captures
             .into_iter()
@@ -4463,6 +4768,327 @@ impl DaemonState {
             OverlayPointerOutcome::SyncLiveInputRegion => {
                 self.sync_overlay_live_input_regions();
             }
+            OverlayPointerOutcome::StartRecording(options) => {
+                if let Err(err) = self.start_recording_from_overlay(options) {
+                    eprintln!("scene: {err}");
+                }
+            }
+        }
+    }
+
+    // ── Screen Recording Lifecycle ───────────────────────────────────────────
+
+    fn start_record_command(&mut self, cmd: RecordCommand) -> Result<serde_json::Value, String> {
+        if self.active_recording.is_some() {
+            return Err("a screen recording is already in progress".to_owned());
+        }
+
+        let cfg_opts = RecordOptions::from_config(&self.app_config.record);
+        let format = cmd.format.unwrap_or(cfg_opts.format);
+        let fps = cmd
+            .fps
+            .or_else(|| {
+                if cmd.format.is_some() {
+                    Some(format.default_fps())
+                } else {
+                    self.app_config.record.clamped_fps()
+                }
+            })
+            .unwrap_or_else(|| format.default_fps())
+            .clamp(RecordConfig::MIN_FPS, RecordConfig::MAX_FPS);
+        let audio = cmd.audio.unwrap_or(cfg_opts.audio);
+        let show_cursor = cmd.show_cursor.unwrap_or(cfg_opts.show_cursor);
+        let options = RecordOptions {
+            format,
+            fps,
+            audio,
+            show_cursor,
+            out_path: cmd.out,
+            encoder: cfg_opts.encoder,
+        };
+
+        match cmd.mode {
+            CaptureMode::Screen => {
+                let output_entries = self.collect_output_descriptors();
+                let (output, mon_rect, mon_scale) = output_entries
+                    .iter()
+                    .find(|(_, d)| d.rect.contains(0, 0))
+                    .or_else(|| output_entries.first())
+                    .map(|(o, d)| (Some(o.clone()), d.rect, d.scale))
+                    .unwrap_or((None, MonitorRect::new(0, 0, 1920, 1080), Some(1.0)));
+                let rect = RectI::new(
+                    0,
+                    0,
+                    mon_rect.width.max(1) as u32,
+                    mon_rect.height.max(1) as u32,
+                );
+                let out_path =
+                    self.start_recording_for_rect(rect, output, mon_rect, mon_scale, options)?;
+                Ok(json!({ "recording": true, "path": out_path }))
+            }
+            CaptureMode::Region | CaptureMode::Window => self.execute_capture(
+                CaptureCommand {
+                    mode: cmd.mode,
+                    delay_secs: 0,
+                    delivery: CaptureDelivery::Record(options),
+                    show_cursor: None,
+                },
+                None,
+            ),
+        }
+    }
+
+    fn start_recording_from_overlay(&mut self, options: RecordOptions) -> Result<PathBuf, String> {
+        let Some((rect, output, mon_rect, mon_scale)) = self.overlay.as_ref().and_then(|ov| {
+            let (mon_idx, rect) = ov.active_selection()?;
+            let mon = ov.monitors.get(mon_idx)?;
+            let mon_rect = MonitorRect::new(
+                mon.display.rect.x,
+                mon.display.rect.y,
+                mon.logical_w as i32,
+                mon.logical_h as i32,
+            );
+            Some((
+                rect,
+                mon.output.clone(),
+                mon_rect,
+                Some(mon.effective_scale()),
+            ))
+        }) else {
+            return Err("no active selection to record".to_owned());
+        };
+        self.start_recording_for_rect(rect, output, mon_rect, mon_scale, options)
+    }
+
+    fn start_recording_for_rect(
+        &mut self,
+        rect_logical: RectI,
+        target_output: Option<wl_output::WlOutput>,
+        target_monitor_rect: MonitorRect,
+        target_scale: Option<f64>,
+        mut options: RecordOptions,
+    ) -> Result<PathBuf, String> {
+        if self.active_recording.is_some() {
+            return Err("a screen recording is already in progress".to_owned());
+        }
+        if rect_logical.is_empty() {
+            return Err("recording region is empty".to_owned());
+        }
+
+        // Dismiss overlay / menus cleanly BEFORE starting PipeWire frame recording.
+        self.close_context_menu();
+        if let Some(ann_id) = self.annotating_pin_id() {
+            self.exit_pin_annotate(ann_id);
+        }
+        self.close_overlay();
+        let _ = self.conn.flush();
+
+        if options.out_path.is_none() {
+            options.out_path = Some(record::resolve_output_path(
+                options.format,
+                None,
+                self.app_config.record.save_dir_str(),
+            ));
+        }
+        if options.encoder.is_none() {
+            options.encoder = self.app_config.record.encoder_str().map(str::to_owned);
+        }
+
+        let output_entries = self.collect_output_descriptors();
+        let output_descs: Vec<OutputDescriptor> = output_entries.iter().map(|(_, d)| *d).collect();
+        let monitor_rects: Vec<MonitorRect> = output_descs.iter().map(|d| d.rect).collect();
+        let topology_key = monitor_topology_key(&monitor_rects);
+
+        let had_token = self.session.has_restore_token_cursor(options.show_cursor);
+        let backend = self
+            .session
+            .ensure_connected_cursor(options.show_cursor)
+            .map_err(|e| format!("recording ScreenCast connect failed: {e}"))?;
+        let mut displays = backend
+            .list_displays()
+            .map_err(|e| format!("failed to list recording displays: {e}"))?;
+        let display_rects: Vec<ScreenRect> = displays.iter().map(|d| d.rect).collect();
+        let allow_reauth = self.reauth_attempted_topology.as_ref() != Some(&topology_key);
+        if allow_reauth
+            && monitor_rects.len() > 1
+            && had_token
+            && !captures_cover_monitors(&display_rects, &monitor_rects)
+        {
+            self.reauth_attempted_topology = Some(topology_key);
+            displays = self
+                .session
+                .reauthorize_cursor(options.show_cursor)
+                .map_err(|e| format!("recording display re-authorization failed: {e}"))?;
+        }
+        if displays.is_empty() {
+            return Err("no displays available for recording".to_owned());
+        }
+
+        let target_output_idx = target_output
+            .as_ref()
+            .and_then(|out| output_entries.iter().position(|(o, _)| o == out));
+        let target = resolve_recording_stream_target(
+            &displays,
+            &output_descs,
+            target_output_idx,
+            target_monitor_rect,
+            rect_logical,
+        )
+        .ok_or_else(|| "failed to map recording region onto PipeWire display stream".to_owned())?;
+
+        let effective_fps = if options.fps == 0 {
+            options.format.default_fps()
+        } else {
+            options.fps
+        }
+        .clamp(RecordConfig::MIN_FPS, RecordConfig::MAX_FPS);
+
+        let sub = self
+            .session
+            .subscribe_frames(target.display_index, effective_fps, options.show_cursor)
+            .map_err(|e| format!("failed to subscribe to screen frames: {e}"))?;
+
+        let session_id = self.next_record_session_id;
+        self.next_record_session_id += 1;
+        let done_tx = self.record_done_tx.clone();
+        let format = options.format;
+
+        let recorder = RecorderHandle::start(
+            sub,
+            target.stream_rect,
+            target.stream_logical_size,
+            options,
+            Some(Box::new(move |res| {
+                let _ = done_tx.send((session_id, res));
+            })),
+        )
+        .map_err(|e| format!("failed to start recorder: {e}"))?;
+
+        let out_path = recorder.status().output_path;
+        let viewporter = self.viewporter_proxy().cloned();
+        let frac_mgr = self.fractional_scale_proxy().cloned();
+        let hud = match RecordHud::new(
+            session_id,
+            rect_logical,
+            target_monitor_rect,
+            target_output,
+            target_scale,
+            format,
+            &self.compositor_state,
+            &self.layer_shell,
+            &self.shm,
+            viewporter.as_ref(),
+            frac_mgr.as_ref(),
+            &self.qh,
+        ) {
+            Ok(hud) => hud,
+            Err(err) => {
+                recorder.cancel();
+                return Err(err);
+            }
+        };
+
+        self.active_recording = Some(ActiveRecording {
+            session_id,
+            recorder,
+            hud,
+            finalizing: false,
+            stop_serial: None,
+            last_synced_secs: 0,
+            last_synced_paused: false,
+        });
+        self.sync_tray();
+        let _ = self.conn.flush();
+        eprintln!("scene: started recording -> {}", out_path.display());
+        Ok(out_path)
+    }
+
+    fn stop_recording(&mut self, serial: Option<u32>) -> Result<serde_json::Value, String> {
+        let Some(rec) = &mut self.active_recording else {
+            return Err("no active screen recording".to_owned());
+        };
+        if !rec.finalizing {
+            rec.finalizing = true;
+            if serial.is_some() {
+                rec.stop_serial = serial;
+            }
+            rec.hud.set_finalizing(true);
+            rec.recorder.request_stop();
+            let _ = self.conn.flush();
+        }
+        Ok(json!({ "stopping": true }))
+    }
+
+    fn toggle_pause_recording(&mut self) -> Result<serde_json::Value, String> {
+        let Some(rec) = &mut self.active_recording else {
+            return Err("no active screen recording".to_owned());
+        };
+        if rec.finalizing {
+            return Ok(json!({ "finalizing": true }));
+        }
+        let paused = rec.recorder.toggle_pause();
+        rec.hud.set_paused(paused);
+        rec.last_synced_paused = paused;
+        self.sync_tray();
+        let _ = self.conn.flush();
+        Ok(json!({ "paused": paused }))
+    }
+
+    fn cancel_recording(&mut self) -> Result<serde_json::Value, String> {
+        let Some(mut rec) = self.active_recording.take() else {
+            return Err("no active screen recording".to_owned());
+        };
+        rec.hud.destroy();
+        rec.recorder.request_cancel();
+        self.sync_tray();
+        let _ = self.conn.flush();
+        Ok(json!({ "cancelled": true }))
+    }
+
+    fn on_recording_done(
+        &mut self,
+        session_id: u64,
+        result: Result<RecordCompletion, RecordError>,
+    ) {
+        let stop_serial = self
+            .active_recording
+            .as_ref()
+            .filter(|rec| rec.session_id == session_id)
+            .and_then(|rec| rec.stop_serial);
+
+        if let Ok(completion) = &result {
+            // Offer file URI while our HUD surface/connection is still live (falling back to wl-copy).
+            self.copy_file_uri_to_clipboard(&completion.path, stop_serial);
+        }
+
+        if self
+            .active_recording
+            .as_ref()
+            .is_some_and(|rec| rec.session_id == session_id)
+            && let Some(mut rec) = self.active_recording.take()
+        {
+            rec.hud.destroy();
+            let _ = self.conn.flush();
+            self.sync_tray();
+        }
+
+        match result {
+            Ok(completion) => {
+                eprintln!(
+                    "scene: saved recording {} ({:.1}s, {} frames, {} KiB)",
+                    completion.path.display(),
+                    completion.duration.as_secs_f64(),
+                    completion.frames,
+                    completion.size_bytes.div_ceil(1024),
+                );
+                notify_recording_saved(&completion.path);
+            }
+            Err(RecordError::Cancelled) => {
+                eprintln!("scene: recording cancelled");
+            }
+            Err(err) => {
+                eprintln!("scene: recording failed: {err}");
+            }
         }
     }
 
@@ -4482,7 +5108,7 @@ impl DaemonState {
                 ToolbarAction::Done | ToolbarAction::Cancel => {
                     self.exit_pin_annotate(pin_id);
                 }
-                ToolbarAction::Pin | ToolbarAction::LiveToggle => {}
+                ToolbarAction::Pin | ToolbarAction::LiveToggle | ToolbarAction::Record => {}
             },
             other => {
                 let mut outcome = Default::default();
@@ -4923,6 +5549,18 @@ impl Dispatch<WpFractionalScaleV1, ScaleTarget> for DaemonState {
                     menu.needs_redraw = true;
                 }
             }
+            ScaleTarget::RecordHud(session_id) => {
+                if let Some(rec) = &mut state.active_recording
+                    && rec.session_id == session_id
+                    && rec
+                        .hud
+                        .fractional_scale
+                        .is_none_or(|old| (old - new_scale).abs() > 1e-4)
+                {
+                    rec.hud.fractional_scale = Some(new_scale);
+                    rec.hud.needs_redraw = true;
+                }
+            }
         }
     }
 }
@@ -5170,6 +5808,125 @@ pub fn prepare_display_slices(
         })
         .collect();
     (slices, false)
+}
+
+/// Resolved PipeWire stream target for recording a monitor-local logical crop rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordingStreamTarget {
+    /// `DisplayInfo::index` passed to [`CaptureSession::subscribe_frames`].
+    pub display_index: u32,
+    /// Logical crop rectangle in the PipeWire stream's coordinate space.
+    pub stream_rect: RectI,
+    /// Total logical dimensions `(width, height)` of the PipeWire stream.
+    pub stream_logical_size: (u32, u32),
+}
+
+fn clamp_rect_to_size(rect: RectI, max_w: u32, max_h: u32) -> Option<RectI> {
+    if max_w == 0 || max_h == 0 || rect.is_empty() {
+        return None;
+    }
+    let mw = max_w as i32;
+    let mh = max_h as i32;
+    let x0 = rect.x.clamp(0, mw);
+    let y0 = rect.y.clamp(0, mh);
+    let x1 = rect.right().clamp(x0, mw);
+    let y1 = rect.bottom().clamp(y0, mh);
+    let w = (x1 - x0) as u32;
+    let h = (y1 - y0) as u32;
+    (w > 0 && h > 0).then(|| RectI::new(x0, y0, w, h))
+}
+
+/// Map a monitor-local logical recording rectangle (`local_rect` on `target_monitor_rect` /
+/// `target_output_idx`) onto the exact PipeWire stream `(display_index, stream_rect, stream_logical_size)`.
+///
+/// Works seamlessly for single-monitor setups, multi-monitor per-display PipeWire streams, and
+/// KDE's single combined "Entire Workspace" PipeWire stream (including negative origins).
+pub fn resolve_recording_stream_target(
+    displays: &[DisplayInfo],
+    outputs: &[OutputDescriptor],
+    target_output_idx: Option<usize>,
+    target_monitor_rect: MonitorRect,
+    local_rect: RectI,
+) -> Option<RecordingStreamTarget> {
+    if displays.is_empty() || local_rect.is_empty() {
+        return None;
+    }
+
+    // 1. Combined-workspace stream spanning multiple Wayland monitors.
+    if displays.len() == 1 && outputs.len() > 1 {
+        let monitor_rects: Vec<MonitorRect> = outputs.iter().map(|o| o.rect).collect();
+        if let Some(mapping) = detect_combined_workspace(displays[0].rect, &monitor_rects) {
+            let mon_rect = target_output_idx
+                .and_then(|idx| outputs.get(idx).map(|o| o.rect))
+                .unwrap_or(target_monitor_rect);
+            let shifted = RectI::new(
+                mon_rect.x - mapping.origin_x + local_rect.x,
+                mon_rect.y - mapping.origin_y + local_rect.y,
+                local_rect.w,
+                local_rect.h,
+            );
+            let stream_rect =
+                clamp_rect_to_size(shifted, mapping.logical_width, mapping.logical_height)?;
+            return Some(RecordingStreamTarget {
+                display_index: displays[0].index,
+                stream_rect,
+                stream_logical_size: (mapping.logical_width, mapping.logical_height),
+            });
+        }
+    }
+
+    // 2. Per-monitor PipeWire streams: match via deterministic 1-to-1 output assignment.
+    let assignments = assign_captures_to_outputs(displays, outputs);
+    let display_idx = target_output_idx
+        .and_then(|oi| assignments.iter().position(|&a| a == Some(oi)))
+        .or_else(|| {
+            // Fallback: match display whose rect matches target_monitor_rect closest by center.
+            let tcx = i64::from(target_monitor_rect.x) * 2 + i64::from(target_monitor_rect.width);
+            let tcy = i64::from(target_monitor_rect.y) * 2 + i64::from(target_monitor_rect.height);
+            displays
+                .iter()
+                .enumerate()
+                .min_by_key(|&(i, d)| {
+                    let dcx = i64::from(d.rect.x) * 2 + i64::from(d.rect.width);
+                    let dcy = i64::from(d.rect.y) * 2 + i64::from(d.rect.height);
+                    let dx = tcx - dcx;
+                    let dy = tcy - dcy;
+                    (
+                        dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)),
+                        i,
+                    )
+                })
+                .map(|(i, _)| i)
+        })
+        .unwrap_or(0);
+
+    let display = &displays[display_idx];
+    let stream_rect = clamp_rect_to_size(local_rect, display.rect.width, display.rect.height)?;
+    Some(RecordingStreamTarget {
+        display_index: display.index,
+        stream_rect,
+        stream_logical_size: (display.rect.width, display.rect.height),
+    })
+}
+
+/// Trigger a best-effort detached desktop notification via `notify-send` when available.
+fn notify_recording_saved(path: &Path) {
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("recording")
+        .to_owned();
+    let body = format!("{filename}（已复制到剪贴板）");
+    let _ = std::thread::Builder::new()
+        .name("scene-notify".into())
+        .spawn(move || {
+            let _ = Command::new("notify-send")
+                .args(["-a", "Scene", "-i", "video-x-generic", "录屏已保存", &body])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
 }
 
 fn best_display_for_rect(
@@ -5490,5 +6247,85 @@ mod tests {
             2,
             "duplicate wl_output assignment: {assigned:?}"
         );
+    }
+
+    #[test]
+    fn resolve_recording_stream_target_handles_per_monitor_and_combined_workspace() {
+        // 1. Dual monitors with reversed per-monitor PipeWire streams.
+        let outputs = [
+            make_output(0, 0, 1920, 1080, 1920, 1080, 1.0),
+            make_output(1920, 0, 2560, 1440, 2560, 1440, 1.0),
+        ];
+        let reversed_streams = [
+            make_display(7, 1920, 0, 2560, 1440, 2560, 1440, 1.0),
+            make_display(3, 0, 0, 1920, 1080, 1920, 1080, 1.0),
+        ];
+        let right_target = resolve_recording_stream_target(
+            &reversed_streams,
+            &outputs,
+            Some(1),
+            outputs[1].rect,
+            RectI::new(100, 120, 800, 600),
+        )
+        .unwrap();
+        assert_eq!(right_target.display_index, 7);
+        assert_eq!(right_target.stream_rect, RectI::new(100, 120, 800, 600));
+        assert_eq!(right_target.stream_logical_size, (2560, 1440));
+
+        let left_target = resolve_recording_stream_target(
+            &reversed_streams,
+            &outputs,
+            Some(0),
+            outputs[0].rect,
+            RectI::new(50, 40, 640, 480),
+        )
+        .unwrap();
+        assert_eq!(left_target.display_index, 3);
+        assert_eq!(left_target.stream_rect, RectI::new(50, 40, 640, 480));
+        assert_eq!(left_target.stream_logical_size, (1920, 1080));
+
+        // 2. KDE single combined-workspace stream spanning two monitors (with negative origin).
+        let neg_outputs = [
+            make_output(-1920, 0, 1920, 1080, 1920, 1080, 1.0),
+            make_output(0, 0, 1920, 1080, 1920, 1080, 1.0),
+        ];
+        for stream_origin_x in [-1920, 0] {
+            let combined = [make_display(
+                0,
+                stream_origin_x,
+                0,
+                3840,
+                1080,
+                3840,
+                1080,
+                1.0,
+            )];
+
+            // Recording on left monitor (-1920..0) maps to x = 80 within 3840x1080.
+            let t_left = resolve_recording_stream_target(
+                &combined,
+                &neg_outputs,
+                Some(0),
+                neg_outputs[0].rect,
+                RectI::new(80, 60, 500, 400),
+            )
+            .unwrap();
+            assert_eq!(t_left.display_index, 0);
+            assert_eq!(t_left.stream_rect, RectI::new(80, 60, 500, 400));
+            assert_eq!(t_left.stream_logical_size, (3840, 1080));
+
+            // Recording on right monitor (0..1920) maps to x = 1920 + 80 = 2000 within 3840x1080.
+            let t_right = resolve_recording_stream_target(
+                &combined,
+                &neg_outputs,
+                Some(1),
+                neg_outputs[1].rect,
+                RectI::new(80, 60, 500, 400),
+            )
+            .unwrap();
+            assert_eq!(t_right.display_index, 0);
+            assert_eq!(t_right.stream_rect, RectI::new(2000, 60, 500, 400));
+            assert_eq!(t_right.stream_logical_size, (3840, 1080));
+        }
     }
 }

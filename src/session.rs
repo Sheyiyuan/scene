@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use skypath_core::windows::WindowInfo;
 use skypath_core::{
-    CursorMode, DesktopBackend, DisplayInfo, RawCaptureRequest, RawFrame, ScreenRect, SessionConfig,
+    CursorMode, DesktopBackend, DisplayInfo, FrameStreamRequest, FrameSubscription,
+    RawCaptureRequest, RawFrame, ScreenRect, SessionConfig,
 };
 use thiserror::Error;
 
@@ -293,10 +294,28 @@ pub fn captures_cover_monitors(
     })
 }
 
-/// Lazily initialized ScreenCast capture session built on `skypath-core`.
+/// Compute the sibling restore-token path used for `CursorMode::Embedded` sessions.
+///
+/// For `.../scene/restore_token`, returns `.../scene/restore_token_cursor`.
+pub fn cursor_token_path_for(base_token_path: &Path) -> PathBuf {
+    let parent = base_token_path.parent().unwrap_or_else(|| Path::new(""));
+    let base_name = base_token_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("restore_token");
+    parent.join(format!("{base_name}_cursor"))
+}
+
+/// Lazily initialized dual-cursor ScreenCast capture session built on `skypath-core`.
+///
+/// Manages two independent ScreenCast portal sessions on demand:
+/// - `show_cursor == false` (`CursorMode::Hidden`), persisted at `restore_token` (default for screenshots)
+/// - `show_cursor == true` (`CursorMode::Embedded`), persisted at `restore_token_cursor` (lazily created only when requested)
 pub struct CaptureSession {
-    backend: Option<Arc<dyn DesktopBackend>>,
+    backend_hidden: Option<Arc<dyn DesktopBackend>>,
+    backend_cursor: Option<Arc<dyn DesktopBackend>>,
     token_path: PathBuf,
+    cursor_token_path: PathBuf,
 }
 
 impl Default for CaptureSession {
@@ -311,43 +330,96 @@ impl CaptureSession {
         Self::with_token_path(default_token_path())
     }
 
-    /// Create a lazy capture session storing its restore token at `token_path`.
+    /// Create a lazy capture session storing its hidden-cursor restore token at `token_path`
+    /// and its embedded-cursor restore token at the sibling `*_cursor` file in the same directory.
     pub fn with_token_path(token_path: PathBuf) -> Self {
+        let cursor_token_path = cursor_token_path_for(&token_path);
         Self {
-            backend: None,
+            backend_hidden: None,
+            backend_cursor: None,
             token_path,
+            cursor_token_path,
         }
     }
 
+    /// Restore-token path for the default (`CursorMode::Hidden`) session.
     pub fn token_path(&self) -> &Path {
         &self.token_path
     }
 
-    /// Return `true` if a non-empty persisted restore token exists on disk.
-    pub fn has_restore_token(&self) -> bool {
-        load_restore_token(&self.token_path).is_some()
+    /// Restore-token path for the cursor-embedded (`CursorMode::Embedded`) session.
+    pub fn cursor_token_path(&self) -> &Path {
+        &self.cursor_token_path
     }
 
-    /// Drop the cached PipeWire/portal backend connection and optionally remove the saved
-    /// `restore_token` file so the next connection prompts for display selection.
-    pub fn reset(&mut self, clear_token: bool) {
-        self.backend = None;
-        if clear_token
-            && let Err(err) = fs::remove_file(&self.token_path)
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            eprintln!(
-                "scene: failed to remove restore_token {}: {err}",
-                self.token_path.display()
-            );
+    /// Restore-token path corresponding to `show_cursor`.
+    pub fn token_path_for_cursor(&self, show_cursor: bool) -> &Path {
+        if show_cursor {
+            &self.cursor_token_path
+        } else {
+            &self.token_path
         }
     }
 
-    /// Clear any saved restore token, open a fresh portal ScreenCast authorization dialog, and
-    /// return the newly authorized display list.
+    /// Return `true` if a non-empty persisted restore token exists on disk for the hidden-cursor session.
+    pub fn has_restore_token(&self) -> bool {
+        self.has_restore_token_cursor(false)
+    }
+
+    /// Return `true` if a non-empty persisted restore token exists on disk for `show_cursor`.
+    pub fn has_restore_token_cursor(&self, show_cursor: bool) -> bool {
+        load_restore_token(self.token_path_for_cursor(show_cursor)).is_some()
+    }
+
+    /// Drop the cached PipeWire/portal backend connection for the hidden-cursor session and
+    /// optionally remove its saved `restore_token` file so the next connection prompts for display selection.
+    pub fn reset(&mut self, clear_token: bool) {
+        self.reset_cursor(false, clear_token);
+    }
+
+    /// Drop the cached PipeWire/portal backend connection for `show_cursor` and optionally remove
+    /// its persisted restore token on disk.
+    pub fn reset_cursor(&mut self, show_cursor: bool, clear_token: bool) {
+        if show_cursor {
+            self.backend_cursor = None;
+        } else {
+            self.backend_hidden = None;
+        }
+
+        if clear_token {
+            let path = self.token_path_for_cursor(show_cursor);
+            if let Err(err) = fs::remove_file(path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "scene: failed to remove restore token {}: {err}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    /// Drop both hidden-cursor and embedded-cursor backend connections and optionally remove both
+    /// persisted restore-token files on disk.
+    pub fn reset_all(&mut self, clear_tokens: bool) {
+        self.reset_cursor(false, clear_tokens);
+        self.reset_cursor(true, clear_tokens);
+    }
+
+    /// Clear any saved hidden-cursor restore token, open a fresh portal ScreenCast authorization
+    /// dialog, and return the newly authorized display list.
     pub fn reauthorize(&mut self) -> Result<Vec<DisplayInfo>, SessionError> {
-        self.reset(true);
-        let backend = self.ensure_connected()?;
+        self.reauthorize_cursor(false)
+    }
+
+    /// Clear any saved restore token for `show_cursor`, open a fresh portal ScreenCast
+    /// authorization dialog, and return the newly authorized display list.
+    pub fn reauthorize_cursor(
+        &mut self,
+        show_cursor: bool,
+    ) -> Result<Vec<DisplayInfo>, SessionError> {
+        self.reset_cursor(show_cursor, true);
+        let backend = self.ensure_connected_cursor(show_cursor)?;
         let displays = backend.list_displays()?;
         if displays.is_empty() {
             return Err(SessionError::NoDisplays);
@@ -355,38 +427,71 @@ impl CaptureSession {
         Ok(displays)
     }
 
-    /// Connect to `skypath-core` ScreenCast on demand, loading and registering restore-token hooks.
+    /// Connect to `skypath-core` ScreenCast (`CursorMode::Hidden`) on demand, loading and
+    /// registering restore-token hooks.
     pub fn ensure_connected(&mut self) -> Result<Arc<dyn DesktopBackend>, SessionError> {
-        if let Some(backend) = &self.backend {
+        self.ensure_connected_cursor(false)
+    }
+
+    /// Connect to `skypath-core` ScreenCast for `show_cursor` on demand, loading and registering
+    /// its independent restore-token hook.
+    pub fn ensure_connected_cursor(
+        &mut self,
+        show_cursor: bool,
+    ) -> Result<Arc<dyn DesktopBackend>, SessionError> {
+        let slot = if show_cursor {
+            &self.backend_cursor
+        } else {
+            &self.backend_hidden
+        };
+        if let Some(backend) = slot {
             return Ok(Arc::clone(backend));
         }
 
+        let cursor_mode = if show_cursor {
+            CursorMode::Embedded
+        } else {
+            CursorMode::Hidden
+        };
         let config = SessionConfig::screencast()
-            .with_max_fps(60)
-            .with_cursor_mode(CursorMode::Hidden);
+            .with_max_fps(120)
+            .with_cursor_mode(cursor_mode);
         let backend = skypath_core::screencast(config)?;
 
-        if let Some(token) = load_restore_token(&self.token_path) {
+        let token_path = self.token_path_for_cursor(show_cursor).to_path_buf();
+        if let Some(token) = load_restore_token(&token_path) {
             let _ = backend.set_restore_token(token);
         }
 
-        let token_path = self.token_path.clone();
+        let persist_path = token_path;
         backend.on_restore_token(Box::new(move |token| {
-            if let Err(err) = save_restore_token(&token_path, &token) {
+            if let Err(err) = save_restore_token(&persist_path, &token) {
                 eprintln!(
-                    "scene: failed to persist restore_token to {}: {err}",
-                    token_path.display()
+                    "scene: failed to persist restore token to {}: {err}",
+                    persist_path.display()
                 );
             }
         }))?;
 
-        self.backend = Some(Arc::clone(&backend));
+        if show_cursor {
+            self.backend_cursor = Some(Arc::clone(&backend));
+        } else {
+            self.backend_hidden = Some(Arc::clone(&backend));
+        }
         Ok(backend)
     }
 
-    /// Capture raw full-display frames for every active display.
+    /// Capture raw full-display frames for every active display using `CursorMode::Hidden`.
     pub fn capture_all_displays(&mut self) -> Result<Vec<DisplayCapture>, SessionError> {
-        let backend = self.ensure_connected()?;
+        self.capture_all_displays_cursor(false)
+    }
+
+    /// Capture raw full-display frames for every active display with explicit cursor visibility.
+    pub fn capture_all_displays_cursor(
+        &mut self,
+        show_cursor: bool,
+    ) -> Result<Vec<DisplayCapture>, SessionError> {
+        let backend = self.ensure_connected_cursor(show_cursor)?;
         let displays = backend.list_displays()?;
         if displays.is_empty() {
             return Err(SessionError::NoDisplays);
@@ -407,9 +512,9 @@ impl CaptureSession {
         Ok(out)
     }
 
-    /// Capture raw frames for all displays, automatically clearing a stale `restore_token` and
-    /// retrying once when `allow_reauth` is true and the restored portal session fails to cover
-    /// all expected Wayland monitors.
+    /// Capture raw frames for all displays (`CursorMode::Hidden`), automatically clearing a stale
+    /// `restore_token` and retrying once when `allow_reauth` is true and the restored portal
+    /// session fails to cover all expected Wayland monitors.
     ///
     /// Returns `(captures, did_reauthorize)`.
     pub fn capture_all_displays_with_expected(
@@ -417,8 +522,22 @@ impl CaptureSession {
         monitor_rects: &[MonitorRect],
         allow_reauth: bool,
     ) -> Result<(Vec<DisplayCapture>, bool), SessionError> {
-        let had_saved_token = self.has_restore_token();
-        let captures = self.capture_all_displays()?;
+        self.capture_all_displays_with_cursor(monitor_rects, allow_reauth, false)
+    }
+
+    /// Capture raw frames for all displays with explicit `show_cursor`, automatically clearing a
+    /// stale restore token and retrying once when `allow_reauth` is true and the restored portal
+    /// session fails to cover all expected Wayland monitors.
+    ///
+    /// Returns `(captures, did_reauthorize)`.
+    pub fn capture_all_displays_with_cursor(
+        &mut self,
+        monitor_rects: &[MonitorRect],
+        allow_reauth: bool,
+        show_cursor: bool,
+    ) -> Result<(Vec<DisplayCapture>, bool), SessionError> {
+        let had_saved_token = self.has_restore_token_cursor(show_cursor);
+        let captures = self.capture_all_displays_cursor(show_cursor)?;
         let capture_rects: Vec<ScreenRect> = captures.iter().map(|c| c.display.rect).collect();
 
         if allow_reauth
@@ -428,15 +547,15 @@ impl CaptureSession {
         {
             let covered = count_covered_monitors(&capture_rects, monitor_rects);
             eprintln!(
-                "scene: ScreenCast session only covers {}/{} displays (stale restore_token); re-authorizing displays...",
+                "scene: ScreenCast session only covers {}/{} displays (stale restore token); re-authorizing displays...",
                 covered,
                 monitor_rects.len(),
             );
-            self.reset(true);
-            let retry = match self.capture_all_displays() {
+            self.reset_cursor(show_cursor, true);
+            let retry = match self.capture_all_displays_cursor(show_cursor) {
                 Ok(caps) => caps,
                 Err(err) => {
-                    self.reset(false);
+                    self.reset_cursor(show_cursor, false);
                     return Err(err);
                 }
             };
@@ -444,6 +563,23 @@ impl CaptureSession {
         }
 
         Ok((captures, false))
+    }
+
+    /// Subscribe to a continuous frame stream for `display_index` at up to `max_fps`.
+    ///
+    /// Uses the `CursorMode::Embedded` session when `show_cursor == true`, or `CursorMode::Hidden`
+    /// otherwise.
+    pub fn subscribe_frames(
+        &mut self,
+        display_index: u32,
+        max_fps: u32,
+        show_cursor: bool,
+    ) -> Result<FrameSubscription, SessionError> {
+        let backend = self.ensure_connected_cursor(show_cursor)?;
+        let request = FrameStreamRequest::new(display_index)
+            .with_max_fps(max_fps.clamp(1, 120))
+            .with_queue_capacity(8);
+        Ok(backend.subscribe_frames(request)?)
     }
 
     /// Return visible, non-minimized top-level windows with valid bounds (top-most first).
@@ -563,6 +699,48 @@ mod tests {
         assert!(!session.has_restore_token());
         session.reset(true);
         assert!(!session.has_restore_token());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_cursor_token_paths_and_independent_reset() {
+        let dir = env::temp_dir().join(format!("scene-session-dual-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let base_token = dir.join("scene").join("restore_token");
+        let expected_cursor_token = dir.join("scene").join("restore_token_cursor");
+
+        let mut session = CaptureSession::with_token_path(base_token.clone());
+        assert_eq!(session.token_path(), base_token.as_path());
+        assert_eq!(session.cursor_token_path(), expected_cursor_token.as_path());
+        assert_eq!(session.token_path_for_cursor(false), base_token.as_path());
+        assert_eq!(
+            session.token_path_for_cursor(true),
+            expected_cursor_token.as_path()
+        );
+        assert!(!session.has_restore_token_cursor(false));
+        assert!(!session.has_restore_token_cursor(true));
+
+        save_restore_token(&base_token, "tok-hidden").unwrap();
+        save_restore_token(&expected_cursor_token, "tok-cursor").unwrap();
+        assert!(session.has_restore_token_cursor(false));
+        assert!(session.has_restore_token_cursor(true));
+
+        // Resetting only cursor token leaves hidden token untouched.
+        session.reset_cursor(true, true);
+        assert!(session.has_restore_token_cursor(false));
+        assert!(!session.has_restore_token_cursor(true));
+
+        // Re-create cursor token, then reset_all(false) keeps both on disk.
+        save_restore_token(&expected_cursor_token, "tok-cursor-2").unwrap();
+        session.reset_all(false);
+        assert!(session.has_restore_token_cursor(false));
+        assert!(session.has_restore_token_cursor(true));
+
+        // reset_all(true) removes both on disk.
+        session.reset_all(true);
+        assert!(!session.has_restore_token_cursor(false));
+        assert!(!session.has_restore_token_cursor(true));
 
         let _ = fs::remove_dir_all(&dir);
     }

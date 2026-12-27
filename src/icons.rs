@@ -81,6 +81,12 @@ pub const fn svg_source(kind: IconKind) -> &'static str {
         IconKind::GripVertical => include_str!("../assets/icons/grip-vertical.svg"),
         IconKind::Play => include_str!("../assets/icons/play.svg"),
         IconKind::Pause => include_str!("../assets/icons/pause.svg"),
+        IconKind::StopRecord => include_str!("../assets/icons/circle-stop.svg"),
+        IconKind::VolumeOn => include_str!("../assets/icons/volume-2.svg"),
+        IconKind::VolumeOff => include_str!("../assets/icons/volume-x.svg"),
+        IconKind::MicOn => include_str!("../assets/icons/mic.svg"),
+        IconKind::MicOff => include_str!("../assets/icons/mic-off.svg"),
+        IconKind::CursorToggle => include_str!("../assets/icons/mouse-pointer.svg"),
     }
 }
 
@@ -133,6 +139,12 @@ pub fn cached_icon_path(kind: IconKind) -> &'static Path {
         IconKind::GripVertical => icon_cache!(svg_source(IconKind::GripVertical)),
         IconKind::Play => icon_cache!(svg_source(IconKind::Play)),
         IconKind::Pause => icon_cache!(svg_source(IconKind::Pause)),
+        IconKind::StopRecord => icon_cache!(svg_source(IconKind::StopRecord)),
+        IconKind::VolumeOn => icon_cache!(svg_source(IconKind::VolumeOn)),
+        IconKind::VolumeOff => icon_cache!(svg_source(IconKind::VolumeOff)),
+        IconKind::MicOn => icon_cache!(svg_source(IconKind::MicOn)),
+        IconKind::MicOff => icon_cache!(svg_source(IconKind::MicOff)),
+        IconKind::CursorToggle => icon_cache!(svg_source(IconKind::CursorToggle)),
     }
 }
 
@@ -1107,10 +1119,16 @@ mod tests {
 
     #[test]
     fn all_embedded_lucide_icons_parse_with_valid_24x24_bounds() {
-        assert_eq!(IconKind::ALL.len(), 38);
+        assert_eq!(IconKind::ALL.len(), 44);
         assert!(IconKind::ALL.contains(&IconKind::GripVertical));
         assert!(IconKind::ALL.contains(&IconKind::Play));
         assert!(IconKind::ALL.contains(&IconKind::Pause));
+        assert!(IconKind::ALL.contains(&IconKind::StopRecord));
+        assert!(IconKind::ALL.contains(&IconKind::VolumeOn));
+        assert!(IconKind::ALL.contains(&IconKind::VolumeOff));
+        assert!(IconKind::ALL.contains(&IconKind::MicOn));
+        assert!(IconKind::ALL.contains(&IconKind::MicOff));
+        assert!(IconKind::ALL.contains(&IconKind::CursorToggle));
         for &kind in IconKind::ALL {
             let path = parse_svg_paths(svg_source(kind))
                 .unwrap_or_else(|e| panic!("failed to parse icon {kind:?}: {e}"));
