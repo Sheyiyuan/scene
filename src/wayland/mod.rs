@@ -42,14 +42,14 @@ use smithay_client_toolkit::{
     shell::{
         WaylandSurface,
         wlr_layer::{
-            KeyboardInteractivity, LayerShell, LayerShellHandler, LayerSurface,
-            LayerSurfaceConfigure,
+            KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure, SurfaceKind,
         },
     },
     shm::{Shm, ShmHandler},
 };
 use wayland_client::{
-    Connection, Dispatch, QueueHandle,
+    Connection, Dispatch, Proxy, QueueHandle,
     globals::registry_queue_init,
     protocol::{
         wl_callback, wl_data_device_manager::DndAction, wl_data_source::WlDataSource, wl_keyboard,
@@ -3188,6 +3188,7 @@ impl LayerShellHandler for DaemonState {
             .as_ref()
             .is_some_and(|ov| ov.monitor_index_for_surface(surface).is_some())
         {
+            eprintln!("scene: compositor closed overlay surface");
             self.close_overlay();
             return;
         }
@@ -4204,6 +4205,16 @@ impl PointerHandler for DaemonState {
     }
 }
 
+/// Update a layer surface's `zwlr_layer_shell_v1` layer when the bound global supports v2+.
+fn set_layer_if_supported(layer_surf: &LayerSurface, target: Layer) {
+    match layer_surf.kind() {
+        SurfaceKind::Wlr(wlr) if wlr.version() >= 2 => {
+            layer_surf.set_layer(target);
+        }
+        _ => {}
+    }
+}
+
 impl DaemonState {
     // ── Live Playback Mode (Scheme A: Play / Pause) ──────────────────────────
 
@@ -4215,6 +4226,9 @@ impl DaemonState {
             let sel = ov.active_selection();
             let dragging_toolbar = ov.is_toolbar_dragging();
             for (idx, mon) in ov.monitors.iter().enumerate() {
+                // Live Mode has no text input / IME, so elevate to Layer::Overlay to stay above
+                // fullscreen and keep-above windows when focus moves to underlying applications.
+                set_layer_if_supported(&mon.layer, Layer::Overlay);
                 mon.layer
                     .set_keyboard_interactivity(KeyboardInteractivity::None);
                 let wl_surf = mon.layer.wl_surface();
@@ -4252,6 +4266,8 @@ impl DaemonState {
                 .unwrap_or(0)
                 .min(ov.monitors.len().saturating_sub(1));
             for (idx, mon) in ov.monitors.iter().enumerate() {
+                // Return to Layer::Top in frozen edit mode so Fcitx5 IME popups stay on top.
+                set_layer_if_supported(&mon.layer, Layer::Top);
                 let interactivity = if idx == sel_mon {
                     KeyboardInteractivity::Exclusive
                 } else {
