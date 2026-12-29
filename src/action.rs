@@ -501,6 +501,27 @@ impl KeyStroke {
         parts.push(display_key);
         parts.join("+")
     }
+
+    /// Format as an XDG `GlobalShortcuts` Portal `preferred_trigger` hint
+    /// (e.g. `"Ctrl+Shift+R"`, `"F1"`, `"Super+Print"`).
+    pub fn to_portal_trigger(&self) -> String {
+        let mut parts = Vec::with_capacity(5);
+        if self.ctrl {
+            parts.push("Ctrl");
+        }
+        if self.alt {
+            parts.push("Alt");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if self.logo {
+            parts.push("Super");
+        }
+        let canonical = canonicalize_key(&self.key);
+        parts.push(canonical.as_str());
+        parts.join("+")
+    }
 }
 
 impl fmt::Display for KeyStroke {

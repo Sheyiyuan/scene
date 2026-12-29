@@ -184,7 +184,7 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
 
     // 3. XDG GlobalShortcuts portal listener (best-effort, runs on background thread).
     let (shortcut_tx, shortcut_rx) = calloop::channel::channel::<Action>();
-    shortcuts::spawn_global_shortcuts(shortcut_tx);
+    shortcuts::spawn_global_shortcuts(keymap.clone(), shortcut_tx);
 
     // 4. Asynchronous screen recording completion channel (never blocks the Wayland loop).
     let (record_done_tx, record_done_rx) =

@@ -118,14 +118,6 @@ impl DaemonState {
                 .as_ref()
                 .is_some_and(|ov| ov.selected_monitor_idx().is_some());
 
-            // Standalone Shift press toggles HEX/RGB readout on the magnifier card (capture mode).
-            if !standalone && matches!(event.keysym, Keysym::Shift_L | Keysym::Shift_R) {
-                if let Some(ov) = &mut self.overlay {
-                    ov.toggle_color_format();
-                }
-                return;
-            }
-
             // Shift + Arrow keys resize selection by 1px in capture mode.
             if !standalone
                 && self.modifiers.shift

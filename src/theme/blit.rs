@@ -534,9 +534,9 @@ pub fn draw_magnifier_card(
     // Shortcut hint row.
     let row3_y = row2_y + 20.0;
     let hint = if show_rgb {
-        "[C] 复制  [Shift] HEX"
+        "[C] 复制  [Space] HEX"
     } else {
-        "[C] 复制  [Shift] RGB"
+        "[C] 复制  [Space] RGB"
     };
     text.draw_label(
         pixmap,
