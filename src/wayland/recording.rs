@@ -1,7 +1,6 @@
 //! Screen recording lifecycle (start / pause / stop / cancel / completion) and notifications.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 
 use serde_json::json;
 use skypath_core::ScreenRect;
@@ -9,6 +8,7 @@ use wayland_client::protocol::wl_output;
 
 use crate::{
     config::RecordConfig,
+    diagnostics,
     geometry::{MonitorRect, RectI},
     protocol::{CaptureCommand, CaptureDelivery, CaptureMode, RecordCommand},
     record::{self, RecordCompletion, RecordError, RecordOptions, RecorderHandle},
@@ -342,7 +342,7 @@ impl DaemonState {
                 eprintln!("scene: recording cancelled");
             }
             Err(err) => {
-                eprintln!("scene: recording failed: {err}");
+                diagnostics::report_error("录屏失败", &err.to_string());
             }
         }
     }
@@ -353,17 +353,7 @@ fn notify_recording_saved(path: &Path) {
     let filename = path
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("recording")
-        .to_owned();
+        .unwrap_or("recording");
     let body = format!("{filename}（已复制到剪贴板）");
-    let _ = std::thread::Builder::new()
-        .name("scene-notify".into())
-        .spawn(move || {
-            let _ = Command::new("notify-send")
-                .args(["-a", "Scene", "-i", "video-x-generic", "录屏已保存", &body])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        });
+    diagnostics::notify_desktop("录屏已保存", &body, "video-x-generic");
 }

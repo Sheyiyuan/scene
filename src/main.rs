@@ -755,11 +755,25 @@ fn send_with_autostart_timeout(
 
 fn spawn_daemon_background() -> std::io::Result<()> {
     let exe = env::current_exe()?;
+    let log_path = scene::diagnostics::default_log_path();
+    let (stdout_cfg, stderr_cfg) = match scene::diagnostics::open_rotating_log_file(
+        &log_path,
+        scene::diagnostics::DEFAULT_LOG_MAX_BYTES,
+    ) {
+        Ok(err_file) => {
+            let out_cfg = err_file
+                .try_clone()
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null());
+            (out_cfg, Stdio::from(err_file))
+        }
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
     Command::new(exe)
         .arg("daemon")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg)
         .spawn()?;
     Ok(())
 }

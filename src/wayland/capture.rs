@@ -12,6 +12,7 @@ use wayland_client::protocol::wl_output;
 use crate::{
     action::Action,
     annotate::{self, AnnotationDoc},
+    diagnostics,
     geometry::{MonitorRect, RectI},
     history::HistoryKind,
     image_io::RgbaImage,
@@ -63,7 +64,7 @@ impl DaemonState {
                 Timer::from_duration(Duration::from_secs(delay)),
                 move |_, _, state| {
                     if let Err(err) = state.execute_capture(delayed_cmd.clone(), None) {
-                        eprintln!("scene: delayed capture failed: {err}");
+                        diagnostics::report_error("延时截屏失败", &err);
                     }
                     TimeoutAction::Drop
                 },

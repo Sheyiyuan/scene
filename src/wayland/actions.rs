@@ -4,6 +4,7 @@ use crate::{
     action::Action,
     annotate::{self, AnnotationTool},
     clipboard::ClipboardContent,
+    diagnostics,
     history::HistoryKind,
     protocol::{CaptureCommand, CaptureDelivery, CaptureMode, PinSource, RecordCommand},
 };
@@ -18,7 +19,7 @@ impl DaemonState {
         match action {
             // ── Global actions ───────────────────────────────────────────────
             Action::CaptureRegion => {
-                let _ = self.start_capture(
+                if let Err(err) = self.start_capture(
                     CaptureCommand {
                         mode: CaptureMode::Region,
                         delay_secs: 0,
@@ -26,10 +27,12 @@ impl DaemonState {
                         show_cursor: None,
                     },
                     serial,
-                );
+                ) {
+                    diagnostics::report_error("截屏失败", &err);
+                }
             }
             Action::CaptureWindow => {
-                let _ = self.start_capture(
+                if let Err(err) = self.start_capture(
                     CaptureCommand {
                         mode: CaptureMode::Window,
                         delay_secs: 0,
@@ -37,10 +40,12 @@ impl DaemonState {
                         show_cursor: None,
                     },
                     serial,
-                );
+                ) {
+                    diagnostics::report_error("窗口截屏失败", &err);
+                }
             }
             Action::CaptureScreen => {
-                let _ = self.start_capture(
+                if let Err(err) = self.start_capture(
                     CaptureCommand {
                         mode: CaptureMode::Screen,
                         delay_secs: 0,
@@ -48,10 +53,12 @@ impl DaemonState {
                         show_cursor: None,
                     },
                     serial,
-                );
+                ) {
+                    diagnostics::report_error("全屏截屏失败", &err);
+                }
             }
             Action::CaptureDelay3s => {
-                let _ = self.start_capture(
+                if let Err(err) = self.start_capture(
                     CaptureCommand {
                         mode: CaptureMode::Region,
                         delay_secs: 3,
@@ -59,7 +66,9 @@ impl DaemonState {
                         show_cursor: None,
                     },
                     serial,
-                );
+                ) {
+                    diagnostics::report_error("延时截屏失败", &err);
+                }
             }
             Action::CaptureCursorToggle => {
                 self.capture_show_cursor = !self.capture_show_cursor;
@@ -78,7 +87,7 @@ impl DaemonState {
                     mode: CaptureMode::Region,
                     ..RecordCommand::default()
                 }) {
-                    eprintln!("scene: {err}");
+                    diagnostics::report_error("无法开始录屏", &err);
                 }
             }
             Action::RecordScreen => {
@@ -86,7 +95,7 @@ impl DaemonState {
                     mode: CaptureMode::Screen,
                     ..RecordCommand::default()
                 }) {
-                    eprintln!("scene: {err}");
+                    diagnostics::report_error("无法开始录屏", &err);
                 }
             }
             Action::RecordStop => {
@@ -106,12 +115,12 @@ impl DaemonState {
             }
             Action::PinClipboard => {
                 if let Err(err) = self.pin_from_source(PinSource::Clipboard) {
-                    eprintln!("scene: pin clipboard failed: {err}");
+                    diagnostics::report_error("剪贴板贴图失败", &err);
                 }
             }
             Action::PinReopenLast => {
                 if let Err(err) = self.pin_from_source(PinSource::Last) {
-                    eprintln!("scene: reopen last failed: {err}");
+                    diagnostics::report_error("恢复历史失败", &err);
                 }
             }
             Action::PinsToggle => {
@@ -127,7 +136,7 @@ impl DaemonState {
             Action::PinsClear => self.clear_all_pins(),
             Action::ReauthDisplays => {
                 if let Err(err) = self.reauthorize_displays() {
-                    eprintln!("scene: {err}");
+                    diagnostics::report_error("重新授权显示器失败", &err);
                 }
             }
             Action::Quit => {
