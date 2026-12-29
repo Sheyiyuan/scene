@@ -35,10 +35,7 @@ Wayland-native screenshot, screen-pinning, non-destructive vector annotation, an
 
 ## Build & Install
 
-Clone `skypath-core` alongside `scene` as a sibling directory:
-
 ```bash
-git clone https://github.com/Sheyiyuan/skypath-core.git
 git clone https://github.com/Sheyiyuan/scene.git
 cd scene
 cargo build --release

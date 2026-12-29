@@ -6,7 +6,7 @@ license = "GPL-3.0-or-later"
 description = "Wayland-native screenshot, screen-pinning, and annotation tool built on skypath-core"
 
 [dependencies]
-skypath-core = { path = "../skypath-core", default-features = false, features = ["capture", "stream", "windows"] }
+skypath-core = { version = "0.1", default-features = false, features = ["capture", "stream", "windows"] }
 
 # Wayland native UI stack (zero GTK/Qt dependencies)
 smithay-client-toolkit = "0.20"

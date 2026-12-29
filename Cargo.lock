@@ -1334,6 +1334,8 @@ dependencies = [
 [[package]]
 name = "skypath-core"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b89b908aa80340b788e891aae599127a340dfab9f31093fa145d1c410d51182"
 dependencies = [
  "ashpd",
  "futures-util",
