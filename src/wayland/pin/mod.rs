@@ -6,6 +6,9 @@ mod render;
 mod toolbar_surface;
 mod window;
 
+#[cfg(test)]
+mod tests;
+
 pub use menu::{ContextMenu, MenuEntry};
 pub use toolbar_surface::PinToolbarSurface;
 pub use window::{PinSurface, PinWindow};

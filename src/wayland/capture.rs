@@ -330,13 +330,16 @@ impl DaemonState {
                     .history
                     .get(id)
                     .ok_or_else(|| format!("history entry #{id} not found"))?;
+                let image = entry
+                    .decode_image()
+                    .map_err(|e| format!("failed to decode history entry #{id}: {e}"))?;
                 let doc = entry
                     .annotations_json
                     .as_deref()
                     .and_then(|s| AnnotationDoc::from_json(s).ok())
                     .unwrap_or_default();
                 let logical = self.history_logical_sizes.get(&id).copied();
-                (entry.image.clone(), doc, logical, entry.label.clone())
+                (image, doc, logical, entry.label.clone())
             }
         };
 

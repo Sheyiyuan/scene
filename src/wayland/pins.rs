@@ -85,6 +85,9 @@ impl DaemonState {
                     .history
                     .latest()
                     .ok_or_else(|| "history is empty".to_owned())?;
+                let image = entry.decode_image().map_err(|e| {
+                    format!("failed to decode latest history entry #{}: {e}", entry.id)
+                })?;
                 let doc = entry
                     .annotations_json
                     .as_deref()
@@ -94,14 +97,17 @@ impl DaemonState {
                     .history_logical_sizes
                     .get(&entry.id)
                     .copied()
-                    .unwrap_or((entry.image.width, entry.image.height));
-                (entry.label.clone(), entry.image.clone(), dims, doc)
+                    .unwrap_or((entry.width, entry.height));
+                (entry.label.clone(), image, dims, doc)
             }
             PinSource::History(id) => {
                 let entry = self
                     .history
                     .get(id)
                     .ok_or_else(|| format!("history entry #{id} not found"))?;
+                let image = entry
+                    .decode_image()
+                    .map_err(|e| format!("failed to decode history entry #{id}: {e}"))?;
                 let doc = entry
                     .annotations_json
                     .as_deref()
@@ -111,8 +117,8 @@ impl DaemonState {
                     .history_logical_sizes
                     .get(&id)
                     .copied()
-                    .unwrap_or((entry.image.width, entry.image.height));
-                (entry.label.clone(), entry.image.clone(), dims, doc)
+                    .unwrap_or((entry.width, entry.height));
+                (entry.label.clone(), image, dims, doc)
             }
         };
 

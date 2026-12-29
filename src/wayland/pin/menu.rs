@@ -31,12 +31,12 @@ use crate::{
 
 use super::PinWindow;
 
-const MENU_SHADOW_PAD: i32 = 16;
-const MENU_CARD_W: f32 = 228.0;
-const MENU_ROW_H: f32 = 30.0;
-const MENU_PAD_Y: f32 = 6.0;
-const MENU_PAD_X: f32 = 6.0;
-const MENU_SEP_H: f32 = 9.0;
+pub(super) const MENU_SHADOW_PAD: i32 = 16;
+pub(super) const MENU_CARD_W: f32 = 228.0;
+pub(super) const MENU_ROW_H: f32 = 30.0;
+pub(super) const MENU_PAD_Y: f32 = 6.0;
+pub(super) const MENU_PAD_X: f32 = 6.0;
+pub(super) const MENU_SEP_H: f32 = 9.0;
 
 /// Single entry in the pin right-click [`ContextMenu`].
 #[derive(Debug, Clone)]
@@ -85,126 +85,16 @@ impl ContextMenu {
         fractional_scale_mgr: Option<&WpFractionalScaleManagerV1>,
         qh: &QueueHandle<DaemonState>,
     ) -> Result<Self, String> {
-        let entry = |action: Action,
-                     label: &str,
-                     icon: Option<IconKind>,
-                     danger: bool,
-                     separator_before: bool| MenuEntry {
-            action,
-            label: label.to_owned(),
-            shortcut: keymap.display_shortcut(action),
-            icon,
-            danger,
-            separator_before,
-        };
-
-        let annotate_label = if pin.annotating {
-            "退出二次批注"
-        } else {
-            "原地二次批注"
-        };
-        let ghost_label = if pin.transform.ghost {
-            "关闭鼠标穿透"
-        } else {
-            "开启鼠标穿透"
-        };
-        let (collapse_label, collapse_icon) = if pin.transform.collapsed {
-            ("展开原图", IconKind::Expand)
-        } else {
-            ("折叠为缩略图", IconKind::Collapse)
-        };
-
-        let entries = vec![
-            entry(
-                Action::PinCopy,
-                "复制图片",
-                Some(IconKind::Copy),
-                false,
-                false,
-            ),
-            entry(
-                Action::PinSave,
-                "保存 PNG",
-                Some(IconKind::Save),
-                false,
-                false,
-            ),
-            entry(
-                Action::PinSaveAs,
-                "另存为…",
-                Some(IconKind::Save),
-                false,
-                false,
-            ),
-            entry(
-                Action::PinAnnotateToggle,
-                annotate_label,
-                Some(IconKind::Annotate),
-                false,
-                true,
-            ),
-            entry(
-                Action::PinGhostToggle,
-                ghost_label,
-                Some(IconKind::Ghost),
-                false,
-                true,
-            ),
-            entry(
-                Action::PinResetZoom,
-                "重置 100% 大小",
-                Some(IconKind::ResetZoom),
-                false,
-                false,
-            ),
-            entry(
-                Action::PinFlipH,
-                "水平翻转",
-                Some(IconKind::FlipH),
-                false,
-                false,
-            ),
-            entry(
-                Action::PinCollapseToggle,
-                collapse_label,
-                Some(collapse_icon),
-                false,
-                false,
-            ),
-            entry(
-                Action::PinClose,
-                "关闭贴图",
-                Some(IconKind::Close),
-                true,
-                true,
-            ),
-        ];
-
+        let entries = build_menu_entries(
+            pin.annotating,
+            pin.transform.ghost,
+            pin.transform.collapsed,
+            keymap,
+        );
         let card_h = menu_card_height(&entries);
-        let pad = MENU_SHADOW_PAD as u32;
-        let surface_w = MENU_CARD_W.ceil() as u32 + pad * 2;
-        let surface_h = card_h.ceil() as u32 + pad * 2;
-
-        // Clamp card within monitor bounds so small pins never truncate the menu.
-        let mut card_x = cursor_local_on_monitor.0 + 4;
-        let mut card_y = cursor_local_on_monitor.1 + 4;
-        if let Some(m) = monitor_bounds {
-            let max_x = (m.width - MENU_CARD_W.ceil() as i32 - 8).max(8);
-            let max_y = (m.height - card_h.ceil() as i32 - 8).max(8);
-            if card_x > max_x {
-                card_x =
-                    (cursor_local_on_monitor.0 - MENU_CARD_W.ceil() as i32 - 4).clamp(8, max_x);
-            } else {
-                card_x = card_x.clamp(8, max_x);
-            }
-            if card_y > max_y {
-                card_y = (cursor_local_on_monitor.1 - card_h.ceil() as i32 - 4).clamp(8, max_y);
-            } else {
-                card_y = card_y.clamp(8, max_y);
-            }
-        }
-        let margin_x = card_x - MENU_SHADOW_PAD;
-        let margin_y = card_y - MENU_SHADOW_PAD;
+        let (surface_w, surface_h) = menu_surface_size(&entries);
+        let (margin_x, margin_y) =
+            compute_menu_margins(cursor_local_on_monitor, card_h, monitor_bounds);
 
         let wl_surface = compositor.create_surface(qh);
         let viewport = viewporter.map(|vp| vp.get_viewport(&wl_surface, qh, ()));
@@ -275,23 +165,7 @@ impl ContextMenu {
     }
 
     pub fn hit_test(&self, pos: (f64, f64)) -> Option<usize> {
-        let px = pos.0 as f32;
-        let py = pos.1 as f32;
-        let pad = MENU_SHADOW_PAD as f32;
-        if px < pad + MENU_PAD_X || px > pad + MENU_CARD_W - MENU_PAD_X {
-            return None;
-        }
-        let mut y = pad + MENU_PAD_Y;
-        for (idx, entry) in self.entries.iter().enumerate() {
-            if entry.separator_before {
-                y += MENU_SEP_H;
-            }
-            if py >= y && py < y + MENU_ROW_H {
-                return Some(idx);
-            }
-            y += MENU_ROW_H;
-        }
-        None
+        hit_test_menu_entries(&self.entries, pos)
     }
 
     pub fn draw(&mut self, text: &mut TextEngine, qh: &QueueHandle<DaemonState>) {
@@ -316,123 +190,7 @@ impl ContextMenu {
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        pixmap.fill(Color::TRANSPARENT);
-
-        let pad = MENU_SHADOW_PAD as f32;
-        let card_h = menu_card_height(&self.entries);
-        theme::draw_capsule(pixmap, pad, pad, MENU_CARD_W, card_h, 12.0, true, scale_f);
-
-        let xf = Transform::from_scale(scale_f, scale_f);
-        let mut y = pad + MENU_PAD_Y;
-        for (idx, entry) in self.entries.iter().enumerate() {
-            if entry.separator_before {
-                let sep_y = y + MENU_SEP_H * 0.5;
-                if let Some(rect) = tiny_skia::Rect::from_xywh(
-                    pad + 12.0,
-                    sep_y,
-                    MENU_CARD_W - 24.0,
-                    (1.0 / scale_f).max(0.75),
-                ) {
-                    let mut p = Paint::default();
-                    p.set_color_rgba8(255, 255, 255, 24);
-                    pixmap.fill_rect(rect, &p, xf, None);
-                }
-                y += MENU_SEP_H;
-            }
-
-            let hovered = self.hovered_index == Some(idx);
-            if hovered
-                && let Some(hl) = theme::rounded_rect_path(
-                    pad + MENU_PAD_X,
-                    y + 1.0,
-                    MENU_CARD_W - MENU_PAD_X * 2.0,
-                    MENU_ROW_H - 2.0,
-                    7.0,
-                )
-            {
-                let mut paint = Paint {
-                    anti_alias: true,
-                    ..Paint::default()
-                };
-                if entry.danger {
-                    paint.set_color_rgba8(STATUS_RED.0, STATUS_RED.1, STATUS_RED.2, 64);
-                } else {
-                    paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 56);
-                }
-                pixmap.fill_path(&hl, &paint, FillRule::Winding, xf, None);
-            }
-
-            let fg = if entry.danger {
-                if hovered {
-                    (255, 255, 255, 255)
-                } else {
-                    STATUS_RED
-                }
-            } else if hovered {
-                (255, 255, 255, 255)
-            } else {
-                TEXT_PRIMARY
-            };
-
-            let icon_fg = if !entry.danger && hovered {
-                ACCENT_LIME
-            } else {
-                fg
-            };
-
-            if let Some(icon) = entry.icon {
-                theme::draw_icon(
-                    pixmap,
-                    icon,
-                    pad + MENU_PAD_X + 14.0,
-                    y + MENU_ROW_H * 0.5,
-                    13.0,
-                    icon_fg,
-                    scale_f,
-                );
-            }
-
-            let label_x = pad + MENU_PAD_X + 28.0;
-            let text_y = y + (MENU_ROW_H - 16.5) * 0.5;
-            text.draw_label(
-                pixmap,
-                &entry.label,
-                label_x,
-                text_y,
-                126.0,
-                12.5,
-                false,
-                fg,
-                scale_f,
-            );
-
-            if let Some(shortcut) = &entry.shortcut {
-                let sc_color = if hovered {
-                    if entry.danger {
-                        (255, 224, 222, 230)
-                    } else {
-                        (224, 246, 152, 235)
-                    }
-                } else {
-                    TEXT_SECONDARY
-                };
-                let (sw, _) = text.measure_label(shortcut, 11.0, true);
-                let sc_x = pad + MENU_CARD_W - MENU_PAD_X - 10.0 - sw;
-                text.draw_label(
-                    pixmap,
-                    shortcut,
-                    sc_x.max(label_x + 92.0),
-                    y + (MENU_ROW_H - 14.5) * 0.5,
-                    sw + 4.0,
-                    11.0,
-                    true,
-                    sc_color,
-                    scale_f,
-                );
-            }
-
-            y += MENU_ROW_H;
-        }
+        render_menu_pixmap(pixmap, &self.entries, self.hovered_index, text, scale_f);
 
         let stride = (phys_w * 4) as i32;
         let Ok((buffer, canvas)) = self.pool.create_buffer(
@@ -464,7 +222,289 @@ impl ContextMenu {
     }
 }
 
-fn menu_card_height(entries: &[MenuEntry]) -> f32 {
+pub(super) fn build_menu_entries(
+    annotating: bool,
+    ghost: bool,
+    collapsed: bool,
+    keymap: &Keymap,
+) -> Vec<MenuEntry> {
+    let entry = |action: Action,
+                 label: &str,
+                 icon: Option<IconKind>,
+                 danger: bool,
+                 separator_before: bool| MenuEntry {
+        action,
+        label: label.to_owned(),
+        shortcut: keymap.display_shortcut(action),
+        icon,
+        danger,
+        separator_before,
+    };
+
+    let annotate_label = if annotating {
+        "退出二次批注"
+    } else {
+        "原地二次批注"
+    };
+    let ghost_label = if ghost {
+        "关闭鼠标穿透"
+    } else {
+        "开启鼠标穿透"
+    };
+    let (collapse_label, collapse_icon) = if collapsed {
+        ("展开原图", IconKind::Expand)
+    } else {
+        ("折叠为缩略图", IconKind::Collapse)
+    };
+
+    vec![
+        entry(
+            Action::PinCopy,
+            "复制图片",
+            Some(IconKind::Copy),
+            false,
+            false,
+        ),
+        entry(
+            Action::PinSave,
+            "保存 PNG",
+            Some(IconKind::Save),
+            false,
+            false,
+        ),
+        entry(
+            Action::PinSaveAs,
+            "另存为…",
+            Some(IconKind::Save),
+            false,
+            false,
+        ),
+        entry(
+            Action::PinAnnotateToggle,
+            annotate_label,
+            Some(IconKind::Annotate),
+            false,
+            true,
+        ),
+        entry(
+            Action::PinGhostToggle,
+            ghost_label,
+            Some(IconKind::Ghost),
+            false,
+            true,
+        ),
+        entry(
+            Action::PinResetZoom,
+            "重置 100% 大小",
+            Some(IconKind::ResetZoom),
+            false,
+            false,
+        ),
+        entry(
+            Action::PinFlipH,
+            "水平翻转",
+            Some(IconKind::FlipH),
+            false,
+            false,
+        ),
+        entry(
+            Action::PinCollapseToggle,
+            collapse_label,
+            Some(collapse_icon),
+            false,
+            false,
+        ),
+        entry(
+            Action::PinClose,
+            "关闭贴图",
+            Some(IconKind::Close),
+            true,
+            true,
+        ),
+    ]
+}
+
+pub(super) fn menu_card_height(entries: &[MenuEntry]) -> f32 {
     let sep_count = entries.iter().filter(|e| e.separator_before).count() as f32;
     MENU_PAD_Y * 2.0 + entries.len() as f32 * MENU_ROW_H + sep_count * MENU_SEP_H
+}
+
+pub(super) fn menu_surface_size(entries: &[MenuEntry]) -> (u32, u32) {
+    let card_h = menu_card_height(entries);
+    let pad = MENU_SHADOW_PAD as u32;
+    (
+        MENU_CARD_W.ceil() as u32 + pad * 2,
+        card_h.ceil() as u32 + pad * 2,
+    )
+}
+
+pub(super) fn compute_menu_margins(
+    cursor_local_on_monitor: (i32, i32),
+    card_h: f32,
+    monitor_bounds: Option<MonitorRect>,
+) -> (i32, i32) {
+    // Clamp card within monitor bounds so small pins never truncate the menu.
+    let mut card_x = cursor_local_on_monitor.0 + 4;
+    let mut card_y = cursor_local_on_monitor.1 + 4;
+    if let Some(m) = monitor_bounds {
+        let max_x = (m.width - MENU_CARD_W.ceil() as i32 - 8).max(8);
+        let max_y = (m.height - card_h.ceil() as i32 - 8).max(8);
+        if card_x > max_x {
+            card_x = (cursor_local_on_monitor.0 - MENU_CARD_W.ceil() as i32 - 4).clamp(8, max_x);
+        } else {
+            card_x = card_x.clamp(8, max_x);
+        }
+        if card_y > max_y {
+            card_y = (cursor_local_on_monitor.1 - card_h.ceil() as i32 - 4).clamp(8, max_y);
+        } else {
+            card_y = card_y.clamp(8, max_y);
+        }
+    }
+    (card_x - MENU_SHADOW_PAD, card_y - MENU_SHADOW_PAD)
+}
+
+pub(super) fn hit_test_menu_entries(entries: &[MenuEntry], pos: (f64, f64)) -> Option<usize> {
+    let px = pos.0 as f32;
+    let py = pos.1 as f32;
+    let pad = MENU_SHADOW_PAD as f32;
+    if px < pad + MENU_PAD_X || px > pad + MENU_CARD_W - MENU_PAD_X {
+        return None;
+    }
+    let mut y = pad + MENU_PAD_Y;
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.separator_before {
+            y += MENU_SEP_H;
+        }
+        if py >= y && py < y + MENU_ROW_H {
+            return Some(idx);
+        }
+        y += MENU_ROW_H;
+    }
+    None
+}
+
+pub(super) fn render_menu_pixmap(
+    pixmap: &mut Pixmap,
+    entries: &[MenuEntry],
+    hovered_index: Option<usize>,
+    text: &mut TextEngine,
+    scale_f: f32,
+) {
+    pixmap.fill(Color::TRANSPARENT);
+
+    let pad = MENU_SHADOW_PAD as f32;
+    let card_h = menu_card_height(entries);
+    theme::draw_capsule(pixmap, pad, pad, MENU_CARD_W, card_h, 12.0, true, scale_f);
+
+    let xf = Transform::from_scale(scale_f, scale_f);
+    let mut y = pad + MENU_PAD_Y;
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.separator_before {
+            let sep_y = y + MENU_SEP_H * 0.5;
+            if let Some(rect) = tiny_skia::Rect::from_xywh(
+                pad + 12.0,
+                sep_y,
+                MENU_CARD_W - 24.0,
+                (1.0 / scale_f).max(0.75),
+            ) {
+                let mut p = Paint::default();
+                p.set_color_rgba8(255, 255, 255, 24);
+                pixmap.fill_rect(rect, &p, xf, None);
+            }
+            y += MENU_SEP_H;
+        }
+
+        let hovered = hovered_index == Some(idx);
+        if hovered
+            && let Some(hl) = theme::rounded_rect_path(
+                pad + MENU_PAD_X,
+                y + 1.0,
+                MENU_CARD_W - MENU_PAD_X * 2.0,
+                MENU_ROW_H - 2.0,
+                7.0,
+            )
+        {
+            let mut paint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            if entry.danger {
+                paint.set_color_rgba8(STATUS_RED.0, STATUS_RED.1, STATUS_RED.2, 64);
+            } else {
+                paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 56);
+            }
+            pixmap.fill_path(&hl, &paint, FillRule::Winding, xf, None);
+        }
+
+        let fg = if entry.danger {
+            if hovered {
+                (255, 255, 255, 255)
+            } else {
+                STATUS_RED
+            }
+        } else if hovered {
+            (255, 255, 255, 255)
+        } else {
+            TEXT_PRIMARY
+        };
+
+        let icon_fg = if !entry.danger && hovered {
+            ACCENT_LIME
+        } else {
+            fg
+        };
+
+        if let Some(icon) = entry.icon {
+            theme::draw_icon(
+                pixmap,
+                icon,
+                pad + MENU_PAD_X + 14.0,
+                y + MENU_ROW_H * 0.5,
+                13.0,
+                icon_fg,
+                scale_f,
+            );
+        }
+
+        let label_x = pad + MENU_PAD_X + 28.0;
+        let text_y = y + (MENU_ROW_H - 16.5) * 0.5;
+        text.draw_label(
+            pixmap,
+            &entry.label,
+            label_x,
+            text_y,
+            126.0,
+            12.5,
+            false,
+            fg,
+            scale_f,
+        );
+
+        if let Some(shortcut) = &entry.shortcut {
+            let sc_color = if hovered {
+                if entry.danger {
+                    (255, 224, 222, 230)
+                } else {
+                    (224, 246, 152, 235)
+                }
+            } else {
+                TEXT_SECONDARY
+            };
+            let (sw, _) = text.measure_label(shortcut, 11.0, true);
+            let sc_x = pad + MENU_CARD_W - MENU_PAD_X - 10.0 - sw;
+            text.draw_label(
+                pixmap,
+                shortcut,
+                sc_x.max(label_x + 92.0),
+                y + (MENU_ROW_H - 14.5) * 0.5,
+                sw + 4.0,
+                11.0,
+                true,
+                sc_color,
+                scale_f,
+            );
+        }
+
+        y += MENU_ROW_H;
+    }
 }

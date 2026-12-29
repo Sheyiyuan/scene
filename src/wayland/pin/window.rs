@@ -105,7 +105,7 @@ pub struct PinWindow {
 
 impl PinWindow {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    fn from_parts(
         id: u64,
         label: String,
         image: RgbaImage,
@@ -118,18 +118,11 @@ impl PinWindow {
         base_h: u32,
         initial_zoom: f32,
         output: Option<wl_output::WlOutput>,
-        initial_scale: Option<f64>,
-        compositor: &CompositorState,
-        layer_shell: &LayerShell,
-        shm: &Shm,
-        viewporter: Option<&WpViewporter>,
-        fractional_scale_mgr: Option<&WpFractionalScaleManagerV1>,
-        qh: &QueueHandle<DaemonState>,
-    ) -> Result<Self, String> {
+    ) -> Self {
         let mut transform = PinTransform::new(margin_x, margin_y, base_w, base_h, PIN_SHADOW_PAD);
         transform.set_zoom(initial_zoom);
 
-        let mut pin = Self {
+        Self {
             id,
             label,
             image,
@@ -155,7 +148,74 @@ impl PinWindow {
             fallback_sync_pending: false,
             latest_pointer_pos: (0.0, 0.0),
             last_left_click: None,
-        };
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_headless(
+        id: u64,
+        label: String,
+        image: RgbaImage,
+        initial_doc: AnnotationDoc,
+        margin_x: f64,
+        margin_y: f64,
+        base_w: u32,
+        base_h: u32,
+        initial_zoom: f32,
+    ) -> Self {
+        Self::from_parts(
+            id,
+            label,
+            image,
+            initial_doc,
+            AnnotationStyle::default(),
+            Vec::new(),
+            margin_x,
+            margin_y,
+            base_w,
+            base_h,
+            initial_zoom,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: u64,
+        label: String,
+        image: RgbaImage,
+        initial_doc: AnnotationDoc,
+        initial_style: AnnotationStyle,
+        initial_recent_fonts: Vec<String>,
+        margin_x: f64,
+        margin_y: f64,
+        base_w: u32,
+        base_h: u32,
+        initial_zoom: f32,
+        output: Option<wl_output::WlOutput>,
+        initial_scale: Option<f64>,
+        compositor: &CompositorState,
+        layer_shell: &LayerShell,
+        shm: &Shm,
+        viewporter: Option<&WpViewporter>,
+        fractional_scale_mgr: Option<&WpFractionalScaleManagerV1>,
+        qh: &QueueHandle<DaemonState>,
+    ) -> Result<Self, String> {
+        let mut pin = Self::from_parts(
+            id,
+            label,
+            image,
+            initial_doc,
+            initial_style,
+            initial_recent_fonts,
+            margin_x,
+            margin_y,
+            base_w,
+            base_h,
+            initial_zoom,
+            output,
+        );
         pin.create_surface(
             initial_scale,
             compositor,
@@ -269,6 +329,18 @@ impl PinWindow {
         (lx, ly)
     }
 
+    /// Map a base-image logical canvas coordinate back into surface-local logical coordinates.
+    pub fn canvas_to_surface(&self, pos: (f32, f32)) -> (f64, f64) {
+        let pad = self.transform.shadow_pad as f32;
+        let zoom = self.transform.zoom.max(0.05);
+        let lx = if self.transform.flipped_h {
+            self.transform.base_w as f32 - pos.0
+        } else {
+            pos.0
+        };
+        (f64::from(lx * zoom + pad), f64::from(pos.1 * zoom + pad))
+    }
+
     /// Export full physical-resolution image with all non-destructive annotations rasterized cleanly.
     pub fn export_image(&self, text: &mut TextEngine) -> RgbaImage {
         let rendered = annotate::render_onto_rgba(
@@ -356,30 +428,16 @@ impl PinWindow {
     }
 
     pub fn apply_center_zoom(&mut self, factor: f32, compositor: &CompositorState) -> bool {
-        if self.transform.collapsed {
+        if !apply_center_zoom_transform(&mut self.transform, factor) {
             return false;
         }
-        let old_zoom = self.transform.zoom;
-        let (old_w, old_h) = self.transform.surface_size();
-        self.transform.adjust_zoom(factor);
-        if (self.transform.zoom - old_zoom).abs() < 1e-4 {
-            return false;
-        }
-        let (new_w, new_h) = self.transform.surface_size();
-        self.transform.margin_x += (old_w as f64 - new_w as f64) * 0.5;
-        self.transform.margin_y += (old_h as f64 - new_h as f64) * 0.5;
         self.apply_layout_to_surface(compositor, true);
         self.mark_dirty();
         true
     }
 
     pub fn reset_zoom(&mut self, compositor: &CompositorState) {
-        let (old_w, old_h) = self.transform.surface_size();
-        self.transform.collapsed = false;
-        self.transform.reset_zoom();
-        let (new_w, new_h) = self.transform.surface_size();
-        self.transform.margin_x += (old_w as f64 - new_w as f64) * 0.5;
-        self.transform.margin_y += (old_h as f64 - new_h as f64) * 0.5;
+        reset_zoom_transform(&mut self.transform);
         self.apply_layout_to_surface(compositor, true);
         self.mark_dirty();
     }
@@ -419,8 +477,7 @@ impl PinWindow {
     pub fn register_left_click(&mut self, pos: (f64, f64)) -> bool {
         let now = Instant::now();
         if let Some((prev_t, prev_pos)) = self.last_left_click
-            && now.duration_since(prev_t) <= Duration::from_millis(DOUBLE_CLICK_MAX_MS)
-            && (pos.0 - prev_pos.0).hypot(pos.1 - prev_pos.1) <= DOUBLE_CLICK_MAX_DIST
+            && is_within_double_click_window(now.duration_since(prev_t), prev_pos, pos)
         {
             self.last_left_click = None;
             return true;
@@ -532,4 +589,38 @@ impl PinWindow {
             Shape::Grab
         }
     }
+}
+
+pub(super) fn apply_center_zoom_transform(transform: &mut PinTransform, factor: f32) -> bool {
+    if transform.collapsed {
+        return false;
+    }
+    let old_zoom = transform.zoom;
+    let (old_w, old_h) = transform.surface_size();
+    transform.adjust_zoom(factor);
+    if (transform.zoom - old_zoom).abs() < 1e-4 {
+        return false;
+    }
+    let (new_w, new_h) = transform.surface_size();
+    transform.margin_x += (old_w as f64 - new_w as f64) * 0.5;
+    transform.margin_y += (old_h as f64 - new_h as f64) * 0.5;
+    true
+}
+
+pub(super) fn reset_zoom_transform(transform: &mut PinTransform) {
+    let (old_w, old_h) = transform.surface_size();
+    transform.collapsed = false;
+    transform.reset_zoom();
+    let (new_w, new_h) = transform.surface_size();
+    transform.margin_x += (old_w as f64 - new_w as f64) * 0.5;
+    transform.margin_y += (old_h as f64 - new_h as f64) * 0.5;
+}
+
+pub(super) fn is_within_double_click_window(
+    elapsed: Duration,
+    prev_pos: (f64, f64),
+    pos: (f64, f64),
+) -> bool {
+    elapsed <= Duration::from_millis(DOUBLE_CLICK_MAX_MS)
+        && (pos.0 - prev_pos.0).hypot(pos.1 - prev_pos.1) <= DOUBLE_CLICK_MAX_DIST
 }

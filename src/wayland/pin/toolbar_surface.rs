@@ -26,7 +26,7 @@ use wayland_protocols::wp::{
 
 use crate::{
     action::Keymap,
-    geometry::{MonitorRect, physical_size},
+    geometry::{MonitorRect, PinTransform, physical_size},
     ime::CaretRectLogical,
     text::TextEngine,
     theme,
@@ -41,10 +41,10 @@ use crate::{
 
 use super::PinWindow;
 
-const PIN_TOOLBAR_PAD: u32 = 16;
+pub(super) const PIN_TOOLBAR_PAD: u32 = 16;
 /// Extra transparent headroom above the detached pin toolbar so hover tooltips never clip
 /// (excluded from `wl_region` so pointer events pass straight through to the pin above).
-const PIN_TOOLBAR_TOP_EXTRA: u32 = 36;
+pub(super) const PIN_TOOLBAR_TOP_EXTRA: u32 = 36;
 const TOOLBAR_GRIP_DOUBLE_CLICK_MS: u64 = 400;
 const TOOLBAR_GRIP_DOUBLE_CLICK_DIST: f64 = 8.0;
 
@@ -479,14 +479,30 @@ fn compute_pin_toolbar_position(
     monitor_bounds: Option<MonitorRect>,
     custom_offset: (i32, i32),
 ) -> (i32, i32, bool, (i32, i32)) {
+    compute_pin_toolbar_position_for_transform(
+        &pin.transform,
+        surface_w,
+        surface_h,
+        monitor_bounds,
+        custom_offset,
+    )
+}
+
+pub(super) fn compute_pin_toolbar_position_for_transform(
+    transform: &PinTransform,
+    surface_w: u32,
+    surface_h: u32,
+    monitor_bounds: Option<MonitorRect>,
+    custom_offset: (i32, i32),
+) -> (i32, i32, bool, (i32, i32)) {
     let pad = PIN_TOOLBAR_PAD as i32;
     let top_pad = (PIN_TOOLBAR_PAD + PIN_TOOLBAR_TOP_EXTRA) as i32;
     let bar_w = surface_w as i32 - pad * 2;
     let bar_h = surface_h as i32 - pad - top_pad;
 
-    let (cw, ch) = pin.transform.content_size();
-    let pin_left = pin.transform.margin_x.round() as i32 + pin.transform.shadow_pad;
-    let pin_top = pin.transform.margin_y.round() as i32 + pin.transform.shadow_pad;
+    let (cw, ch) = transform.content_size();
+    let pin_left = transform.margin_x.round() as i32 + transform.shadow_pad;
+    let pin_top = transform.margin_y.round() as i32 + transform.shadow_pad;
     let pin_bottom = pin_top + ch as i32;
     let pin_cx = pin_left + (cw as i32) / 2;
 
