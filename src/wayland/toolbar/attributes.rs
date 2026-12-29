@@ -1,0 +1,513 @@
+//! Magnetic-snap slider geometry and per-tool secondary attribute capsule blueprints.
+
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
+
+use crate::{
+    annotate::{AnnotationTool, LOUPE_ZOOM_MAX, LOUPE_ZOOM_MIN},
+    text::TextEngine,
+    theme::{self, ACCENT_LIME, TEXT_PRIMARY, TEXT_SECONDARY},
+};
+
+use super::{
+    ATTR_PAD_X, COLOR_SLOT_GAP, COLOR_SLOT_SIZE, FONT_BTN_W, LINK_BTN_SIZE, LOUPE_BADGE_W,
+    LOUPE_SHAPE_W, PICKER_BTN_SIZE, SEP_W, SLIDER_TRACK_COMPACT, SLIDER_TRACK_LOUPE,
+    SLIDER_TRACK_STD, SLIDER_TRACK_WIDE, SLIDER_VAL_W, SliderKind, ToolbarState,
+};
+
+/// Magnetic snap nodes for each slider type.
+pub const SNAPS_STROKE_CLOSED: &[f32] = &[0.0, 2.0, 4.0, 8.0, 14.0];
+pub const SNAPS_STROKE_OPEN: &[f32] = &[1.0, 2.0, 4.0, 8.0, 14.0];
+pub const SNAPS_OPACITY: &[f32] = &[0.0, 25.0, 50.0, 75.0, 100.0];
+pub const SNAPS_FONT: &[f32] = &[14.0, 20.0, 28.0, 36.0];
+pub const SNAPS_MOSAIC: &[f32] = &[6.0, 12.0, 20.0, 28.0];
+pub const SNAPS_LOUPE_ZOOM: &[f32] = &[1.5, 2.0, 2.5, 3.0, 4.0];
+
+/// Magnetic snap threshold in logical pixels along a [`SnapSlider`] track.
+pub const SNAP_THRESHOLD_PX: f32 = 6.0;
+
+/// Reusable magnetic-snap slider geometry & value mapping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapSlider {
+    pub kind: SliderKind,
+    pub min: f32,
+    pub max: f32,
+    pub snaps: &'static [f32],
+    pub label: &'static str,
+    pub label_x: f32,
+    pub label_w: f32,
+    pub track_x: f32,
+    pub track_w: f32,
+    pub center_y: f32,
+    pub val_x: f32,
+    pub val_w: f32,
+    pub hit_x: f32,
+    pub hit_y: f32,
+    pub hit_w: f32,
+    pub hit_h: f32,
+}
+
+impl SnapSlider {
+    /// Map a logical value in `[min, max]` to its track X coordinate.
+    #[inline]
+    pub fn x_from_value(&self, value: f32) -> f32 {
+        let span = (self.max - self.min).max(f32::EPSILON);
+        let t = ((value - self.min) / span).clamp(0.0, 1.0);
+        self.track_x + t * self.track_w
+    }
+
+    /// Map a pointer logical X coordinate to a snapped or smooth continuous value.
+    ///
+    /// When `px` falls within [`SNAP_THRESHOLD_PX`] (6 logical px) of any tick in `self.snaps`,
+    /// snaps cleanly to the closest tick; otherwise interpolates smoothly across `[min, max]`.
+    pub fn value_from_x(&self, px: f32) -> f32 {
+        let mut best_snap: Option<(f32, f32)> = None;
+        for &snap in self.snaps {
+            if snap < self.min - 1e-4 || snap > self.max + 1e-4 {
+                continue;
+            }
+            let sx = self.x_from_value(snap);
+            let dist = (px - sx).abs();
+            if dist <= SNAP_THRESHOLD_PX && best_snap.is_none_or(|(best_d, _)| dist < best_d) {
+                best_snap = Some((dist, snap));
+            }
+        }
+        if let Some((_, snap)) = best_snap {
+            return snap.clamp(self.min, self.max);
+        }
+
+        let t = ((px - self.track_x) / self.track_w.max(1.0)).clamp(0.0, 1.0);
+        let raw = self.min + t * (self.max - self.min);
+        let rounded = match self.kind {
+            SliderKind::StrokeWidth => {
+                if raw < 0.25 && self.min <= 0.0 {
+                    0.0
+                } else {
+                    (raw * 2.0).round() * 0.5
+                }
+            }
+            SliderKind::StrokeOpacity
+            | SliderKind::FillOpacity
+            | SliderKind::FontSize
+            | SliderKind::MosaicBlock => raw.round(),
+            SliderKind::LoupeZoom => (raw * 10.0).round() * 0.1,
+        };
+        rounded.clamp(self.min, self.max)
+    }
+
+    /// Format a compact monospace readout string for `value`.
+    pub fn format_value(&self, value: f32) -> String {
+        match self.kind {
+            SliderKind::StrokeWidth => {
+                if (value - value.round()).abs() < 0.05 {
+                    format!("{}px", value.round() as i32)
+                } else {
+                    format!("{value:.1}px")
+                }
+            }
+            SliderKind::StrokeOpacity | SliderKind::FillOpacity => {
+                format!("{}%", value.round().clamp(0.0, 100.0) as u32)
+            }
+            SliderKind::FontSize | SliderKind::MosaicBlock => {
+                format!("{}px", value.round() as i32)
+            }
+            SliderKind::LoupeZoom => {
+                if (value - value.round()).abs() < 0.05 {
+                    format!("{}×", value.round() as u32)
+                } else {
+                    format!("{value:.1}×")
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct AttrBlueprint {
+    pub has_stroke_slot: bool,
+    pub has_fill_slot: bool,
+    pub has_picker_btn: bool,
+    pub has_font_picker: bool,
+    pub has_loupe_shapes: bool,
+    pub has_loupe_badge_toggle: bool,
+    pub sliders: Vec<SliderBlueprint>,
+}
+
+pub(super) struct SliderBlueprint {
+    pub kind: SliderKind,
+    pub label: &'static str,
+    pub label_w: f32,
+    pub track_w: f32,
+    pub min: f32,
+    pub max: f32,
+    pub snaps: &'static [f32],
+}
+
+impl AttrBlueprint {
+    pub(super) fn for_state(state: &ToolbarState) -> Self {
+        match state.effective_tool() {
+            Some(AnnotationTool::Rect | AnnotationTool::Ellipse) => Self {
+                has_stroke_slot: true,
+                has_fill_slot: true,
+                has_picker_btn: true,
+                has_font_picker: false,
+                has_loupe_shapes: false,
+                has_loupe_badge_toggle: false,
+                sliders: vec![
+                    SliderBlueprint {
+                        kind: SliderKind::StrokeWidth,
+                        label: "粗细",
+                        label_w: 24.0,
+                        track_w: SLIDER_TRACK_COMPACT,
+                        min: 0.0,
+                        max: 24.0,
+                        snaps: SNAPS_STROKE_CLOSED,
+                    },
+                    SliderBlueprint {
+                        kind: SliderKind::StrokeOpacity,
+                        label: "边透",
+                        label_w: 24.0,
+                        track_w: SLIDER_TRACK_COMPACT,
+                        min: 0.0,
+                        max: 100.0,
+                        snaps: SNAPS_OPACITY,
+                    },
+                    SliderBlueprint {
+                        kind: SliderKind::FillOpacity,
+                        label: "填透",
+                        label_w: 24.0,
+                        track_w: SLIDER_TRACK_COMPACT,
+                        min: 0.0,
+                        max: 100.0,
+                        snaps: SNAPS_OPACITY,
+                    },
+                ],
+            },
+            Some(
+                AnnotationTool::Line
+                | AnnotationTool::Arrow
+                | AnnotationTool::Freehand
+                | AnnotationTool::Highlighter,
+            ) => Self {
+                has_stroke_slot: true,
+                has_fill_slot: false,
+                has_picker_btn: true,
+                has_font_picker: false,
+                has_loupe_shapes: false,
+                has_loupe_badge_toggle: false,
+                sliders: vec![
+                    SliderBlueprint {
+                        kind: SliderKind::StrokeWidth,
+                        label: "粗细",
+                        label_w: 26.0,
+                        track_w: SLIDER_TRACK_STD,
+                        min: 1.0,
+                        max: 24.0,
+                        snaps: SNAPS_STROKE_OPEN,
+                    },
+                    SliderBlueprint {
+                        kind: SliderKind::StrokeOpacity,
+                        label: "透明",
+                        label_w: 26.0,
+                        track_w: SLIDER_TRACK_STD,
+                        min: 0.0,
+                        max: 100.0,
+                        snaps: SNAPS_OPACITY,
+                    },
+                ],
+            },
+            Some(AnnotationTool::Text) => Self {
+                has_stroke_slot: true,
+                has_fill_slot: false,
+                has_picker_btn: true,
+                has_font_picker: true,
+                has_loupe_shapes: false,
+                has_loupe_badge_toggle: false,
+                sliders: vec![
+                    SliderBlueprint {
+                        kind: SliderKind::FontSize,
+                        label: "字号",
+                        label_w: 26.0,
+                        track_w: SLIDER_TRACK_STD,
+                        min: 12.0,
+                        max: 48.0,
+                        snaps: SNAPS_FONT,
+                    },
+                    SliderBlueprint {
+                        kind: SliderKind::StrokeOpacity,
+                        label: "透明",
+                        label_w: 26.0,
+                        track_w: SLIDER_TRACK_STD,
+                        min: 0.0,
+                        max: 100.0,
+                        snaps: SNAPS_OPACITY,
+                    },
+                ],
+            },
+            Some(AnnotationTool::StepBadge) => Self {
+                has_stroke_slot: true,
+                has_fill_slot: false,
+                has_picker_btn: true,
+                has_font_picker: false,
+                has_loupe_shapes: false,
+                has_loupe_badge_toggle: false,
+                sliders: vec![
+                    SliderBlueprint {
+                        kind: SliderKind::FontSize,
+                        label: "字号",
+                        label_w: 26.0,
+                        track_w: SLIDER_TRACK_STD,
+                        min: 12.0,
+                        max: 48.0,
+                        snaps: SNAPS_FONT,
+                    },
+                    SliderBlueprint {
+                        kind: SliderKind::StrokeOpacity,
+                        label: "透明",
+                        label_w: 26.0,
+                        track_w: SLIDER_TRACK_STD,
+                        min: 0.0,
+                        max: 100.0,
+                        snaps: SNAPS_OPACITY,
+                    },
+                ],
+            },
+            Some(AnnotationTool::Mosaic) => Self {
+                has_stroke_slot: false,
+                has_fill_slot: false,
+                has_picker_btn: false,
+                has_font_picker: false,
+                has_loupe_shapes: false,
+                has_loupe_badge_toggle: false,
+                sliders: vec![SliderBlueprint {
+                    kind: SliderKind::MosaicBlock,
+                    label: "块度",
+                    label_w: 26.0,
+                    track_w: SLIDER_TRACK_WIDE,
+                    min: 4.0,
+                    max: 32.0,
+                    snaps: SNAPS_MOSAIC,
+                }],
+            },
+            Some(AnnotationTool::Loupe) => Self {
+                has_stroke_slot: true,
+                has_fill_slot: false,
+                has_picker_btn: true,
+                has_font_picker: false,
+                has_loupe_shapes: true,
+                has_loupe_badge_toggle: true,
+                sliders: vec![SliderBlueprint {
+                    kind: SliderKind::LoupeZoom,
+                    label: "倍率",
+                    label_w: 26.0,
+                    track_w: SLIDER_TRACK_LOUPE,
+                    min: LOUPE_ZOOM_MIN,
+                    max: LOUPE_ZOOM_MAX,
+                    snaps: SNAPS_LOUPE_ZOOM,
+                }],
+            },
+            Some(AnnotationTool::Select) | None => Self {
+                has_stroke_slot: false,
+                has_fill_slot: false,
+                has_picker_btn: false,
+                has_font_picker: false,
+                has_loupe_shapes: false,
+                has_loupe_badge_toggle: false,
+                sliders: Vec::new(),
+            },
+        }
+    }
+
+    pub(super) fn color_cluster_width(&self) -> f32 {
+        let mut color_w = 0.0_f32;
+        if self.has_stroke_slot {
+            color_w += COLOR_SLOT_SIZE;
+        }
+        if self.has_fill_slot {
+            if color_w > 0.0 {
+                color_w += COLOR_SLOT_GAP + LINK_BTN_SIZE + COLOR_SLOT_GAP;
+            }
+            color_w += COLOR_SLOT_SIZE;
+        }
+        if self.has_picker_btn {
+            if color_w > 0.0 {
+                color_w += COLOR_SLOT_GAP;
+            }
+            color_w += PICKER_BTN_SIZE;
+        }
+        color_w
+    }
+
+    pub(super) fn font_btn_offset_x(&self) -> Option<f32> {
+        if !self.has_font_picker {
+            return None;
+        }
+        let mut x = ATTR_PAD_X;
+        let color_w = self.color_cluster_width();
+        if color_w > 0.0 {
+            x += color_w + SEP_W;
+        }
+        Some(x)
+    }
+
+    pub(super) fn width(&self) -> f32 {
+        let mut w = ATTR_PAD_X * 2.0;
+        let mut need_sep = false;
+
+        let color_w = self.color_cluster_width();
+        if color_w > 0.0 {
+            w += color_w;
+            need_sep = true;
+        }
+
+        if self.has_font_picker {
+            if need_sep {
+                w += SEP_W;
+            }
+            w += FONT_BTN_W;
+            need_sep = true;
+        }
+
+        if self.has_loupe_shapes {
+            if need_sep {
+                w += SEP_W;
+            }
+            w += LOUPE_SHAPE_W * 2.0 + 4.0;
+            need_sep = true;
+        }
+
+        for sl in &self.sliders {
+            if need_sep {
+                w += SEP_W;
+            }
+            w += sl.label_w + 6.0 + sl.track_w + 6.0 + SLIDER_VAL_W;
+            need_sep = true;
+        }
+        if self.has_loupe_badge_toggle {
+            if need_sep {
+                w += SEP_W;
+            }
+            w += LOUPE_BADGE_W;
+        }
+        w
+    }
+}
+
+pub(super) fn draw_snap_slider(
+    pixmap: &mut Pixmap,
+    slider: SnapSlider,
+    value: f32,
+    hovered: bool,
+    text: &mut TextEngine,
+    scale: f32,
+) {
+    let xf = Transform::from_scale(scale, scale);
+
+    // 1. Left short CJK label.
+    text.draw_label_centered(
+        pixmap,
+        slider.label,
+        slider.label_x,
+        slider.center_y - 10.0,
+        slider.label_w,
+        20.0,
+        10.5,
+        false,
+        TEXT_SECONDARY,
+        scale,
+    );
+
+    // 2. Grooved dark track.
+    let track_h = 4.0_f32;
+    let track_y = slider.center_y - track_h * 0.5;
+    if let Some(bg) =
+        theme::rounded_rect_path(slider.track_x, track_y, slider.track_w, track_h, 2.0)
+    {
+        let mut p = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        p.set_color_rgba8(255, 255, 255, 32);
+        pixmap.fill_path(&bg, &p, FillRule::Winding, xf, None);
+    }
+
+    // 3. Scene lime filled progress track.
+    let thumb_x = slider.x_from_value(value);
+    let fill_w = (thumb_x - slider.track_x).clamp(0.0, slider.track_w);
+    if fill_w > 0.5
+        && let Some(fg) = theme::rounded_rect_path(slider.track_x, track_y, fill_w, track_h, 2.0)
+    {
+        let mut p = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        p.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 230);
+        pixmap.fill_path(&fg, &p, FillRule::Winding, xf, None);
+    }
+
+    // 4. Magnetic snap tick dots along the track.
+    for &snap in slider.snaps {
+        if snap < slider.min - 1e-4 || snap > slider.max + 1e-4 {
+            continue;
+        }
+        let sx = slider.x_from_value(snap);
+        let active_tick = sx <= thumb_x + 0.5;
+        let is_snapped = (value - snap).abs() < 0.06;
+        let tick_r = if is_snapped { 2.4 } else { 1.75 };
+        if let Some(dot) = PathBuilder::from_circle(sx, slider.center_y, tick_r) {
+            let mut p = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            if active_tick {
+                p.set_color_rgba8(20, 22, 26, 175);
+            } else {
+                p.set_color_rgba8(255, 255, 255, 92);
+            }
+            pixmap.fill_path(&dot, &p, FillRule::Winding, xf, None);
+        }
+    }
+
+    // 5. White-core Scene-lime-rimmed thumb handle.
+    let thumb_r = if hovered { 6.2 } else { 5.4 };
+    if let Some(sh) = PathBuilder::from_circle(thumb_x, slider.center_y + 0.8, thumb_r + 1.0) {
+        let mut p = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        p.set_color_rgba8(0, 0, 0, 90);
+        pixmap.fill_path(&sh, &p, FillRule::Winding, xf, None);
+    }
+    if let Some(knob) = PathBuilder::from_circle(thumb_x, slider.center_y, thumb_r) {
+        let mut fill = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        fill.set_color_rgba8(248, 248, 245, 255);
+        pixmap.fill_path(&knob, &fill, FillRule::Winding, xf, None);
+
+        let mut rim = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        rim.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 255);
+        let st = Stroke {
+            width: 1.6,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&knob, &rim, &st, xf, None);
+    }
+
+    // 6. Right monospace live value readout.
+    let readout = slider.format_value(value);
+    text.draw_label_centered(
+        pixmap,
+        &readout,
+        slider.val_x,
+        slider.center_y - 10.0,
+        slider.val_w,
+        20.0,
+        10.5,
+        true,
+        TEXT_PRIMARY,
+        scale,
+    );
+}

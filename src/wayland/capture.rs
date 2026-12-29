@@ -1,0 +1,535 @@
+//! Screen capture and standalone annotate workflows.
+
+use std::fs;
+use std::time::Duration;
+
+use calloop::timer::{TimeoutAction, Timer};
+use serde_json::json;
+use skypath_core::{DisplayInfo, ScreenRect};
+use smithay_client_toolkit::shell::wlr_layer::KeyboardInteractivity;
+use wayland_client::protocol::wl_output;
+
+use crate::{
+    action::Action,
+    annotate::{self, AnnotationDoc},
+    geometry::{MonitorRect, RectI},
+    history::HistoryKind,
+    image_io::RgbaImage,
+    protocol::{AnnotateSource, CaptureCommand, CaptureDelivery, CaptureMode, base64_decode},
+};
+
+use super::{
+    DaemonState,
+    multi_monitor::{
+        OutputDescriptor, PreparedDisplay, best_display_for_rect, monitor_topology_key,
+        prepare_display_slices,
+    },
+    overlay::{CaptureOverlay, OverlayMonitor},
+    pin::PIN_SHADOW_PAD,
+};
+
+impl DaemonState {
+    // ── Capture & Standalone Annotate workflows ──────────────────────────────
+
+    pub(super) fn reauthorize_displays(&mut self) -> Result<usize, String> {
+        self.close_overlay();
+        self.reauth_attempted_topology = None;
+        self.session.reset_all(true);
+        match self.session.reauthorize() {
+            Ok(displays) => {
+                let count = displays.len();
+                eprintln!("scene: re-authorized ScreenCast session ({count} display stream(s))");
+                Ok(count)
+            }
+            Err(err) => {
+                self.session.reset_all(false);
+                Err(format!("re-authorization failed: {err}"))
+            }
+        }
+    }
+
+    pub(super) fn start_capture(
+        &mut self,
+        cmd: CaptureCommand,
+        serial: Option<u32>,
+    ) -> Result<serde_json::Value, String> {
+        if cmd.delay_secs > 0 {
+            let delay = cmd.delay_secs;
+            let delayed_cmd = CaptureCommand {
+                delay_secs: 0,
+                ..cmd
+            };
+            let _ = self.loop_handle.insert_source(
+                Timer::from_duration(Duration::from_secs(delay)),
+                move |_, _, state| {
+                    if let Err(err) = state.execute_capture(delayed_cmd.clone(), None) {
+                        eprintln!("scene: delayed capture failed: {err}");
+                    }
+                    TimeoutAction::Drop
+                },
+            );
+            return Ok(json!({ "scheduled": true, "delay_secs": delay }));
+        }
+        self.execute_capture(cmd, serial)
+    }
+
+    pub(super) fn execute_capture(
+        &mut self,
+        cmd: CaptureCommand,
+        serial: Option<u32>,
+    ) -> Result<serde_json::Value, String> {
+        self.close_context_menu();
+        if let Some(ann_id) = self.annotating_pin_id() {
+            self.exit_pin_annotate(ann_id);
+        }
+        self.close_overlay();
+
+        self.initial_outputs_seen = true;
+        let output_entries = self.collect_output_descriptors();
+        let output_descs: Vec<OutputDescriptor> = output_entries.iter().map(|(_, d)| *d).collect();
+        let monitor_rects: Vec<MonitorRect> = output_descs.iter().map(|d| d.rect).collect();
+        let topology_key = monitor_topology_key(&monitor_rects);
+        let allow_reauth = self.reauth_attempted_topology.as_ref() != Some(&topology_key);
+
+        let show_cursor = cmd.show_cursor.unwrap_or(self.capture_show_cursor);
+        let (captures, reauthed) = self
+            .session
+            .capture_all_displays_with_cursor(&monitor_rects, allow_reauth, show_cursor)
+            .map_err(|e| format!("screen capture failed: {e}"))?;
+        if reauthed {
+            self.reauth_attempted_topology = Some(topology_key);
+        }
+
+        let raw_displays: Vec<(DisplayInfo, RgbaImage)> = captures
+            .into_iter()
+            .map(|cap| {
+                let img = RgbaImage::from_raw_frame(&cap.frame);
+                (cap.display, img)
+            })
+            .collect();
+        let (slices, was_sliced) = prepare_display_slices(raw_displays, &output_descs);
+        let prepared: Vec<PreparedDisplay> = slices
+            .into_iter()
+            .map(|slice| PreparedDisplay {
+                display: slice.display,
+                output: slice
+                    .output_index
+                    .and_then(|i| output_entries.get(i).map(|(o, _)| o.clone())),
+                image: slice.image,
+            })
+            .collect();
+
+        let visible_windows = self.session.list_windows();
+        let window_rects: Vec<ScreenRect> =
+            visible_windows.iter().filter_map(|w| w.bounds).collect();
+
+        if !matches!(
+            cmd.delivery,
+            CaptureDelivery::Interactive | CaptureDelivery::Record(_)
+        ) && cmd.mode != CaptureMode::Region
+        {
+            return match cmd.mode {
+                CaptureMode::Screen => {
+                    let cap = prepared
+                        .iter()
+                        .find(|c| c.display.primary)
+                        .or_else(|| prepared.first())
+                        .ok_or_else(|| "no displays captured".to_owned())?;
+                    let rect = RectI::new(0, 0, cap.display.rect.width, cap.display.rect.height);
+                    self.deliver_direct(
+                        cap.image.clone(),
+                        rect,
+                        cap.output.clone(),
+                        &cap.display,
+                        cmd.delivery,
+                        serial,
+                    )
+                }
+                CaptureMode::Window => {
+                    let target_win = visible_windows
+                        .iter()
+                        .find(|w| w.focused && w.bounds.is_some())
+                        .or_else(|| visible_windows.iter().find(|w| w.bounds.is_some()));
+
+                    if let Some(win) = target_win
+                        && let Some(bounds) = win.bounds
+                        && let Some((_, cap, local_rect)) = best_display_for_rect(&prepared, bounds)
+                    {
+                        let cropped = cap
+                            .image
+                            .crop_logical(
+                                cap.display.rect.width,
+                                cap.display.rect.height,
+                                local_rect,
+                            )
+                            .unwrap_or_else(|| cap.image.clone());
+                        return self.deliver_direct(
+                            cropped,
+                            local_rect,
+                            cap.output.clone(),
+                            &cap.display,
+                            cmd.delivery,
+                            serial,
+                        );
+                    }
+                    let cap = prepared
+                        .iter()
+                        .find(|c| c.display.primary)
+                        .or_else(|| prepared.first())
+                        .ok_or_else(|| "no displays captured".to_owned())?;
+                    let rect = RectI::new(0, 0, cap.display.rect.width, cap.display.rect.height);
+                    self.deliver_direct(
+                        cap.image.clone(),
+                        rect,
+                        cap.output.clone(),
+                        &cap.display,
+                        cmd.delivery,
+                        serial,
+                    )
+                }
+                CaptureMode::Region => unreachable!(),
+            };
+        }
+
+        let session_id = self.next_overlay_session_id;
+        self.next_overlay_session_id += 1;
+
+        let initial_selection = match cmd.mode {
+            CaptureMode::Screen => {
+                let primary_idx = prepared.iter().position(|c| c.display.primary).unwrap_or(0);
+                prepared.get(primary_idx).map(|c| {
+                    (
+                        primary_idx,
+                        RectI::new(0, 0, c.display.rect.width, c.display.rect.height),
+                    )
+                })
+            }
+            CaptureMode::Window => visible_windows
+                .iter()
+                .find(|w| w.focused && w.bounds.is_some())
+                .or_else(|| visible_windows.iter().find(|w| w.bounds.is_some()))
+                .and_then(|w| w.bounds)
+                .and_then(|bounds| best_display_for_rect(&prepared, bounds))
+                .map(|(idx, _, rect)| (idx, rect)),
+            CaptureMode::Region => None,
+        };
+
+        let active_monitor_idx = initial_selection
+            .map(|(idx, _)| idx)
+            .unwrap_or(0)
+            .min(prepared.len().saturating_sub(1));
+
+        let viewporter = self.viewporter_proxy().cloned();
+        let frac_mgr = self.fractional_scale_proxy().cloned();
+
+        let total_outputs = output_entries.len();
+        let mut summary_parts = Vec::with_capacity(prepared.len());
+        let mut monitors = Vec::with_capacity(prepared.len());
+        for (idx, cap) in prepared.into_iter().enumerate() {
+            summary_parts.push(format!(
+                "{}x{}@{},{}",
+                cap.display.rect.width,
+                cap.display.rect.height,
+                cap.display.rect.x,
+                cap.display.rect.y
+            ));
+            let interactivity = if idx == active_monitor_idx {
+                KeyboardInteractivity::Exclusive
+            } else {
+                KeyboardInteractivity::OnDemand
+            };
+            let mon = OverlayMonitor::new(
+                session_id,
+                idx,
+                cap.display,
+                cap.output,
+                cap.image,
+                false,
+                interactivity,
+                &self.compositor_state,
+                &self.layer_shell,
+                &self.shm,
+                viewporter.as_ref(),
+                frac_mgr.as_ref(),
+                &self.qh,
+            )?;
+            monitors.push(mon);
+        }
+
+        if total_outputs > 1 {
+            if monitors.len() < total_outputs {
+                eprintln!(
+                    "scene: warning: overlay opened across {}/{} displays [{}] (run `scene reauth` or tray \"重新选择截屏显示器\" to include all displays)",
+                    monitors.len(),
+                    total_outputs,
+                    summary_parts.join(", "),
+                );
+            } else {
+                let mode_note = if was_sliced {
+                    " (sliced from combined workspace stream)"
+                } else {
+                    ""
+                };
+                eprintln!(
+                    "scene: overlay opened across {}/{} displays [{}]{mode_note}",
+                    monitors.len(),
+                    total_outputs,
+                    summary_parts.join(", "),
+                );
+            }
+        }
+
+        self.overlay = Some(CaptureOverlay::new(
+            session_id,
+            cmd.delivery,
+            monitors,
+            window_rects,
+            initial_selection,
+            self.persisted_style.style.clone(),
+            self.persisted_style.recent_fonts.clone(),
+            &self.app_config.record,
+            show_cursor,
+        ));
+        let _ = self.conn.flush();
+        Ok(json!({ "overlay_active": true }))
+    }
+
+    pub(super) fn start_annotate(
+        &mut self,
+        source: AnnotateSource,
+        delivery: CaptureDelivery,
+    ) -> Result<serde_json::Value, String> {
+        self.close_context_menu();
+        if let Some(ann_id) = self.annotating_pin_id() {
+            self.exit_pin_annotate(ann_id);
+        }
+        self.close_overlay();
+
+        let (image, initial_doc, preferred_logical, label) = match source {
+            AnnotateSource::File(path) => {
+                let bytes = fs::read(&path)
+                    .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+                let img = RgbaImage::decode_png(&bytes)
+                    .map_err(|e| format!("failed to decode PNG {}: {e}", path.display()))?;
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image.png");
+                (img, AnnotationDoc::new(), None, format!("Annotate {name}"))
+            }
+            AnnotateSource::PngBase64(b64) => {
+                let bytes =
+                    base64_decode(&b64).map_err(|e| format!("invalid base64 PNG payload: {e}"))?;
+                let img = RgbaImage::decode_png(&bytes)
+                    .map_err(|e| format!("failed to decode piped PNG: {e}"))?;
+                (img, AnnotationDoc::new(), None, "Annotate stdin".to_owned())
+            }
+            AnnotateSource::History(id) => {
+                let entry = self
+                    .history
+                    .get(id)
+                    .ok_or_else(|| format!("history entry #{id} not found"))?;
+                let doc = entry
+                    .annotations_json
+                    .as_deref()
+                    .and_then(|s| AnnotationDoc::from_json(s).ok())
+                    .unwrap_or_default();
+                let logical = self.history_logical_sizes.get(&id).copied();
+                (entry.image.clone(), doc, logical, entry.label.clone())
+            }
+        };
+
+        let monitors = self.collect_monitors();
+        let (output, mon_rect, mon_scale) = monitors
+            .first()
+            .map(|(o, r, s)| (Some(o.clone()), *r, *s))
+            .unwrap_or((None, MonitorRect::new(0, 0, 1920, 1080), Some(1.0)));
+
+        let mon_w = mon_rect.width.max(320) as u32;
+        let mon_h = mon_rect.height.max(240) as u32;
+        let max_w = ((mon_w as f32) * 0.84).max(240.0);
+        let max_h = (((mon_h as f32) - 140.0).max(180.0) * 0.88).max(180.0);
+
+        let (disp_w, disp_h) = if let Some((lw, lh)) = preferred_logical
+            && !initial_doc.is_empty()
+            && (lw as f32) <= max_w
+            && (lh as f32) <= max_h
+        {
+            (lw.max(1), lh.max(1))
+        } else {
+            let base_w = preferred_logical.map_or(image.width, |(w, _)| w).max(1) as f32;
+            let base_h = preferred_logical.map_or(image.height, |(_, h)| h).max(1) as f32;
+            let fit = (max_w / base_w).min(max_h / base_h).min(1.0);
+            (
+                (base_w * fit).round().max(1.0) as u32,
+                (base_h * fit).round().max(1.0) as u32,
+            )
+        };
+
+        let cx = ((mon_w as i32 - disp_w as i32) / 2).max(16);
+        let cy = (((mon_h as i32 - 96) - disp_h as i32) / 2).max(36);
+        let canvas_rect = RectI::new(cx, cy, disp_w, disp_h);
+
+        let eff_scale = mon_scale.unwrap_or(1.0);
+        let display = DisplayInfo {
+            index: 0,
+            rect: ScreenRect {
+                x: mon_rect.x,
+                y: mon_rect.y,
+                width: mon_w,
+                height: mon_h,
+            },
+            pixel_width: ((mon_w as f64) * eff_scale).round().max(1.0) as u32,
+            pixel_height: ((mon_h as f64) * eff_scale).round().max(1.0) as u32,
+            scale: eff_scale,
+            primary: true,
+        };
+
+        let session_id = self.next_overlay_session_id;
+        self.next_overlay_session_id += 1;
+
+        let viewporter = self.viewporter_proxy().cloned();
+        let frac_mgr = self.fractional_scale_proxy().cloned();
+        let mon = OverlayMonitor::new(
+            session_id,
+            0,
+            display,
+            output,
+            image,
+            true,
+            KeyboardInteractivity::Exclusive,
+            &self.compositor_state,
+            &self.layer_shell,
+            &self.shm,
+            viewporter.as_ref(),
+            frac_mgr.as_ref(),
+            &self.qh,
+        )?;
+
+        self.overlay = Some(CaptureOverlay::new_standalone(
+            session_id,
+            delivery,
+            mon,
+            canvas_rect,
+            initial_doc,
+            self.persisted_style.style.clone(),
+            self.persisted_style.recent_fonts.clone(),
+            label,
+        ));
+        let _ = self.conn.flush();
+        Ok(json!({ "overlay_active": true, "mode": "annotate" }))
+    }
+
+    pub(super) fn deliver_direct(
+        &mut self,
+        image: RgbaImage,
+        logical_rect: RectI,
+        output: Option<wl_output::WlOutput>,
+        display: &DisplayInfo,
+        delivery: CaptureDelivery,
+        serial: Option<u32>,
+    ) -> Result<serde_json::Value, String> {
+        let label = format!("Capture {}×{}", image.width, image.height);
+        let empty_doc = AnnotationDoc::new();
+        match delivery {
+            CaptureDelivery::Copy => {
+                self.copy_image_to_clipboard(&image, serial);
+                let (w, h) = (image.width, image.height);
+                self.push_history(
+                    HistoryKind::Capture,
+                    label,
+                    image,
+                    &empty_doc,
+                    (logical_rect.w, logical_rect.h),
+                );
+                Ok(json!({ "delivered": "copy", "width": w, "height": h }))
+            }
+            CaptureDelivery::Pin => {
+                let scale = if display.scale.is_finite() && display.scale > 0.1 {
+                    Some(display.scale)
+                } else {
+                    None
+                };
+                let pin_id = self.spawn_pin_exact(
+                    label,
+                    image,
+                    empty_doc,
+                    (logical_rect.x - PIN_SHADOW_PAD) as f64,
+                    (logical_rect.y - PIN_SHADOW_PAD) as f64,
+                    logical_rect.w,
+                    logical_rect.h,
+                    1.0,
+                    output,
+                    scale,
+                )?;
+                Ok(json!({ "delivered": "pin", "pin_id": pin_id }))
+            }
+            CaptureDelivery::Save(path) => {
+                let saved = self.save_image_silent(&image, Some(path))?;
+                self.push_history(
+                    HistoryKind::Capture,
+                    label,
+                    image,
+                    &empty_doc,
+                    (logical_rect.w, logical_rect.h),
+                );
+                Ok(json!({ "delivered": "save", "path": saved }))
+            }
+            CaptureDelivery::Interactive | CaptureDelivery::Record(_) => Ok(json!({ "ok": true })),
+        }
+    }
+
+    pub(super) fn deliver_overlay_selection(&mut self, serial: Option<u32>) {
+        if let Some(opts) = self.overlay.as_ref().and_then(|ov| {
+            (ov.is_record_popover_open() || matches!(ov.delivery, CaptureDelivery::Record(_)))
+                .then(|| ov.current_record_options())
+        }) {
+            if let Err(err) = self.start_recording_from_overlay(opts) {
+                eprintln!("scene: {err}");
+            }
+            return;
+        }
+        let Some(delivery) = self.overlay.as_ref().map(|ov| ov.delivery.clone()) else {
+            return;
+        };
+        match delivery {
+            CaptureDelivery::Interactive | CaptureDelivery::Copy => {
+                self.dispatch_action(Action::OverlayCopy, serial);
+            }
+            CaptureDelivery::Pin => {
+                self.dispatch_action(Action::OverlayPin, serial);
+            }
+            CaptureDelivery::Record(opts) => {
+                if let Err(err) = self.start_recording_from_overlay(opts) {
+                    eprintln!("scene: {err}");
+                }
+            }
+            CaptureDelivery::Save(path) => {
+                let selection = self
+                    .overlay
+                    .as_mut()
+                    .and_then(CaptureOverlay::extract_selection);
+                if let Some(sel) = selection {
+                    let rendered = annotate::render_onto_rgba(
+                        &sel.image,
+                        sel.logical_rect.w as f32,
+                        sel.logical_rect.h as f32,
+                        &sel.doc,
+                        &mut self.text_engine,
+                    );
+                    if let Err(err) = self.save_image_silent(&rendered, Some(path)) {
+                        eprintln!("scene: {err}");
+                    }
+                    self.push_history(
+                        HistoryKind::Capture,
+                        sel.label,
+                        sel.image,
+                        &sel.doc,
+                        (sel.logical_rect.w, sel.logical_rect.h),
+                    );
+                    self.close_overlay();
+                }
+            }
+        }
+    }
+}

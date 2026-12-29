@@ -1,0 +1,377 @@
+//! Shared dual-capsule annotation toolbar (`Main` + secondary `Attributes` capsule +
+//! collapsible HSV free-color picker popover + magnetic [`SnapSlider`] controls).
+//!
+//! Used uniformly by [`super::overlay::CaptureOverlay`] (screen capture & standalone `scene annotate`)
+//! and [`super::pin::PinToolbarSurface`] (in-place second-pass pin annotation).
+
+mod attributes;
+mod color_picker;
+mod draw;
+mod font_picker;
+mod hit_test;
+mod layout;
+mod record_popover;
+
+#[cfg(test)]
+mod tests;
+
+use crate::{
+    annotate::{AnnotationStyle, AnnotationTool, LoupeShape},
+    ime::ComposedView,
+    record::RecordFormat,
+    theme::IconKind,
+};
+
+pub use attributes::{
+    SNAP_THRESHOLD_PX, SNAPS_FONT, SNAPS_LOUPE_ZOOM, SNAPS_MOSAIC, SNAPS_OPACITY,
+    SNAPS_STROKE_CLOSED, SNAPS_STROKE_OPEN, SnapSlider,
+};
+pub use hit_test::{
+    cursor_shape_for_toolbar_drag, cursor_shape_for_toolbar_hit, draw_tooltip, place_tooltip_rect,
+    tooltip_for_hit,
+};
+pub use record_popover::{RECORD_FORMATS, RECORD_FPS_OPTIONS, RecordPopoverState};
+
+/// Toolbar action-cluster layout variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarMode {
+    /// Capture overlay: `[播放/定格]`, `[贴图]`, `[保存]`, `[复制 ✓]`, `[取消 ×]`.
+    Overlay,
+    /// Standalone `scene annotate`: `[贴图]`, `[保存]`, `[复制 ✓]`, `[取消 ×]`.
+    Standalone,
+    /// Pin in-place annotation: `[保存]`, `[复制 ✓]`, `[完成]`.
+    Pin,
+}
+
+/// Action button inside the right-hand cluster of the main capsule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarAction {
+    LiveToggle,
+    Record,
+    Pin,
+    Save,
+    Copy,
+    Cancel,
+    Done,
+}
+
+/// Which color channel is currently selected for editing in the attribute bar & HSV picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ColorChannel {
+    /// Stroke / outline / primary ink color (`style.color`).
+    #[default]
+    Stroke,
+    /// Interior fill color for closed shapes (`style.fill_color`).
+    Fill,
+}
+
+/// Continuous magnetic-snap slider parameter inside the secondary attribute capsule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SliderKind {
+    StrokeWidth,
+    StrokeOpacity,
+    FillOpacity,
+    FontSize,
+    MosaicBlock,
+    LoupeZoom,
+}
+
+/// Active pointer drag inside the toolbar or HSV color picker popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarDrag {
+    Slider(SliderKind),
+    SvSquare,
+    HueBar,
+}
+
+/// Number of visible rows in the scrollable font picker list.
+pub const FONT_VISIBLE_ROWS: usize = 7;
+
+/// Single row displayed inside the searchable font picker popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontPickerEntry {
+    /// `None` represents `"默认字体"` (clears explicit font override);
+    /// `Some(name)` is an installed system font family name.
+    pub family: Option<String>,
+    /// `true` when this system font is in the user's `recent_fonts` MRU list.
+    pub is_recent: bool,
+}
+
+/// Interactive hit-test result across main capsule, secondary attribute capsule, HSV picker,
+/// font picker, and pre-record setup popover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarHit {
+    DragHandle,
+    Tool(AnnotationTool),
+    Undo,
+    Redo,
+    Action(ToolbarAction),
+    ColorSlot(ColorChannel),
+    LinkFillColor,
+    Eyedropper,
+    FontButton,
+    FontPickerPanel,
+    FontSearchInput,
+    FontSearchClear,
+    FontListItem(usize),
+    Slider(SliderKind),
+    LoupeShape(LoupeShape),
+    LoupeBadgeToggle,
+    PickerSv,
+    PickerHue,
+    PickerPreset(usize),
+    RecordPopoverPanel,
+    RecordFormat(RecordFormat),
+    RecordFps(u32),
+    RecordSystemAudio,
+    RecordMicAudio,
+    RecordCursor,
+    RecordStart,
+}
+
+/// Read-only snapshot of editor state driving toolbar layout, slider readouts, and popovers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolbarState {
+    pub active_tool: Option<AnnotationTool>,
+    pub selected_item_tool: Option<AnnotationTool>,
+    pub style: AnnotationStyle,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub active_color_channel: ColorChannel,
+    pub color_picker_open: bool,
+    pub font_picker_open: bool,
+    pub font_search_view: ComposedView,
+    pub font_entries: Vec<FontPickerEntry>,
+    pub font_highlighted: usize,
+    pub font_scroll_offset: usize,
+    pub font_caret_visible: bool,
+    pub eyedropper_active: bool,
+    pub picker_hsv: (f32, f32, f32),
+    pub live_mode: bool,
+    pub record: RecordPopoverState,
+}
+
+impl ToolbarState {
+    /// Effective tool driving the secondary attribute capsule (selected item takes priority).
+    pub fn effective_tool(&self) -> Option<AnnotationTool> {
+        self.selected_item_tool.or(self.active_tool)
+    }
+
+    /// Show the secondary attribute capsule when a drawing tool is active or an item is selected.
+    pub fn show_attributes(&self) -> bool {
+        !self.live_mode && matches!(self.effective_tool(), Some(t) if t != AnnotationTool::Select)
+    }
+
+    /// Show dual `Stroke` + `Fill` color slots (for `Rect` and `Ellipse`).
+    pub fn has_dual_color_slots(&self) -> bool {
+        matches!(
+            self.effective_tool(),
+            Some(AnnotationTool::Rect | AnnotationTool::Ellipse)
+        )
+    }
+
+    /// Show at least one color slot and allow opening the HSV color picker.
+    pub fn has_color_control(&self) -> bool {
+        self.show_attributes() && self.effective_tool() != Some(AnnotationTool::Mosaic)
+    }
+
+    /// Show the font selector pill in the secondary attribute capsule (for `Text`).
+    pub fn has_font_control(&self) -> bool {
+        self.effective_tool() == Some(AnnotationTool::Text)
+    }
+
+    /// Whether the Pre-Record Setup Popover should currently be rendered.
+    pub fn show_record_popover(&self) -> bool {
+        !self.live_mode && self.record.open
+    }
+
+    /// Whether the searchable font picker popover should currently be rendered.
+    pub fn show_font_picker(&self) -> bool {
+        !self.live_mode && !self.record.open && self.font_picker_open && self.has_font_control()
+    }
+
+    /// Whether the collapsible HSV color picker popover should currently be rendered.
+    pub fn show_color_picker(&self) -> bool {
+        !self.live_mode
+            && !self.record.open
+            && self.color_picker_open
+            && self.has_color_control()
+            && !self.show_font_picker()
+    }
+
+    /// Effective active color channel (forced to `Stroke` when tool has no fill channel).
+    pub fn active_channel(&self) -> ColorChannel {
+        if self.has_dual_color_slots() {
+            self.active_color_channel
+        } else {
+            ColorChannel::Stroke
+        }
+    }
+
+    /// Straight RGBA8 value of the currently edited color channel.
+    pub fn active_channel_rgba(&self) -> [u8; 4] {
+        match self.active_channel() {
+            ColorChannel::Stroke => self.style.color,
+            ColorChannel::Fill => self.style.effective_fill_color(),
+        }
+    }
+
+    /// Current value of `kind` reflected by `self.style`.
+    pub fn slider_value(&self, kind: SliderKind) -> f32 {
+        match kind {
+            SliderKind::StrokeWidth => self.style.stroke_width,
+            SliderKind::StrokeOpacity => (f32::from(self.style.color[3]) * 100.0 / 255.0).round(),
+            SliderKind::FillOpacity => {
+                (f32::from(self.style.fill_color[3]) * 100.0 / 255.0).round()
+            }
+            SliderKind::FontSize => self.style.font_size,
+            SliderKind::MosaicBlock => self.style.mosaic_block as f32,
+            SliderKind::LoupeZoom => self.style.loupe_zoom,
+        }
+    }
+}
+
+/// Convert sRGB8 `(r, g, b)` into HSV `(hue_deg 0..360, sat 0..=1, val 0..=1)`.
+pub fn rgb_to_hsv(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = f32::from(r) / 255.0;
+    let gf = f32::from(g) / 255.0;
+    let bf = f32::from(b) / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+
+    let h = if delta <= 1e-6 {
+        0.0
+    } else if (max - rf).abs() <= 1e-6 {
+        60.0 * (((gf - bf) / delta).rem_euclid(6.0))
+    } else if (max - gf).abs() <= 1e-6 {
+        60.0 * (((bf - rf) / delta) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / delta) + 4.0)
+    };
+    let s = if max <= 1e-6 { 0.0 } else { delta / max };
+    (h.rem_euclid(360.0), s.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+}
+
+/// Convert HSV `(hue_deg 0..360, sat 0..=1, val 0..=1)` into sRGB8 `[r, g, b]`.
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = if h.is_finite() {
+        h.rem_euclid(360.0)
+    } else {
+        0.0
+    };
+    let s = if s.is_finite() {
+        s.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let v = if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let c = v * s;
+    let x = c * (1.0 - (((h / 60.0) % 2.0) - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = match (h / 60.0).floor() as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [
+        ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+const MAIN_PAD: f32 = 6.0;
+const MAIN_H: f32 = 40.0;
+const GRIP_W: f32 = 18.0;
+const GRIP_GAP: f32 = 2.0;
+const TOOL_SIZE: f32 = 28.0;
+const TOOL_GAP: f32 = 3.0;
+const SEP_W: f32 = 9.0;
+const ACT_GAP: f32 = 5.0;
+
+const BTN_LIVE_W: f32 = 28.0;
+const BTN_RECORD_W: f32 = 28.0;
+const BTN_PIN_W: f32 = 58.0;
+const BTN_SAVE_W: f32 = 58.0;
+const BTN_COPY_W: f32 = 64.0;
+const BTN_CANCEL_W: f32 = 28.0;
+const BTN_DONE_W: f32 = 58.0;
+
+const ATTR_GAP_Y: f32 = 8.0;
+const ATTR_PAD_X: f32 = 10.0;
+const ATTR_H: f32 = 36.0;
+const COLOR_SLOT_SIZE: f32 = 24.0;
+const LINK_BTN_SIZE: f32 = 20.0;
+const COLOR_SLOT_GAP: f32 = 4.0;
+const PICKER_BTN_SIZE: f32 = 22.0;
+const FONT_BTN_W: f32 = 116.0;
+const LOUPE_SHAPE_W: f32 = 40.0;
+const LOUPE_BADGE_W: f32 = 48.0;
+const PILL_H: f32 = 22.0;
+
+const SLIDER_TRACK_COMPACT: f32 = 62.0;
+const SLIDER_TRACK_STD: f32 = 84.0;
+const SLIDER_TRACK_WIDE: f32 = 122.0;
+const SLIDER_TRACK_LOUPE: f32 = 96.0;
+const SLIDER_VAL_W: f32 = 32.0;
+const SLIDER_HIT_H: f32 = 26.0;
+
+/// Ordered list of the 11 tool buttons in the main capsule.
+pub const TOOLBAR_TOOLS: [(AnnotationTool, IconKind); 11] = [
+    (AnnotationTool::Select, IconKind::Select),
+    (AnnotationTool::Rect, IconKind::Rect),
+    (AnnotationTool::Ellipse, IconKind::Ellipse),
+    (AnnotationTool::Line, IconKind::Line),
+    (AnnotationTool::Arrow, IconKind::Arrow),
+    (AnnotationTool::Freehand, IconKind::Pen),
+    (AnnotationTool::Highlighter, IconKind::Highlighter),
+    (AnnotationTool::StepBadge, IconKind::StepBadge),
+    (AnnotationTool::Mosaic, IconKind::Mosaic),
+    (AnnotationTool::Loupe, IconKind::Loupe),
+    (AnnotationTool::Text, IconKind::Text),
+];
+
+#[derive(Debug, Clone, Copy)]
+struct HitItem {
+    hit: ToolbarHit,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl HitItem {
+    fn contains(self, px: f32, py: f32) -> bool {
+        px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+/// Computed logical geometry for main capsule, secondary attribute capsule, HSV picker,
+/// font picker, and pre-record setup popover.
+#[derive(Debug, Clone)]
+pub struct ToolbarLayout {
+    pub main_rect: (f32, f32, f32, f32),
+    pub attr_rect: Option<(f32, f32, f32, f32)>,
+    pub picker_rect: Option<(f32, f32, f32, f32)>,
+    pub font_picker_rect: Option<(f32, f32, f32, f32)>,
+    pub record_popover_rect: Option<(f32, f32, f32, f32)>,
+    live_mode: bool,
+    record_audio_supported: bool,
+    main_seps: [f32; 2],
+    attr_seps: Vec<f32>,
+    sliders: Vec<SnapSlider>,
+    sv_rect: Option<(f32, f32, f32, f32)>,
+    hue_rect: Option<(f32, f32, f32, f32)>,
+    font_search_rect: Option<(f32, f32, f32, f32)>,
+    font_list_rect: Option<(f32, f32, f32, f32)>,
+    items: Vec<HitItem>,
+}
