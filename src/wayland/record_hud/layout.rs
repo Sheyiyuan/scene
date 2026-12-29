@@ -24,6 +24,8 @@ const FORMAT_PILL_W: f32 = 40.0;
 const FORMAT_PILL_H: f32 = 20.0;
 const SEP_W: f32 = 11.0;
 const BTN_H: f32 = 26.0;
+const BTN_ANNOTATE_W: f32 = 28.0;
+const BTN_SNAPSHOT_W: f32 = 28.0;
 const BTN_PAUSE_W: f32 = 28.0;
 const BTN_STOP_W: f32 = 62.0;
 const BTN_CANCEL_W: f32 = 26.0;
@@ -97,7 +99,7 @@ pub struct RecordHudLayout {
     pub dot_center: (f32, f32),
     pub timer_rect: (f32, f32, f32, f32),
     pub format_rect: (f32, f32, f32, f32),
-    pub sep_x: f32,
+    pub seps: [f32; 2],
     pub actions_rect: (f32, f32, f32, f32),
     pub finalizing: bool,
     items: Vec<HudHitItem>,
@@ -106,6 +108,7 @@ pub struct RecordHudLayout {
 impl RecordHudLayout {
     /// Fixed logical dimensions `(width, height)` of the compact control capsule.
     pub const fn capsule_size() -> (f32, f32) {
+        let tools_w = BTN_ANNOTATE_W + ACT_GAP + BTN_SNAPSHOT_W;
         let actions_w = BTN_PAUSE_W + ACT_GAP + BTN_STOP_W + ACT_GAP + BTN_CANCEL_W;
         let w = CAPSULE_PAD_X * 2.0
             + GRIP_W
@@ -115,6 +118,8 @@ impl RecordHudLayout {
             + TIMER_W
             + 6.0
             + FORMAT_PILL_W
+            + SEP_W
+            + tools_w
             + SEP_W
             + actions_w;
         (w, CAPSULE_H)
@@ -203,7 +208,7 @@ impl RecordHudLayout {
 
         let btn_y = cy + (ch - BTN_H) * 0.5;
         let mut x = cx + CAPSULE_PAD_X;
-        let mut items = Vec::with_capacity(4);
+        let mut items = Vec::with_capacity(6);
 
         items.push(HudHitItem {
             hit: RecordHudHit::DragHandle,
@@ -228,14 +233,34 @@ impl RecordHudLayout {
         );
         x += FORMAT_PILL_W;
 
-        let sep_x = x + SEP_W * 0.5;
+        let sep1 = x + SEP_W * 0.5;
         x += SEP_W;
 
-        let actions_x = x;
+        let right_cluster_x = x;
+        let tools_w = BTN_ANNOTATE_W + ACT_GAP + BTN_SNAPSHOT_W;
+        let sep2 = right_cluster_x + tools_w + SEP_W * 0.5;
         let actions_w = BTN_PAUSE_W + ACT_GAP + BTN_STOP_W + ACT_GAP + BTN_CANCEL_W;
-        let actions_rect = (actions_x, btn_y, actions_w, BTN_H);
+        let actions_rect = (right_cluster_x, btn_y, tools_w + SEP_W + actions_w, BTN_H);
 
         if !finalizing {
+            items.push(HudHitItem {
+                hit: RecordHudHit::AnnotateToggle,
+                x,
+                y: btn_y,
+                w: BTN_ANNOTATE_W,
+                h: BTN_H,
+            });
+            x += BTN_ANNOTATE_W + ACT_GAP;
+
+            items.push(HudHitItem {
+                hit: RecordHudHit::Snapshot,
+                x,
+                y: btn_y,
+                w: BTN_SNAPSHOT_W,
+                h: BTN_H,
+            });
+            x += BTN_SNAPSHOT_W + SEP_W;
+
             items.push(HudHitItem {
                 hit: RecordHudHit::PauseToggle,
                 x,
@@ -269,7 +294,7 @@ impl RecordHudLayout {
             dot_center,
             timer_rect,
             format_rect,
-            sep_x,
+            seps: [sep1, sep2],
             actions_rect,
             finalizing,
             items,
@@ -305,22 +330,48 @@ impl RecordHudLayout {
     }
 }
 
+fn add_padded_rect(region: &Region, rect: (f32, f32, f32, f32), pad: f32) {
+    let (x, y, w, h) = rect;
+    let rx = (x - pad).floor().max(0.0) as i32;
+    let ry = (y - pad).floor().max(0.0) as i32;
+    let rw = (w + pad * 2.0).ceil().max(1.0) as i32;
+    let rh = (h + pad * 2.0).ceil().max(1.0) as i32;
+    region.add(rx, ry, rw, rh);
+}
+
 impl RecordHud {
-    /// Apply strict pass-through `wl_region` covering ONLY the control capsule (+4px pad),
-    /// or full-monitor input temporarily while actively dragging the capsule.
+    /// Apply precise `wl_region` input capture:
+    /// - During any drag: full-surface capture (`None`) so fast drags never drop.
+    /// - Pass-through mode (`!annotating`): ONLY the control capsule (+4px pad).
+    /// - Annotation mode (`annotating`): control capsule + `record_rect` + all visible toolbar
+    ///   capsules/popovers (+4px pad each), leaving all other desktop space click-through.
     pub fn apply_input_region(&self, compositor: &CompositorState) {
         let wl_surf = self.layer.wl_surface();
-        if self.drag_ctrl.is_dragging() {
+        if self.is_dragging() {
             wl_surf.set_input_region(None);
         } else if let Ok(region) = Region::new(compositor) {
             let layout = self.layout();
-            let (cx, cy, cw, ch) = layout.capsule_rect;
-            let pad = 4.0_f32;
-            let rx = (cx - pad).floor().max(0.0) as i32;
-            let ry = (cy - pad).floor().max(0.0) as i32;
-            let rw = (cw + pad * 2.0).ceil().max(1.0) as i32;
-            let rh = (ch + pad * 2.0).ceil().max(1.0) as i32;
-            region.add(rx, ry, rw, rh);
+            add_padded_rect(&region, layout.capsule_rect, 4.0);
+
+            if self.annotating && !self.finalizing {
+                let rx = self.record_rect.x.max(0);
+                let ry = self.record_rect.y.max(0);
+                let rw = self.record_rect.w.max(1) as i32;
+                let rh = self.record_rect.h.max(1) as i32;
+                region.add(rx, ry, rw, rh);
+
+                let tb = self.toolbar_layout();
+                add_padded_rect(&region, tb.main_rect, 4.0);
+                if let Some(attr) = tb.attr_rect {
+                    add_padded_rect(&region, attr, 4.0);
+                }
+                if let Some(picker) = tb.picker_rect {
+                    add_padded_rect(&region, picker, 4.0);
+                }
+                if let Some(font_picker) = tb.font_picker_rect {
+                    add_padded_rect(&region, font_picker, 4.0);
+                }
+            }
             wl_surf.set_input_region(Some(region.wl_region()));
         }
         self.layer.commit();
@@ -338,9 +389,21 @@ pub const fn format_badge_label(format: RecordFormat) -> &'static str {
 }
 
 /// Concise hover tooltip string (2–5 chars, zero parentheses) for [`RecordHudHit`].
-pub const fn tooltip_for_hud_hit(hit: RecordHudHit, paused: bool) -> &'static str {
+pub const fn tooltip_for_hud_hit(
+    hit: RecordHudHit,
+    paused: bool,
+    annotating: bool,
+) -> &'static str {
     match hit {
         RecordHudHit::DragHandle => "拖动控制条",
+        RecordHudHit::AnnotateToggle => {
+            if annotating {
+                "退出批注"
+            } else {
+                "实时批注"
+            }
+        }
+        RecordHudHit::Snapshot => "录制截图",
         RecordHudHit::PauseToggle => {
             if paused {
                 "继续"

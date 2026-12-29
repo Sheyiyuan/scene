@@ -236,6 +236,7 @@ fn tooltip_covers_all_hits_and_clamps_within_bounds() {
         ToolbarHit::Action(ToolbarAction::Save),
         ToolbarHit::Action(ToolbarAction::Copy),
         ToolbarHit::Action(ToolbarAction::Cancel),
+        ToolbarHit::Action(ToolbarAction::ClearAll),
         ToolbarHit::Action(ToolbarAction::Done),
         ToolbarHit::ColorSlot(ColorChannel::Stroke),
         ToolbarHit::ColorSlot(ColorChannel::Fill),
@@ -483,4 +484,108 @@ fn toolbar_offset_clamps_to_bounds_and_flips_secondary_capsule() {
         .attr_rect
         .expect("attr rect flips above near bottom edge");
     assert!(attr_br.1 + attr_br.3 < my);
+}
+
+#[test]
+fn record_mode_toolbar_filters_tools_hides_eyedropper_and_anchors_to_hud_capsule() {
+    let km = Keymap::default_map();
+    let rect_state = sample_state(Some(AnnotationTool::Rect), false);
+    let capsule_mid = (600.0_f32, 300.0_f32, 353.0_f32, 38.0_f32);
+
+    // 1. Anchors below capsule with 10px gap when space permits.
+    let below =
+        ToolbarLayout::compute_for_record_hud(capsule_mid, 1920, 1080, &rect_state, (0.0, 0.0));
+    assert!((below.main_rect.1 - (capsule_mid.1 + capsule_mid.3 + 10.0)).abs() < 0.01);
+    let attr_below = below.attr_rect.expect("Rect tool shows attribute capsule");
+    assert!(attr_below.1 > below.main_rect.1);
+
+    // 2. Exposes exactly 9 live vector tools (no Mosaic, no Loupe) and hides Eyedropper.
+    assert!(
+        below
+            .item_rect(ToolbarHit::Tool(AnnotationTool::Mosaic))
+            .is_none()
+    );
+    assert!(
+        below
+            .item_rect(ToolbarHit::Tool(AnnotationTool::Loupe))
+            .is_none()
+    );
+    assert!(below.item_rect(ToolbarHit::Eyedropper).is_none());
+    for &(tool, _) in &RECORD_TOOLBAR_TOOLS {
+        assert!(
+            below.item_rect(ToolbarHit::Tool(tool)).is_some(),
+            "Record mode must include tool {tool:?}"
+        );
+    }
+
+    // 3. Right action cluster is [ClearAll, Done] with concise tooltips.
+    assert!(
+        below
+            .item_rect(ToolbarHit::Action(ToolbarAction::ClearAll))
+            .is_some()
+    );
+    assert!(
+        below
+            .item_rect(ToolbarHit::Action(ToolbarAction::Done))
+            .is_some()
+    );
+    assert!(
+        below
+            .item_rect(ToolbarHit::Action(ToolbarAction::Copy))
+            .is_none()
+    );
+    assert!(
+        below
+            .item_rect(ToolbarHit::Action(ToolbarAction::Save))
+            .is_none()
+    );
+    assert_eq!(
+        tooltip_for_hit(
+            ToolbarHit::Action(ToolbarAction::ClearAll),
+            ToolbarMode::Record,
+            false,
+            &km
+        ),
+        Some(("清空批注".to_owned(), None))
+    );
+    assert_eq!(
+        tooltip_for_hit(
+            ToolbarHit::Action(ToolbarAction::Done),
+            ToolbarMode::Record,
+            false,
+            &km
+        ),
+        Some(("退出批注".to_owned(), Some("Esc".to_owned())))
+    );
+
+    // 4. Near bottom of screen -> flips cleanly above capsule with attr above main.
+    let capsule_bottom = (600.0_f32, 1020.0_f32, 353.0_f32, 38.0_f32);
+    let above =
+        ToolbarLayout::compute_for_record_hud(capsule_bottom, 1920, 1080, &rect_state, (0.0, 0.0));
+    assert!(above.main_rect.1 + above.main_rect.3 <= capsule_bottom.1 - 10.0 + 0.01);
+    let attr_above = above.attr_rect.expect("attr rect above main");
+    assert!(attr_above.1 + attr_above.3 < above.main_rect.1);
+
+    // 5. Drag offset clamps strictly within monitor bounds and renders cleanly at 1.25x.
+    let clamped = ToolbarLayout::clamp_record_hud_offset(
+        capsule_mid,
+        1280,
+        720,
+        &rect_state,
+        (-9000.0, -9000.0),
+    );
+    let moved = ToolbarLayout::compute_for_record_hud(capsule_mid, 1280, 720, &rect_state, clamped);
+    assert!((moved.main_rect.0 - 10.0).abs() < 0.01);
+    assert!((moved.main_rect.1 - 10.0).abs() < 0.01);
+
+    let mut pix = Pixmap::new(1600, 900).unwrap();
+    let mut text = TextEngine::new();
+    moved.draw(
+        &mut pix,
+        &rect_state,
+        Some(ToolbarHit::Action(ToolbarAction::ClearAll)),
+        &mut text,
+        1.25,
+    );
+    assert!(pix.data().iter().any(|&b| b != 0));
 }

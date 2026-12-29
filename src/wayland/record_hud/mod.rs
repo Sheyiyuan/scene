@@ -1,9 +1,11 @@
-//! Pure-Wayland recording viewfinder HUD (`Layer::Overlay`, zero keyboard steal, strict pass-through).
+//! Pure-Wayland recording viewfinder HUD (`Layer::Overlay` / `Layer::Top` during IME,
+//! pass-through by default, and interactive live screen annotation on demand).
 //!
-//! Renders an outer-only `2px` recording border strictly outside the capture crop rectangle
-//! (guaranteeing zero HUD pixels ever enter the recorded video) together with a compact,
+//! Renders an outer-only `2px` recording border strictly outside the capture crop rectangle,
+//! optional live vector annotations strictly clipped inside `record_rect`, and a compact,
 //! draggable SkyPath Apple Modern Dark control capsule.
 
+mod annotate;
 mod layout;
 mod render;
 #[cfg(test)]
@@ -25,7 +27,6 @@ use wayland_client::{
     protocol::{wl_output, wl_surface},
 };
 use wayland_protocols::wp::{
-    cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape,
     fractional_scale::v1::client::{
         wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
         wp_fractional_scale_v1::WpFractionalScaleV1,
@@ -34,22 +35,36 @@ use wayland_protocols::wp::{
 };
 
 use crate::{
+    annotate::{AnnotationTool, PersistedStyle},
     geometry::{MonitorRect, RectI, physical_size},
     record::RecordFormat,
 };
 
-use super::{DaemonState, ScaleTarget, overlay::ToolbarDragController};
+use super::{
+    DaemonState, ScaleTarget,
+    editor::CanvasEditor,
+    overlay::ToolbarDragController,
+    toolbar::{ToolbarHit, ToolbarLayout, ToolbarState},
+};
 
+pub use annotate::is_record_tool_supported;
 pub use layout::{
     BORDER_THICKNESS, RecordHudLayout, compute_outer_border_strips, format_badge_label,
     tooltip_for_hud_hit,
 };
-pub use render::{RECORD_AMBER, RECORD_CORAL, RECORD_FINALIZING};
+pub use render::{
+    RECORD_AMBER, RECORD_CORAL, RECORD_FINALIZING, RecordHudChromeState, draw_clipped_annotations,
+};
+
+/// Duration of the subtle lime highlight feedback after taking a recording snapshot.
+pub const SNAPSHOT_FLASH_DURATION: Duration = Duration::from_millis(320);
 
 /// Interactive control hit target on the [`RecordHud`] control capsule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordHudHit {
     DragHandle,
+    AnnotateToggle,
+    Snapshot,
     PauseToggle,
     Stop,
     Cancel,
@@ -59,23 +74,31 @@ pub enum RecordHudHit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordHudAction {
     None,
+    ToggleAnnotate,
+    Snapshot,
     TogglePause,
     Stop,
     Cancel,
     SyncInputRegion,
+    ImeEnable,
+    ImeDisable,
+    ImeRetarget,
+    ImeSyncSearch,
 }
 
-/// Wayland `Layer::Overlay` recording viewfinder HUD bound to the target monitor.
+/// Wayland recording viewfinder HUD bound to the target monitor.
 pub struct RecordHud {
     pub session_id: u64,
     pub record_rect: RectI,
     pub output: Option<wl_output::WlOutput>,
     pub format: RecordFormat,
     pub layer: LayerSurface,
+    pub current_layer: Layer,
     pub viewport: Option<WpViewport>,
     pub fractional_scale_obj: Option<WpFractionalScaleV1>,
     pub pool: SlotPool,
     pub pixmap: Option<Pixmap>,
+    pub(super) annot_pixmap: Option<Pixmap>,
     pub logical_w: u32,
     pub logical_h: u32,
     pub integer_scale: i32,
@@ -86,9 +109,14 @@ pub struct RecordHud {
     pub elapsed: Duration,
     pub paused: bool,
     pub finalizing: bool,
+    pub annotating: bool,
+    pub editor: CanvasEditor,
     pulse_phase: u8,
     pub hovered: Option<RecordHudHit>,
-    drag_ctrl: ToolbarDragController,
+    pub hovered_toolbar: Option<ToolbarHit>,
+    pub(super) drag_ctrl: ToolbarDragController,
+    pub(super) toolbar_drag_ctrl: ToolbarDragController,
+    pub(super) snapshot_flash_until: Option<Instant>,
 }
 
 impl RecordHud {
@@ -100,6 +128,7 @@ impl RecordHud {
         output: Option<wl_output::WlOutput>,
         initial_scale: Option<f64>,
         format: RecordFormat,
+        persisted_style: &PersistedStyle,
         compositor: &CompositorState,
         layer_shell: &LayerShell,
         shm: &Shm,
@@ -138,16 +167,25 @@ impl RecordHud {
         let pool = SlotPool::new(init_bytes, shm)
             .map_err(|e| format!("record HUD SlotPool failed: {e}"))?;
 
+        let editor = CanvasEditor::new_with_style_and_recent(
+            false,
+            Some(AnnotationTool::Arrow),
+            persisted_style.style.clone(),
+            persisted_style.recent_fonts.clone(),
+        );
+
         Ok(Self {
             session_id,
             record_rect,
             output,
             format,
             layer,
+            current_layer: Layer::Overlay,
             viewport,
             fractional_scale_obj,
             pool,
             pixmap: None,
+            annot_pixmap: None,
             logical_w,
             logical_h,
             integer_scale: 1,
@@ -158,9 +196,14 @@ impl RecordHud {
             elapsed: Duration::ZERO,
             paused: false,
             finalizing: false,
+            annotating: false,
+            editor,
             pulse_phase: 0,
             hovered: None,
+            hovered_toolbar: None,
             drag_ctrl: ToolbarDragController::default(),
+            toolbar_drag_ctrl: ToolbarDragController::default(),
+            snapshot_flash_until: None,
         })
     }
 
@@ -177,8 +220,12 @@ impl RecordHud {
         f64::from(self.integer_scale.max(1))
     }
 
+    /// Return `true` when any pointer drag (capsule, toolbar, slider/picker, or canvas shape) is active.
     pub fn is_dragging(&self) -> bool {
         self.drag_ctrl.is_dragging()
+            || self.toolbar_drag_ctrl.is_dragging()
+            || self.editor.is_dragging()
+            || self.editor.is_toolbar_dragging()
     }
 
     pub fn destroy(&mut self) {
@@ -200,7 +247,35 @@ impl RecordHud {
         )
     }
 
-    /// Advance elapsed time, pause/finalizing flags, and recording pulse animation.
+    pub fn toolbar_state(&self) -> ToolbarState {
+        self.editor.toolbar_state()
+    }
+
+    pub fn toolbar_layout(&self) -> ToolbarLayout {
+        let layout = self.layout();
+        let state = self.toolbar_state();
+        ToolbarLayout::compute_for_record_hud(
+            layout.capsule_rect,
+            self.logical_w,
+            self.logical_h,
+            &state,
+            self.toolbar_drag_ctrl.offset,
+        )
+    }
+
+    /// Trigger the 320ms lime highlight feedback on the snapshot button and border.
+    pub fn trigger_snapshot_flash(&mut self) {
+        self.snapshot_flash_until = Some(Instant::now() + SNAPSHOT_FLASH_DURATION);
+        self.needs_redraw = true;
+    }
+
+    /// Return `true` while the snapshot confirmation highlight is active.
+    pub fn is_snapshot_flashing(&self) -> bool {
+        self.snapshot_flash_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Advance elapsed time, pause/finalizing flags, snapshot flash expiry, and recording pulse.
     pub fn update_status(&mut self, elapsed: Duration, paused: bool, finalizing: bool) {
         let prev_secs = self.elapsed.as_secs();
         let prev_paused = self.paused;
@@ -209,12 +284,22 @@ impl RecordHud {
         self.elapsed = elapsed;
         self.paused = paused;
         self.finalizing = finalizing;
+
+        let mut flash_expired = false;
+        if let Some(until) = self.snapshot_flash_until
+            && Instant::now() >= until
+        {
+            self.snapshot_flash_until = None;
+            flash_expired = true;
+        }
+
         if !paused && !finalizing {
             self.pulse_phase = self.pulse_phase.wrapping_add(1);
             self.needs_redraw = true;
         } else if prev_secs != elapsed.as_secs()
             || prev_paused != paused
             || prev_finalizing != finalizing
+            || flash_expired
         {
             self.needs_redraw = true;
         }
@@ -232,100 +317,9 @@ impl RecordHud {
             self.finalizing = finalizing;
             if finalizing {
                 self.hovered = None;
+                self.hovered_toolbar = None;
             }
             self.needs_redraw = true;
-        }
-    }
-
-    pub fn on_pointer_enter(&mut self, pos: (f64, f64)) {
-        let hit = self.layout().hit_test(pos.0, pos.1);
-        if self.hovered != hit {
-            self.hovered = hit;
-            self.needs_redraw = true;
-        }
-    }
-
-    pub fn on_pointer_leave(&mut self) {
-        if !self.drag_ctrl.is_dragging() && self.hovered.is_some() {
-            self.hovered = None;
-            self.needs_redraw = true;
-        }
-    }
-
-    pub fn on_pointer_motion(&mut self, pos: (f64, f64)) {
-        if self.drag_ctrl.is_dragging() {
-            let rect = self.record_rect;
-            let bw = self.logical_w;
-            let bh = self.logical_h;
-            if self
-                .drag_ctrl
-                .on_motion(pos, |off| RecordHudLayout::clamp_offset(rect, bw, bh, off))
-            {
-                self.needs_redraw = true;
-            }
-            return;
-        }
-        let hit = self.layout().hit_test(pos.0, pos.1);
-        if self.hovered != hit {
-            self.hovered = hit;
-            self.needs_redraw = true;
-        }
-    }
-
-    pub fn on_left_press(&mut self, pos: (f64, f64)) -> RecordHudAction {
-        let layout = self.layout();
-        let hit = layout.hit_test(pos.0, pos.1);
-        let is_drag_zone = hit == Some(RecordHudHit::DragHandle)
-            || (hit.is_none() && layout.contains_capsule(pos.0, pos.1));
-        if is_drag_zone {
-            let reset = self.drag_ctrl.on_grip_press_at(pos, Instant::now());
-            if reset {
-                self.hovered = self.layout().hit_test(pos.0, pos.1);
-            } else {
-                self.hovered = None;
-            }
-            self.needs_redraw = true;
-            return RecordHudAction::SyncInputRegion;
-        }
-
-        if let Some(hit) = hit {
-            self.drag_ctrl.clear_double_click_history();
-            return match hit {
-                RecordHudHit::DragHandle => unreachable!(),
-                RecordHudHit::PauseToggle => RecordHudAction::TogglePause,
-                RecordHudHit::Stop => RecordHudAction::Stop,
-                RecordHudHit::Cancel => RecordHudAction::Cancel,
-            };
-        }
-        RecordHudAction::None
-    }
-
-    pub fn on_left_release(&mut self, pos: (f64, f64)) -> RecordHudAction {
-        if self.drag_ctrl.on_release() {
-            self.hovered = self.layout().hit_test(pos.0, pos.1);
-            self.needs_redraw = true;
-            return RecordHudAction::SyncInputRegion;
-        }
-        RecordHudAction::None
-    }
-
-    pub fn cursor_shape_at(&self, pos: (f64, f64)) -> Shape {
-        if self.drag_ctrl.is_dragging() {
-            return Shape::Grabbing;
-        }
-        let layout = self.layout();
-        match layout.hit_test(pos.0, pos.1) {
-            Some(RecordHudHit::DragHandle) => Shape::Grab,
-            Some(RecordHudHit::PauseToggle | RecordHudHit::Stop | RecordHudHit::Cancel) => {
-                Shape::Pointer
-            }
-            None => {
-                if layout.contains_capsule(pos.0, pos.1) {
-                    Shape::Grab
-                } else {
-                    Shape::Default
-                }
-            }
         }
     }
 }

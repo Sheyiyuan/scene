@@ -140,6 +140,19 @@ impl AnnotationDoc {
         true
     }
 
+    /// Remove all annotations as a single undoable step.
+    ///
+    /// Returns `false` if the document is already empty.
+    pub fn clear_all(&mut self) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        self.push_snapshot();
+        self.items.clear();
+        self.recompute_next_step();
+        true
+    }
+
     /// Translate the annotation at `idx` by `(dx, dy)` in logical coordinates.
     ///
     /// Does **not** push an undo snapshot automatically; callers should call [`Self::push_snapshot`]

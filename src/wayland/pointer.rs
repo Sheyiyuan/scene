@@ -4,9 +4,10 @@ use smithay_client_toolkit::seat::pointer::{
     BTN_LEFT, BTN_RIGHT, PointerEvent, PointerEventKind, PointerHandler,
 };
 use wayland_client::{Connection, QueueHandle, protocol::wl_pointer};
+use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ChangeCause;
 
 use super::{
-    DaemonState,
+    ActiveTextTarget, DaemonState,
     overlay::{CaptureOverlay, OverlayPointerOutcome},
     pin::scroll_steps,
     record_hud::RecordHudAction,
@@ -79,9 +80,19 @@ impl PointerHandler for DaemonState {
                     .as_ref()
                     .is_some_and(|rec| rec.hud.is_dragging())
                 {
+                    let mut persisted = None;
                     if let Some(rec) = &mut self.active_recording {
                         let _ = rec.hud.on_left_release(event.position);
+                        if rec.hud.annotating {
+                            persisted = Some((
+                                rec.hud.editor.style.clone(),
+                                rec.hud.editor.recent_fonts.clone(),
+                            ));
+                        }
                         rec.hud.apply_input_region(&self.compositor_state);
+                    }
+                    if let Some((style, recents)) = persisted {
+                        self.persist_style_if_changed(style, recents);
                     }
                     let _ = self.conn.flush();
                 }
@@ -158,23 +169,57 @@ impl DaemonState {
         let surface = &event.surface;
         let mut hud_action = RecordHudAction::None;
         let mut hud_serial = None;
+        let mut maybe_persist = false;
+        let shift = self.modifiers.shift;
         if let Some(rec) = &mut self.active_recording {
             match event.kind {
                 PointerEventKind::Enter { .. } => rec.hud.on_pointer_enter(event.position),
                 PointerEventKind::Leave { .. } => rec.hud.on_pointer_leave(),
-                PointerEventKind::Motion { .. } => rec.hud.on_pointer_motion(event.position),
+                PointerEventKind::Motion { .. } => rec.hud.on_pointer_motion(event.position, shift),
                 PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
-                    hud_action = rec.hud.on_left_press(event.position);
+                    hud_action = rec.hud.on_left_press(event.position, &self.text_engine);
                     hud_serial = Some(serial);
+                    maybe_persist = rec.hud.annotating;
                 }
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                     hud_action = rec.hud.on_left_release(event.position);
+                    maybe_persist = rec.hud.annotating;
+                }
+                PointerEventKind::Press { button, .. } if button == BTN_RIGHT => {
+                    hud_action = rec.hud.on_right_press();
+                }
+                PointerEventKind::Axis { vertical, .. } => {
+                    if let Some(steps) =
+                        scroll_steps(vertical.value120, vertical.discrete, vertical.absolute)
+                    {
+                        let _ = rec.hud.on_pointer_axis(event.position, steps);
+                    }
                 }
                 _ => {}
             }
         }
+        if maybe_persist
+            && let Some((style, recents)) = self.active_recording.as_ref().map(|rec| {
+                (
+                    rec.hud.editor.style.clone(),
+                    rec.hud.editor.recent_fonts.clone(),
+                )
+            })
+        {
+            self.persist_style_if_changed(style, recents);
+        }
         match hud_action {
             RecordHudAction::None => {}
+            RecordHudAction::ToggleAnnotate => {
+                let next = self
+                    .active_recording
+                    .as_ref()
+                    .is_some_and(|rec| !rec.hud.annotating);
+                self.set_recording_annotating(next);
+            }
+            RecordHudAction::Snapshot => {
+                self.snapshot_recording(hud_serial);
+            }
             RecordHudAction::TogglePause => {
                 let _ = self.toggle_pause_recording();
             }
@@ -185,10 +230,38 @@ impl DaemonState {
                 let _ = self.cancel_recording();
             }
             RecordHudAction::SyncInputRegion => {
+                self.sync_recording_hud_layer();
                 if let Some(rec) = &self.active_recording {
                     rec.hud.apply_input_region(&self.compositor_state);
                     let _ = self.conn.flush();
                 }
+            }
+            RecordHudAction::ImeEnable => {
+                self.sync_recording_hud_layer();
+                if let Some(rec) = &self.active_recording {
+                    rec.hud.apply_input_region(&self.compositor_state);
+                }
+                self.redraw_active_text_surface_now(ActiveTextTarget::RecordHud);
+                self.enable_ime_for_active_editor();
+            }
+            RecordHudAction::ImeDisable => {
+                self.disable_ime();
+                self.sync_recording_hud_layer();
+                if let Some(rec) = &self.active_recording {
+                    rec.hud.apply_input_region(&self.compositor_state);
+                    let _ = self.conn.flush();
+                }
+            }
+            RecordHudAction::ImeRetarget => {
+                self.sync_recording_hud_layer();
+                if let Some(rec) = &self.active_recording {
+                    rec.hud.apply_input_region(&self.compositor_state);
+                }
+                self.retarget_ime_after_font_picker_toggle();
+            }
+            RecordHudAction::ImeSyncSearch => {
+                self.redraw_active_text_surface_now(ActiveTextTarget::RecordHudFontSearch);
+                self.sync_ime_state(Some(ChangeCause::Other), true);
             }
         }
         if !is_leave {

@@ -324,7 +324,9 @@ impl CaptureOverlay {
                         let _ = self.editor.close_font_picker();
                         let _ = self.editor.commit_text_session();
                         let action = match act {
-                            ToolbarAction::LiveToggle | ToolbarAction::Record => unreachable!(),
+                            ToolbarAction::LiveToggle
+                            | ToolbarAction::Record
+                            | ToolbarAction::ClearAll => unreachable!(),
                             ToolbarAction::Pin => Action::OverlayPin,
                             ToolbarAction::Save => Action::OverlaySave,
                             ToolbarAction::Copy => Action::OverlayCopy,

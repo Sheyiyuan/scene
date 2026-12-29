@@ -1,17 +1,17 @@
 //! Dual-capsule toolbar geometry layout, overlay anchor/clamping, and standalone surface sizing.
 
-use crate::{annotate::LoupeShape, geometry::RectI};
+use crate::geometry::RectI;
 
 use super::{
-    ACT_GAP, ATTR_GAP_Y, ATTR_H, ATTR_PAD_X, BTN_CANCEL_W, BTN_COPY_W, BTN_DONE_W, BTN_LIVE_W,
-    BTN_PIN_W, BTN_RECORD_W, BTN_SAVE_W, COLOR_SLOT_GAP, COLOR_SLOT_SIZE, ColorChannel, FONT_BTN_W,
-    GRIP_GAP, GRIP_W, HitItem, LINK_BTN_SIZE, LOUPE_BADGE_W, LOUPE_SHAPE_W, MAIN_H, MAIN_PAD,
-    PICKER_BTN_SIZE, PILL_H, SEP_W, SLIDER_HIT_H, SLIDER_VAL_W, SnapSlider, TOOLBAR_TOOLS,
-    ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState,
-    attributes::AttrBlueprint,
+    ACT_GAP, ATTR_GAP_Y, ATTR_H, BTN_CANCEL_W, BTN_CLEAR_W, BTN_COPY_W, BTN_DONE_W, BTN_LIVE_W,
+    BTN_PIN_W, BTN_RECORD_DONE_W, BTN_RECORD_W, BTN_SAVE_W, GRIP_GAP, GRIP_W, HitItem, MAIN_H,
+    MAIN_PAD, SEP_W, TOOLBAR_TOOLS, ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode,
+    ToolbarState,
+    attributes::{self, AttrBlueprint},
     color_picker::{self, PICKER_H, PICKER_W},
     font_picker::{self, FONT_PICKER_H, FONT_PICKER_W},
     record_popover::{self, RECORD_POPOVER_H, RECORD_POPOVER_W},
+    toolbar_tools_for_mode,
 };
 
 struct LayoutOrigins {
@@ -20,12 +20,6 @@ struct LayoutOrigins {
     picker: Option<(f32, f32)>,
     font_picker: Option<(f32, f32)>,
     record_popover: Option<(f32, f32)>,
-}
-
-struct AttrCapsuleLayout {
-    rect: Option<(f32, f32, f32, f32)>,
-    seps: Vec<f32>,
-    sliders: Vec<SnapSlider>,
 }
 
 impl ToolbarLayout {
@@ -39,7 +33,7 @@ impl ToolbarLayout {
 
     /// Main capsule logical dimensions `(width, height)` for `mode`.
     pub fn main_size(mode: ToolbarMode) -> (f32, f32) {
-        let count = TOOLBAR_TOOLS.len() as f32;
+        let count = toolbar_tools_for_mode(mode).len() as f32;
         let tools_w = count * super::TOOL_SIZE + (count - 1.0).max(0.0) * super::TOOL_GAP;
         let undo_redo_w = 2.0 * super::TOOL_SIZE + super::TOOL_GAP;
         let actions_w = match mode {
@@ -56,6 +50,7 @@ impl ToolbarLayout {
                 BTN_PIN_W + BTN_SAVE_W + BTN_COPY_W + BTN_CANCEL_W + 3.0 * ACT_GAP
             }
             ToolbarMode::Pin => BTN_SAVE_W + BTN_COPY_W + BTN_DONE_W + 2.0 * ACT_GAP,
+            ToolbarMode::Record => BTN_CLEAR_W + BTN_RECORD_DONE_W + ACT_GAP,
         };
         let w =
             MAIN_PAD * 2.0 + GRIP_W + GRIP_GAP + tools_w + SEP_W + undo_redo_w + SEP_W + actions_w;
@@ -64,7 +59,13 @@ impl ToolbarLayout {
 
     /// Secondary attribute capsule logical dimensions `(width, height)`.
     pub fn attr_size(state: &ToolbarState) -> (f32, f32) {
-        let bp = AttrBlueprint::for_state(state);
+        let bp = AttrBlueprint::for_state(state, true);
+        (bp.width(), ATTR_H)
+    }
+
+    /// Secondary attribute capsule logical dimensions `(width, height)` for `mode`.
+    pub fn attr_size_for_mode(mode: ToolbarMode, state: &ToolbarState) -> (f32, f32) {
+        let bp = AttrBlueprint::for_state(state, mode != ToolbarMode::Record);
         (bp.width(), ATTR_H)
     }
 
@@ -88,7 +89,7 @@ impl ToolbarLayout {
     ) -> (u32, u32) {
         let (mw, mh) = Self::main_size(mode);
         let (aw, ah) = if state.show_attributes() {
-            let (w, h) = Self::attr_size(state);
+            let (w, h) = Self::attr_size_for_mode(mode, state);
             (w, ATTR_GAP_Y + h)
         } else {
             (0.0, 0.0)
@@ -195,7 +196,117 @@ impl ToolbarLayout {
     ) -> Self {
         let (mw, mh) = Self::main_size(mode);
         let show_attr = state.show_attributes();
-        let bp = AttrBlueprint::for_state(state);
+        let ah = if show_attr { ATTR_H } else { 0.0 };
+        let anchor =
+            Self::default_overlay_anchor(selection, bounds_w, bounds_h, mw, mh, show_attr, ah);
+        Self::compute_anchored(anchor, bounds_w, bounds_h, mode, state, offset)
+    }
+
+    /// Compute the default anchor `(base_x, base_y, default_attr_above)` below (or flipped above)
+    /// the recording HUD control capsule `capsule_rect`.
+    fn default_record_hud_anchor(
+        capsule_rect: (f32, f32, f32, f32),
+        bounds_w: u32,
+        bounds_h: u32,
+        mw: f32,
+        mh: f32,
+        show_attr: bool,
+        ah: f32,
+    ) -> (f32, f32, bool) {
+        let stack_h = if show_attr { mh + ATTR_GAP_Y + ah } else { mh };
+        let bw = bounds_w as f32;
+        let bh = bounds_h as f32;
+        let margin = 10.0_f32;
+        let gap = 10.0_f32;
+        let (cx, cy, cw, ch) = capsule_rect;
+
+        let base_x = (cx + (cw - mw) * 0.5).clamp(margin, (bw - mw - margin).max(margin));
+        let below_y = cy + ch + gap;
+        let above_main_y = cy - gap - mh;
+
+        let (base_y, attr_above) = if below_y + stack_h + margin <= bh {
+            (below_y, false)
+        } else if cy - gap - stack_h >= margin {
+            (above_main_y, true)
+        } else if below_y + mh + margin <= bh {
+            (below_y, true)
+        } else if above_main_y >= margin {
+            (above_main_y, false)
+        } else {
+            ((bh - mh - margin).max(margin), true)
+        };
+        (base_x, base_y, attr_above)
+    }
+
+    /// Clamp a user drag `offset` for the recording HUD annotation toolbar within monitor bounds.
+    pub fn clamp_record_hud_offset(
+        capsule_rect: (f32, f32, f32, f32),
+        bounds_w: u32,
+        bounds_h: u32,
+        state: &ToolbarState,
+        offset: (f32, f32),
+    ) -> (f32, f32) {
+        let (mw, mh) = Self::main_size(ToolbarMode::Record);
+        let show_attr = state.show_attributes();
+        let ah = if show_attr { ATTR_H } else { 0.0 };
+        let (base_x, base_y, _) = Self::default_record_hud_anchor(
+            capsule_rect,
+            bounds_w,
+            bounds_h,
+            mw,
+            mh,
+            show_attr,
+            ah,
+        );
+        let bw = bounds_w as f32;
+        let bh = bounds_h as f32;
+        let margin = 10.0_f32;
+        let clamped_x = (base_x + offset.0).clamp(margin, (bw - mw - margin).max(margin));
+        let clamped_y = (base_y + offset.1).clamp(margin, (bh - mh - margin).max(margin));
+        (clamped_x - base_x, clamped_y - base_y)
+    }
+
+    /// Compute [`ToolbarMode::Record`] layout anchored to `capsule_rect` with drag `offset`.
+    pub fn compute_for_record_hud(
+        capsule_rect: (f32, f32, f32, f32),
+        bounds_w: u32,
+        bounds_h: u32,
+        state: &ToolbarState,
+        offset: (f32, f32),
+    ) -> Self {
+        let (mw, mh) = Self::main_size(ToolbarMode::Record);
+        let show_attr = state.show_attributes();
+        let ah = if show_attr { ATTR_H } else { 0.0 };
+        let anchor = Self::default_record_hud_anchor(
+            capsule_rect,
+            bounds_w,
+            bounds_h,
+            mw,
+            mh,
+            show_attr,
+            ah,
+        );
+        Self::compute_anchored(
+            anchor,
+            bounds_w,
+            bounds_h,
+            ToolbarMode::Record,
+            state,
+            offset,
+        )
+    }
+
+    fn compute_anchored(
+        anchor: (f32, f32, bool),
+        bounds_w: u32,
+        bounds_h: u32,
+        mode: ToolbarMode,
+        state: &ToolbarState,
+        offset: (f32, f32),
+    ) -> Self {
+        let (mw, mh) = Self::main_size(mode);
+        let show_attr = state.show_attributes();
+        let bp = AttrBlueprint::for_state(state, mode != ToolbarMode::Record);
         let (aw, ah) = if show_attr {
             (bp.width(), ATTR_H)
         } else {
@@ -205,9 +316,7 @@ impl ToolbarLayout {
         let bw = bounds_w as f32;
         let bh = bounds_h as f32;
         let margin = 10.0_f32;
-
-        let (base_x, base_y, default_attr_above) =
-            Self::default_overlay_anchor(selection, bounds_w, bounds_h, mw, mh, show_attr, ah);
+        let (base_x, base_y, default_attr_above) = anchor;
 
         let has_offset = offset.0.abs() > 1e-4 || offset.1.abs() > 1e-4;
         let main_x = (base_x + offset.0).clamp(margin, (bw - mw - margin).max(margin));
@@ -322,7 +431,7 @@ impl ToolbarLayout {
         let show_attr = state.show_attributes();
         let show_color = state.show_color_picker();
         let show_font = state.show_font_picker();
-        let bp = AttrBlueprint::for_state(state);
+        let bp = AttrBlueprint::for_state(state, mode != ToolbarMode::Record);
         let (aw, ah) = if show_attr {
             (bp.width(), ATTR_H)
         } else {
@@ -397,7 +506,7 @@ impl ToolbarLayout {
         let mut items = Vec::with_capacity(36);
 
         let main_seps = build_main_capsule_items(main_x, main_y, mode, &mut items);
-        let attr = build_attr_capsule(origins.attr, state, &mut items);
+        let attr = attributes::build_attr_capsule(origins.attr, mode, state, &mut items);
         let picker = color_picker::build_layout(origins.picker, &mut items);
         let font_picker = font_picker::build_layout(origins.font_picker, state, &mut items);
         let record_popover_rect = record_popover::build_layout(origins.record_popover, &mut items);
@@ -408,6 +517,7 @@ impl ToolbarLayout {
             picker_rect: picker.panel_rect,
             font_picker_rect: font_picker.panel_rect,
             record_popover_rect,
+            mode,
             live_mode: state.live_mode,
             record_audio_supported: state.record.format.supports_audio(),
             main_seps,
@@ -442,7 +552,8 @@ fn build_main_capsule_items(
     });
     cx += GRIP_W + GRIP_GAP;
 
-    for (i, &(tool, _)) in TOOLBAR_TOOLS.iter().enumerate() {
+    let tools = toolbar_tools_for_mode(mode);
+    for (i, &(tool, _)) in tools.iter().enumerate() {
         items.push(HitItem {
             hit: ToolbarHit::Tool(tool),
             x: cx,
@@ -451,7 +562,7 @@ fn build_main_capsule_items(
             h: tool_size,
         });
         cx += tool_size;
-        if i + 1 < TOOLBAR_TOOLS.len() {
+        if i + 1 < tools.len() {
             cx += tool_gap;
         }
     }
@@ -499,6 +610,10 @@ fn build_main_capsule_items(
             (ToolbarAction::Copy, BTN_COPY_W),
             (ToolbarAction::Done, BTN_DONE_W),
         ],
+        ToolbarMode::Record => &[
+            (ToolbarAction::ClearAll, BTN_CLEAR_W),
+            (ToolbarAction::Done, BTN_RECORD_DONE_W),
+        ],
     };
 
     for &(act, w) in actions {
@@ -513,177 +628,4 @@ fn build_main_capsule_items(
     }
 
     [sep1, sep2]
-}
-
-fn build_attr_capsule(
-    attr_origin: Option<(f32, f32)>,
-    state: &ToolbarState,
-    items: &mut Vec<HitItem>,
-) -> AttrCapsuleLayout {
-    let Some((ax, ay)) = attr_origin else {
-        return AttrCapsuleLayout {
-            rect: None,
-            seps: Vec::new(),
-            sliders: Vec::new(),
-        };
-    };
-
-    let bp = AttrBlueprint::for_state(state);
-    let aw = bp.width();
-    let ah = ATTR_H;
-    let mut attr_seps = Vec::new();
-    let mut sliders = Vec::new();
-
-    let mut acx = ax + ATTR_PAD_X;
-    let mut need_sep = false;
-
-    if bp.has_stroke_slot {
-        items.push(HitItem {
-            hit: ToolbarHit::ColorSlot(ColorChannel::Stroke),
-            x: acx,
-            y: ay + (ah - COLOR_SLOT_SIZE) * 0.5,
-            w: COLOR_SLOT_SIZE,
-            h: COLOR_SLOT_SIZE,
-        });
-        acx += COLOR_SLOT_SIZE;
-        need_sep = true;
-    }
-    if bp.has_fill_slot {
-        if need_sep {
-            acx += COLOR_SLOT_GAP;
-            items.push(HitItem {
-                hit: ToolbarHit::LinkFillColor,
-                x: acx,
-                y: ay + (ah - LINK_BTN_SIZE) * 0.5,
-                w: LINK_BTN_SIZE,
-                h: LINK_BTN_SIZE,
-            });
-            acx += LINK_BTN_SIZE + COLOR_SLOT_GAP;
-        }
-        items.push(HitItem {
-            hit: ToolbarHit::ColorSlot(ColorChannel::Fill),
-            x: acx,
-            y: ay + (ah - COLOR_SLOT_SIZE) * 0.5,
-            w: COLOR_SLOT_SIZE,
-            h: COLOR_SLOT_SIZE,
-        });
-        acx += COLOR_SLOT_SIZE;
-        need_sep = true;
-    }
-    if bp.has_picker_btn {
-        if need_sep {
-            acx += COLOR_SLOT_GAP;
-        }
-        items.push(HitItem {
-            hit: ToolbarHit::Eyedropper,
-            x: acx,
-            y: ay + (ah - PICKER_BTN_SIZE) * 0.5,
-            w: PICKER_BTN_SIZE,
-            h: PICKER_BTN_SIZE,
-        });
-        acx += PICKER_BTN_SIZE;
-        need_sep = true;
-    }
-
-    if bp.has_font_picker {
-        if need_sep {
-            attr_seps.push(acx + SEP_W * 0.5);
-            acx += SEP_W;
-        }
-        items.push(HitItem {
-            hit: ToolbarHit::FontButton,
-            x: acx,
-            y: ay + (ah - PILL_H) * 0.5,
-            w: FONT_BTN_W,
-            h: PILL_H,
-        });
-        acx += FONT_BTN_W;
-        need_sep = true;
-    }
-
-    if bp.has_loupe_shapes {
-        if need_sep {
-            attr_seps.push(acx + SEP_W * 0.5);
-            acx += SEP_W;
-        }
-        let py = ay + (ah - PILL_H) * 0.5;
-        for (i, shape) in [LoupeShape::Ellipse, LoupeShape::RoundedRect]
-            .into_iter()
-            .enumerate()
-        {
-            items.push(HitItem {
-                hit: ToolbarHit::LoupeShape(shape),
-                x: acx,
-                y: py,
-                w: LOUPE_SHAPE_W,
-                h: PILL_H,
-            });
-            acx += LOUPE_SHAPE_W;
-            if i == 0 {
-                acx += 4.0;
-            }
-        }
-        need_sep = true;
-    }
-
-    for sl in &bp.sliders {
-        if need_sep {
-            attr_seps.push(acx + SEP_W * 0.5);
-            acx += SEP_W;
-        }
-        let label_x = acx;
-        let track_x = label_x + sl.label_w + 6.0;
-        let val_x = track_x + sl.track_w + 6.0;
-        let hit_x = track_x - 6.0;
-        let hit_w = sl.track_w + 12.0;
-        let hit_y = ay + (ah - SLIDER_HIT_H) * 0.5;
-        let slider = SnapSlider {
-            kind: sl.kind,
-            min: sl.min,
-            max: sl.max,
-            snaps: sl.snaps,
-            label: sl.label,
-            label_x,
-            label_w: sl.label_w,
-            track_x,
-            track_w: sl.track_w,
-            center_y: ay + ah * 0.5,
-            val_x,
-            val_w: SLIDER_VAL_W,
-            hit_x,
-            hit_y,
-            hit_w,
-            hit_h: SLIDER_HIT_H,
-        };
-        items.push(HitItem {
-            hit: ToolbarHit::Slider(sl.kind),
-            x: hit_x,
-            y: hit_y,
-            w: hit_w,
-            h: SLIDER_HIT_H,
-        });
-        sliders.push(slider);
-        acx = val_x + SLIDER_VAL_W;
-        need_sep = true;
-    }
-
-    if bp.has_loupe_badge_toggle {
-        if need_sep {
-            attr_seps.push(acx + SEP_W * 0.5);
-            acx += SEP_W;
-        }
-        items.push(HitItem {
-            hit: ToolbarHit::LoupeBadgeToggle,
-            x: acx,
-            y: ay + (ah - PILL_H) * 0.5,
-            w: LOUPE_BADGE_W,
-            h: PILL_H,
-        });
-    }
-
-    AttrCapsuleLayout {
-        rect: Some((ax, ay, aw, ah)),
-        seps: attr_seps,
-        sliders,
-    }
 }

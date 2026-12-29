@@ -160,6 +160,127 @@ impl DaemonState {
             return;
         }
 
+        // 2b. Active recording HUD in live annotation mode handles keyboard input.
+        if self
+            .active_recording
+            .as_ref()
+            .is_some_and(|rec| rec.hud.annotating && !rec.finalizing)
+        {
+            let font_picker_open = self
+                .active_recording
+                .as_ref()
+                .is_some_and(|rec| rec.hud.editor.is_font_picker_open());
+            if font_picker_open {
+                let outcome =
+                    self.active_recording
+                        .as_mut()
+                        .map_or(FontKeyOutcome::Ignored, |rec| {
+                            rec.hud.editor.handle_font_picker_key(
+                                event,
+                                &self.modifiers,
+                                &self.text_engine,
+                            )
+                        });
+                match outcome {
+                    FontKeyOutcome::Updated { query_changed } => {
+                        self.redraw_active_text_surface_now(ActiveTextTarget::RecordHudFontSearch);
+                        self.sync_ime_state(query_changed.then_some(ChangeCause::Other), true);
+                    }
+                    FontKeyOutcome::Applied => {
+                        let persisted = self.active_recording.as_mut().map(|rec| {
+                            rec.hud.needs_redraw = true;
+                            (
+                                rec.hud.editor.style.clone(),
+                                rec.hud.editor.recent_fonts.clone(),
+                            )
+                        });
+                        if let Some((style, recents)) = persisted {
+                            self.persist_style_if_changed(style, recents);
+                        }
+                        self.sync_recording_hud_layer();
+                        if let Some(rec) = &self.active_recording {
+                            rec.hud.apply_input_region(&self.compositor_state);
+                        }
+                        self.retarget_ime_after_font_picker_toggle();
+                        self.refresh_cursor_at_last_pointer();
+                    }
+                    FontKeyOutcome::Closed => {
+                        if let Some(rec) = &mut self.active_recording {
+                            rec.hud.needs_redraw = true;
+                        }
+                        self.sync_recording_hud_layer();
+                        if let Some(rec) = &self.active_recording {
+                            rec.hud.apply_input_region(&self.compositor_state);
+                        }
+                        self.retarget_ime_after_font_picker_toggle();
+                        self.refresh_cursor_at_last_pointer();
+                    }
+                    FontKeyOutcome::Ignored => {}
+                }
+                return;
+            }
+
+            let text_editing = self
+                .active_recording
+                .as_ref()
+                .is_some_and(|rec| rec.hud.editor.is_text_editing());
+            if text_editing {
+                let outcome = self
+                    .active_recording
+                    .as_mut()
+                    .map_or(TextKeyOutcome::Ignored, |rec| {
+                        rec.hud.editor.handle_text_key(event, &self.modifiers)
+                    });
+                match outcome {
+                    TextKeyOutcome::Edited => {
+                        self.redraw_active_text_surface_now(ActiveTextTarget::RecordHud);
+                        self.sync_ime_state(Some(ChangeCause::Other), true);
+                    }
+                    TextKeyOutcome::Committed | TextKeyOutcome::Cancelled => {
+                        self.disable_ime();
+                        if let Some(rec) = &mut self.active_recording {
+                            rec.hud.needs_redraw = true;
+                        }
+                        self.sync_recording_hud_layer();
+                        if let Some(rec) = &self.active_recording {
+                            rec.hud.apply_input_region(&self.compositor_state);
+                            let _ = self.conn.flush();
+                        }
+                    }
+                    TextKeyOutcome::Ignored => {}
+                }
+                return;
+            }
+
+            if event.keysym == Keysym::Escape {
+                let closed_color = self.active_recording.as_mut().is_some_and(|rec| {
+                    if rec.hud.editor.color_picker_open {
+                        rec.hud.editor.color_picker_open = false;
+                        rec.hud.needs_redraw = true;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if closed_color {
+                    if let Some(rec) = &self.active_recording {
+                        rec.hud.apply_input_region(&self.compositor_state);
+                        let _ = self.conn.flush();
+                    }
+                } else {
+                    self.set_recording_annotating(false);
+                }
+                return;
+            }
+
+            if let Some(stroke) = key_event_to_stroke(event, &self.modifiers)
+                && let Some(action) = self.keymap.resolve(ActionScope::Annotate, &stroke, false)
+            {
+                self.dispatch_action(action, Some(serial));
+            }
+            return;
+        }
+
         // 3. Focused pin window (or active pin toolbar font picker) routes keyboard input.
         let active_pin_id = self.focused_pin_id.or_else(|| self.annotating_pin_id());
         if let Some(pin_id) = active_pin_id {
@@ -304,6 +425,19 @@ impl KeyboardHandler for DaemonState {
             self.close_context_menu();
             return;
         }
+        if let Some(rec) = &mut self.active_recording
+            && rec.hud.wl_surface() == surface
+        {
+            if rec.hud.annotating && rec.hud.editor.close_font_picker() {
+                rec.hud.needs_redraw = true;
+                self.sync_recording_hud_layer();
+                if let Some(rec) = &self.active_recording {
+                    rec.hud.apply_input_region(&self.compositor_state);
+                }
+                self.retarget_ime_after_font_picker_toggle();
+            }
+            return;
+        }
         if let Some(tb_pin_id) = self
             .pin_toolbar
             .as_ref()
@@ -403,6 +537,11 @@ impl KeyboardHandler for DaemonState {
         let shift = modifiers.shift;
         if let Some(ov) = &mut self.overlay {
             ov.on_shift_changed(shift);
+        } else if let Some(rec) = &mut self.active_recording
+            && rec.hud.annotating
+            && rec.hud.editor.update_shift_modifier(shift)
+        {
+            rec.hud.needs_redraw = true;
         } else if let Some(pin_id) = self.annotating_pin_id()
             && let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id)
             && pin.editor.update_shift_modifier(shift)

@@ -107,6 +107,7 @@ pub enum IconKind {
     MicOn,
     MicOff,
     CursorToggle,
+    Camera,
 }
 
 impl IconKind {
@@ -156,6 +157,7 @@ impl IconKind {
         Self::MicOn,
         Self::MicOff,
         Self::CursorToggle,
+        Self::Camera,
     ];
 }
 

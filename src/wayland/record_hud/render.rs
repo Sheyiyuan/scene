@@ -1,18 +1,27 @@
-//! Rendering for the outer-only `2px` recording viewfinder border and floating control capsule.
+//! Rendering for the clipped live annotations, outer-only `2px` recording viewfinder border,
+//! floating control capsule, and interactive annotation toolbar.
 
 use std::time::Duration;
 
 use smithay_client_toolkit::shell::WaylandSurface;
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{
+    Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform,
+};
 use wayland_client::{QueueHandle, protocol::wl_shm};
 
 use crate::{
-    geometry::physical_size,
+    action::Keymap,
+    annotate::PreviewViewport,
+    geometry::{RectI, physical_size},
     record::RecordFormat,
     text::TextEngine,
-    theme::{self, ACCENT_LIME, IconKind, STATUS_RED, TEXT_PRIMARY, TEXT_SECONDARY},
+    theme::{self, ACCENT_LIME, IconKind, ON_ACCENT, STATUS_RED, TEXT_PRIMARY, TEXT_SECONDARY},
     tray::format_elapsed_mm_ss,
-    wayland::{DaemonState, toolbar::draw_tooltip},
+    wayland::{
+        DaemonState,
+        editor::CanvasEditor,
+        toolbar::{ToolbarMode, draw_tooltip},
+    },
 };
 
 use super::{RecordHud, RecordHudHit, RecordHudLayout, format_badge_label, tooltip_for_hud_hit};
@@ -26,30 +35,123 @@ pub const RECORD_AMBER: (u8, u8, u8, u8) = (245, 158, 11, 255);
 /// Finalizing accent (Scene lime `#c8f526`).
 pub const RECORD_FINALIZING: (u8, u8, u8, u8) = ACCENT_LIME;
 
+/// Visual state passed into [`RecordHudLayout::draw`] / [`RecordHudLayout::draw_chrome`].
+#[derive(Debug, Clone, Copy)]
+pub struct RecordHudChromeState {
+    pub format: RecordFormat,
+    pub elapsed: Duration,
+    pub paused: bool,
+    pub pulse_phase: u8,
+    pub annotating: bool,
+    pub has_annotations: bool,
+    pub snapshot_flash: bool,
+    pub hovered: Option<RecordHudHit>,
+    pub dragging: bool,
+}
+
+/// Render `editor` annotations strictly clipped to the interior physical pixels of `record_rect`
+/// onto `target`, reusing `annot_cache` across frames to avoid per-frame allocations.
+pub fn draw_clipped_annotations(
+    target: &mut Pixmap,
+    annot_cache: &mut Option<Pixmap>,
+    record_rect: RectI,
+    editor: &mut CanvasEditor,
+    show_selection: bool,
+    text: &mut TextEngine,
+    scale: f32,
+) {
+    if record_rect.is_empty() || !scale.is_finite() || scale <= 0.01 {
+        return;
+    }
+    let tw = target.width() as f32;
+    let th = target.height() as f32;
+    let clip_x0 = (record_rect.x as f32 * scale).ceil().clamp(0.0, tw) as u32;
+    let clip_y0 = (record_rect.y as f32 * scale).ceil().clamp(0.0, th) as u32;
+    let clip_x1 = (record_rect.right() as f32 * scale)
+        .floor()
+        .clamp(clip_x0 as f32, tw) as u32;
+    let clip_y1 = (record_rect.bottom() as f32 * scale)
+        .floor()
+        .clamp(clip_y0 as f32, th) as u32;
+    let clip_w = clip_x1.saturating_sub(clip_x0);
+    let clip_h = clip_y1.saturating_sub(clip_y0);
+    if clip_w == 0 || clip_h == 0 {
+        return;
+    }
+
+    let need_alloc = annot_cache
+        .as_ref()
+        .is_none_or(|p| p.width() != clip_w || p.height() != clip_h);
+    if need_alloc {
+        *annot_cache = Pixmap::new(clip_w, clip_h);
+    }
+    let Some(annot_pix) = annot_cache.as_mut() else {
+        return;
+    };
+    annot_pix.fill(Color::TRANSPARENT);
+
+    let clip_origin_log_x = clip_x0 as f32 / scale;
+    let clip_origin_log_y = clip_y0 as f32 / scale;
+    let vp = PreviewViewport {
+        dst_x: record_rect.x as f32 - clip_origin_log_x,
+        dst_y: record_rect.y as f32 - clip_origin_log_y,
+        base_logical_w: record_rect.w as f32,
+        base_logical_h: record_rect.h as f32,
+        zoom: 1.0,
+        scale,
+        flip_h: false,
+    };
+
+    let local_caret = editor.render_on_pixmap_opt_base(annot_pix, None, &vp, show_selection, text);
+    if let Some(mut caret) = local_caret
+        && let Some(ts) = &mut editor.text_session
+    {
+        caret.x += clip_origin_log_x.round() as i32;
+        caret.y += clip_origin_log_y.round() as i32;
+        ts.last_caret_rect = Some(caret);
+    }
+
+    target.draw_pixmap(
+        clip_x0 as i32,
+        clip_y0 as i32,
+        annot_pix.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+}
+
 impl RecordHudLayout {
-    /// Render the outer-only border, floating control capsule, and optional hover tooltip onto `pixmap`.
-    #[allow(clippy::too_many_arguments)]
+    /// Clear `pixmap` and render the outer border, floating control capsule, and capsule tooltip.
     pub fn draw(
         &self,
         pixmap: &mut Pixmap,
-        format: RecordFormat,
-        elapsed: Duration,
-        paused: bool,
-        pulse_phase: u8,
-        hovered: Option<RecordHudHit>,
-        dragging: bool,
+        chrome: RecordHudChromeState,
         bounds_w: f32,
         bounds_h: f32,
         text: &mut TextEngine,
         scale: f32,
     ) {
         pixmap.fill(Color::TRANSPARENT);
+        self.draw_chrome(pixmap, chrome, text, scale);
+        self.draw_capsule_tooltip(pixmap, chrome, bounds_w, bounds_h, text, scale);
+    }
+
+    /// Render the outer-only `2px` border and floating control capsule onto an already-cleared
+    /// `pixmap` (allowing clipped annotations to be rendered underneath first).
+    pub fn draw_chrome(
+        &self,
+        pixmap: &mut Pixmap,
+        chrome: RecordHudChromeState,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
         let xf = Transform::from_scale(scale, scale);
 
-        // 1. Outer-only 2px border strictly outside `record_rect` (non-AA to prevent any edge bleed).
-        let border_color = if self.finalizing {
+        // 1. Outer-only 2px border strictly outside `record_rect` (non-AA to prevent edge bleed).
+        let border_color = if self.finalizing || chrome.snapshot_flash {
             RECORD_FINALIZING
-        } else if paused {
+        } else if chrome.paused {
             RECORD_AMBER
         } else {
             RECORD_CORAL
@@ -76,7 +178,7 @@ impl RecordHudLayout {
 
         // 3. Left drag grip handle.
         if let Some((gx, gy, gw, gh)) = self.item_rect(RecordHudHit::DragHandle) {
-            let is_hov = hovered == Some(RecordHudHit::DragHandle) || dragging;
+            let is_hov = chrome.hovered == Some(RecordHudHit::DragHandle) || chrome.dragging;
             if is_hov
                 && let Some(bg) =
                     theme::rounded_rect_path(gx + 1.0, gy + 2.0, gw - 2.0, gh - 4.0, 5.0)
@@ -108,17 +210,16 @@ impl RecordHudLayout {
         let (dx, dy) = self.dot_center;
         let dot_rgba = if self.finalizing {
             RECORD_FINALIZING
-        } else if paused {
+        } else if chrome.paused {
             RECORD_AMBER
         } else {
-            // Smooth triangle pulse across 8 ticks (150ms * 8 = 1.2s cycle).
-            let step = pulse_phase % 8;
-            let level = if step <= 4 { step } else { 8 - step }; // 0..=4
+            let step = chrome.pulse_phase % 8;
+            let level = if step <= 4 { step } else { 8 - step };
             let alpha = 120u8.saturating_add(level.saturating_mul(33));
             (RECORD_CORAL.0, RECORD_CORAL.1, RECORD_CORAL.2, alpha)
         };
         if !self.finalizing
-            && !paused
+            && !chrome.paused
             && let Some(halo) = PathBuilder::from_circle(dx, dy, 7.0)
         {
             let mut hp = Paint {
@@ -143,7 +244,7 @@ impl RecordHudLayout {
         }
 
         // 5. Monospace elapsed timer (`MM:SS`).
-        let timer_label = format_elapsed_mm_ss(elapsed.as_secs());
+        let timer_label = format_elapsed_mm_ss(chrome.elapsed.as_secs());
         let (tx, ty, tw, th) = self.timer_rect;
         text.draw_label_centered(
             pixmap,
@@ -181,7 +282,7 @@ impl RecordHudLayout {
         }
         text.draw_label_centered(
             pixmap,
-            format_badge_label(format),
+            format_badge_label(chrome.format),
             fx,
             fy,
             fw,
@@ -192,15 +293,18 @@ impl RecordHudLayout {
             scale,
         );
 
-        // 7. Subtle vertical divider.
+        // 7. Subtle vertical dividers.
         let sep_w = (1.0 / scale.max(0.5)).max(0.8);
-        if let Some(r) = Rect::from_xywh(self.sep_x - sep_w * 0.5, cy + 9.0, sep_w, ch - 18.0) {
-            let mut sep_paint = Paint::default();
-            sep_paint.set_color_rgba8(255, 255, 255, 34);
-            pixmap.fill_rect(r, &sep_paint, xf, None);
+        let mut sep_paint = Paint::default();
+        sep_paint.set_color_rgba8(255, 255, 255, 34);
+        let sep_count = if self.finalizing { 1 } else { 2 };
+        for &sx in &self.seps[..sep_count] {
+            if let Some(r) = Rect::from_xywh(sx - sep_w * 0.5, cy + 9.0, sep_w, ch - 18.0) {
+                pixmap.fill_rect(r, &sep_paint, xf, None);
+            }
         }
 
-        // 8. Right-hand controls (or `"保存中…"` feedback while finalizing).
+        // 8. Tool & transport controls (or `"保存中…"` while finalizing).
         if self.finalizing {
             let (ax, ay, aw, ah) = self.actions_rect;
             text.draw_label_centered(
@@ -215,97 +319,189 @@ impl RecordHudLayout {
                 RECORD_FINALIZING,
                 scale,
             );
-        } else {
-            // Pause / Play toggle button.
-            if let Some((px, py, pw, ph)) = self.item_rect(RecordHudHit::PauseToggle) {
-                let is_hov = hovered == Some(RecordHudHit::PauseToggle);
-                theme::draw_pill_button(pixmap, px, py, pw, ph, is_hov, false, false, scale);
-                let (icon, fg) = if paused {
-                    (IconKind::Play, RECORD_AMBER)
-                } else {
-                    (IconKind::Pause, TEXT_PRIMARY)
-                };
-                theme::draw_icon(pixmap, icon, px + pw * 0.5, py + ph * 0.5, 13.0, fg, scale);
-            }
+            return;
+        }
 
-            // Solid coral Stop button (`IconKind::StopRecord` + `"停止"`).
-            if let Some((sx, sy, sw, sh)) = self.item_rect(RecordHudHit::Stop) {
-                let is_hov = hovered == Some(RecordHudHit::Stop);
-                let fill_rgba = if is_hov {
-                    RECORD_CORAL_HOVER
-                } else {
-                    RECORD_CORAL
-                };
-                if let Some(path) = theme::rounded_rect_path(sx, sy, sw, sh, sh * 0.5) {
-                    let mut p = Paint {
+        // Live screen annotation toggle button (`IconKind::Annotate`).
+        if let Some((ax, ay, aw, ah)) = self.item_rect(RecordHudHit::AnnotateToggle) {
+            let is_hov = chrome.hovered == Some(RecordHudHit::AnnotateToggle);
+            theme::draw_pill_button(
+                pixmap,
+                ax,
+                ay,
+                aw,
+                ah,
+                is_hov,
+                chrome.annotating,
+                false,
+                scale,
+            );
+            let fg = if chrome.annotating {
+                ON_ACCENT
+            } else {
+                TEXT_PRIMARY
+            };
+            theme::draw_icon(
+                pixmap,
+                IconKind::Annotate,
+                ax + aw * 0.5,
+                ay + ah * 0.5,
+                13.0,
+                fg,
+                scale,
+            );
+            // Subtle lime indicator dot when annotations remain visible on screen in pass-through mode.
+            if !chrome.annotating && chrome.has_annotations {
+                let bx = ax + aw - 4.5;
+                let by = ay + 4.5;
+                if let Some(ring) = PathBuilder::from_circle(bx, by, 3.6) {
+                    let mut rp = Paint {
                         anti_alias: true,
                         ..Paint::default()
                     };
-                    p.set_color_rgba8(fill_rgba.0, fill_rgba.1, fill_rgba.2, fill_rgba.3);
-                    pixmap.fill_path(&path, &p, FillRule::Winding, xf, None);
-
-                    let mut b = Paint {
-                        anti_alias: true,
-                        ..Paint::default()
-                    };
-                    b.set_color_rgba8(255, 255, 255, if is_hov { 64 } else { 42 });
-                    let st = Stroke {
-                        width: (1.0 / scale.max(0.5)).max(0.75),
-                        ..Stroke::default()
-                    };
-                    pixmap.stroke_path(&path, &b, &st, xf, None);
+                    rp.set_color_rgba8(24, 24, 28, 240);
+                    pixmap.fill_path(&ring, &rp, FillRule::Winding, xf, None);
                 }
-                let white = (255, 255, 255, 255);
-                theme::draw_icon(
-                    pixmap,
-                    IconKind::StopRecord,
-                    sx + 15.0,
-                    sy + sh * 0.5,
-                    13.0,
-                    white,
-                    scale,
-                );
-                text.draw_label_centered(
-                    pixmap,
-                    "停止",
-                    sx + 23.0,
-                    sy,
-                    sw - 27.0,
-                    sh,
-                    11.5,
-                    false,
-                    white,
-                    scale,
-                );
-            }
-
-            // Cancel (`×`) button.
-            if let Some((kx, ky, kw, kh)) = self.item_rect(RecordHudHit::Cancel) {
-                let is_hov = hovered == Some(RecordHudHit::Cancel);
-                theme::draw_pill_button(pixmap, kx, ky, kw, kh, is_hov, false, true, scale);
-                let fg = if is_hov {
-                    (255, 255, 255, 255)
-                } else {
-                    STATUS_RED
-                };
-                theme::draw_icon(
-                    pixmap,
-                    IconKind::Cancel,
-                    kx + kw * 0.5,
-                    ky + kh * 0.5,
-                    12.0,
-                    fg,
-                    scale,
-                );
+                if let Some(dot) = PathBuilder::from_circle(bx, by, 2.4) {
+                    let mut dp = Paint {
+                        anti_alias: true,
+                        ..Paint::default()
+                    };
+                    dp.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 255);
+                    pixmap.fill_path(&dot, &dp, FillRule::Winding, xf, None);
+                }
             }
         }
 
-        // 9. Concise hover tooltip (suppressed while dragging).
-        if !dragging
-            && let Some(hit) = hovered
+        // Instant recording snapshot button (`IconKind::Camera`).
+        if let Some((cx, cy, cw, ch)) = self.item_rect(RecordHudHit::Snapshot) {
+            let is_hov = chrome.hovered == Some(RecordHudHit::Snapshot);
+            theme::draw_pill_button(
+                pixmap,
+                cx,
+                cy,
+                cw,
+                ch,
+                is_hov,
+                chrome.snapshot_flash,
+                false,
+                scale,
+            );
+            let fg = if chrome.snapshot_flash {
+                ON_ACCENT
+            } else {
+                TEXT_PRIMARY
+            };
+            theme::draw_icon(
+                pixmap,
+                IconKind::Camera,
+                cx + cw * 0.5,
+                cy + ch * 0.5,
+                13.0,
+                fg,
+                scale,
+            );
+        }
+
+        // Pause / Play toggle button.
+        if let Some((px, py, pw, ph)) = self.item_rect(RecordHudHit::PauseToggle) {
+            let is_hov = chrome.hovered == Some(RecordHudHit::PauseToggle);
+            theme::draw_pill_button(pixmap, px, py, pw, ph, is_hov, false, false, scale);
+            let (icon, fg) = if chrome.paused {
+                (IconKind::Play, RECORD_AMBER)
+            } else {
+                (IconKind::Pause, TEXT_PRIMARY)
+            };
+            theme::draw_icon(pixmap, icon, px + pw * 0.5, py + ph * 0.5, 13.0, fg, scale);
+        }
+
+        // Solid coral Stop button (`IconKind::StopRecord` + `"停止"`).
+        if let Some((sx, sy, sw, sh)) = self.item_rect(RecordHudHit::Stop) {
+            let is_hov = chrome.hovered == Some(RecordHudHit::Stop);
+            let fill_rgba = if is_hov {
+                RECORD_CORAL_HOVER
+            } else {
+                RECORD_CORAL
+            };
+            if let Some(path) = theme::rounded_rect_path(sx, sy, sw, sh, sh * 0.5) {
+                let mut p = Paint {
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                p.set_color_rgba8(fill_rgba.0, fill_rgba.1, fill_rgba.2, fill_rgba.3);
+                pixmap.fill_path(&path, &p, FillRule::Winding, xf, None);
+
+                let mut b = Paint {
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                b.set_color_rgba8(255, 255, 255, if is_hov { 64 } else { 42 });
+                let st = Stroke {
+                    width: (1.0 / scale.max(0.5)).max(0.75),
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&path, &b, &st, xf, None);
+            }
+            let white = (255, 255, 255, 255);
+            theme::draw_icon(
+                pixmap,
+                IconKind::StopRecord,
+                sx + 15.0,
+                sy + sh * 0.5,
+                13.0,
+                white,
+                scale,
+            );
+            text.draw_label_centered(
+                pixmap,
+                "停止",
+                sx + 23.0,
+                sy,
+                sw - 27.0,
+                sh,
+                11.5,
+                false,
+                white,
+                scale,
+            );
+        }
+
+        // Cancel (`×`) button.
+        if let Some((kx, ky, kw, kh)) = self.item_rect(RecordHudHit::Cancel) {
+            let is_hov = chrome.hovered == Some(RecordHudHit::Cancel);
+            theme::draw_pill_button(pixmap, kx, ky, kw, kh, is_hov, false, true, scale);
+            let fg = if is_hov {
+                (255, 255, 255, 255)
+            } else {
+                STATUS_RED
+            };
+            theme::draw_icon(
+                pixmap,
+                IconKind::Cancel,
+                kx + kw * 0.5,
+                ky + kh * 0.5,
+                12.0,
+                fg,
+                scale,
+            );
+        }
+    }
+
+    /// Draw concise hover tooltip for a hovered control capsule button.
+    pub fn draw_capsule_tooltip(
+        &self,
+        pixmap: &mut Pixmap,
+        chrome: RecordHudChromeState,
+        bounds_w: f32,
+        bounds_h: f32,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
+        if !chrome.dragging
+            && let Some(hit) = chrome.hovered
             && let Some(anchor) = self.item_rect(hit)
         {
-            let label = tooltip_for_hud_hit(hit, paused);
+            let label = tooltip_for_hud_hit(hit, chrome.paused, chrome.annotating);
             draw_tooltip(pixmap, anchor, bounds_w, bounds_h, label, None, text, scale);
         }
     }
@@ -323,7 +519,7 @@ impl RecordHud {
         self.pixmap.is_some()
     }
 
-    pub fn draw(&mut self, text: &mut TextEngine, qh: &QueueHandle<DaemonState>) {
+    pub fn draw(&mut self, keymap: &Keymap, text: &mut TextEngine, qh: &QueueHandle<DaemonState>) {
         if !self.configured || self.frame_pending {
             return;
         }
@@ -335,31 +531,72 @@ impl RecordHud {
         }
 
         let layout = self.layout();
-        let format = self.format;
-        let elapsed = self.elapsed;
-        let paused = self.paused;
-        let pulse_phase = self.pulse_phase;
-        let hovered = self.hovered;
-        let dragging = self.drag_ctrl.is_dragging();
+        let tb_state = self.toolbar_state();
+        let tb_layout = (self.annotating && !self.finalizing).then(|| self.toolbar_layout());
+        let dragging = self.is_dragging();
+        let chrome = RecordHudChromeState {
+            format: self.format,
+            elapsed: self.elapsed,
+            paused: self.paused,
+            pulse_phase: self.pulse_phase,
+            annotating: self.annotating,
+            has_annotations: !self.editor.doc.is_empty(),
+            snapshot_flash: self.is_snapshot_flashing(),
+            hovered: self.hovered,
+            dragging,
+        };
         let bounds_w = self.logical_w as f32;
         let bounds_h = self.logical_h as f32;
+        let record_rect = self.record_rect;
+        let hovered_toolbar = self.hovered_toolbar;
+        let should_render_annotations = !self.editor.doc.is_empty() || self.annotating;
 
         let Some(pixmap) = self.pixmap.as_mut() else {
             return;
         };
-        layout.draw(
-            pixmap,
-            format,
-            elapsed,
-            paused,
-            pulse_phase,
-            hovered,
-            dragging,
-            bounds_w,
-            bounds_h,
-            text,
-            scale_f,
-        );
+        pixmap.fill(Color::TRANSPARENT);
+
+        // 1. Live vector annotations strictly clipped inside `record_rect`.
+        if should_render_annotations {
+            draw_clipped_annotations(
+                pixmap,
+                &mut self.annot_pixmap,
+                record_rect,
+                &mut self.editor,
+                chrome.annotating,
+                text,
+                scale_f,
+            );
+        }
+
+        // 2. Outer 2px border and main control capsule.
+        layout.draw_chrome(pixmap, chrome, text, scale_f);
+
+        // 3. Annotation toolbar + popovers when annotating.
+        if let Some(tb_layout) = &tb_layout {
+            let font_caret = tb_layout.draw(pixmap, &tb_state, hovered_toolbar, text, scale_f);
+            if let Some(rect) = font_caret {
+                self.editor.font_picker.last_caret_rect = Some(rect);
+            }
+        }
+
+        // 4. Hover tooltips on top (suppressed during any drag).
+        if !dragging {
+            if chrome.hovered.is_some() {
+                layout.draw_capsule_tooltip(pixmap, chrome, bounds_w, bounds_h, text, scale_f);
+            } else if let Some(tb_layout) = &tb_layout {
+                tb_layout.draw_hover_tooltip(
+                    pixmap,
+                    hovered_toolbar,
+                    ToolbarMode::Record,
+                    keymap,
+                    bounds_w,
+                    bounds_h,
+                    text,
+                    scale_f,
+                );
+            }
+        }
 
         let stride = (phys_w * 4) as i32;
         let Ok((buffer, canvas)) = self.pool.create_buffer(

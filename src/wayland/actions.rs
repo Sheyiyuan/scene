@@ -9,7 +9,10 @@ use crate::{
     protocol::{CaptureCommand, CaptureDelivery, CaptureMode, PinSource, RecordCommand},
 };
 
-use super::{DaemonState, LiveFreezeAction, overlay::CaptureOverlay, pin::PIN_SHADOW_PAD};
+use super::{
+    DaemonState, LiveFreezeAction, overlay::CaptureOverlay, pin::PIN_SHADOW_PAD,
+    record_hud::is_record_tool_supported,
+};
 
 impl DaemonState {
     // ── Unified semantic action router ───────────────────────────────────────
@@ -520,6 +523,31 @@ impl DaemonState {
             self.refresh_cursor_at_last_pointer();
             return;
         }
+        if self
+            .active_recording
+            .as_ref()
+            .is_some_and(|rec| rec.hud.annotating && !rec.finalizing)
+        {
+            if !is_record_tool_supported(tool) {
+                return;
+            }
+            let ended = self.active_recording.as_mut().is_some_and(|rec| {
+                let was_font_open = rec.hud.editor.is_font_picker_open();
+                let ended = rec.hud.editor.select_tool(tool, false) || was_font_open;
+                rec.hud.needs_redraw = true;
+                ended
+            });
+            if ended {
+                self.disable_ime();
+            }
+            self.sync_recording_hud_layer();
+            if let Some(rec) = &self.active_recording {
+                rec.hud.apply_input_region(&self.compositor_state);
+                let _ = self.conn.flush();
+            }
+            self.refresh_cursor_at_last_pointer();
+            return;
+        }
         if let Some(pin_id) = self.annotating_pin_id() {
             let mut ended = false;
             if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
@@ -546,6 +574,29 @@ impl DaemonState {
             }
             if ended || was_font_open {
                 self.disable_ime();
+            }
+            return;
+        }
+        if self
+            .active_recording
+            .as_ref()
+            .is_some_and(|rec| rec.hud.annotating && !rec.finalizing)
+        {
+            let ended = self.active_recording.as_mut().is_some_and(|rec| {
+                let was_font_open = rec.hud.editor.close_font_picker();
+                let ended = rec.hud.editor.commit_text_session() || was_font_open;
+                if rec.hud.editor.undo() {
+                    rec.hud.needs_redraw = true;
+                }
+                ended
+            });
+            if ended {
+                self.disable_ime();
+            }
+            self.sync_recording_hud_layer();
+            if let Some(rec) = &self.active_recording {
+                rec.hud.apply_input_region(&self.compositor_state);
+                let _ = self.conn.flush();
             }
             return;
         }
@@ -579,6 +630,29 @@ impl DaemonState {
             }
             return;
         }
+        if self
+            .active_recording
+            .as_ref()
+            .is_some_and(|rec| rec.hud.annotating && !rec.finalizing)
+        {
+            let ended = self.active_recording.as_mut().is_some_and(|rec| {
+                let was_font_open = rec.hud.editor.close_font_picker();
+                let ended = rec.hud.editor.commit_text_session() || was_font_open;
+                if rec.hud.editor.redo() {
+                    rec.hud.needs_redraw = true;
+                }
+                ended
+            });
+            if ended {
+                self.disable_ime();
+            }
+            self.sync_recording_hud_layer();
+            if let Some(rec) = &self.active_recording {
+                rec.hud.apply_input_region(&self.compositor_state);
+                let _ = self.conn.flush();
+            }
+            return;
+        }
         if let Some(pin_id) = self.annotating_pin_id() {
             let mut ended = false;
             if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
@@ -601,6 +675,15 @@ impl DaemonState {
                 && let Some(idx) = ov.selected_monitor_idx()
             {
                 ov.mark_dirty(idx);
+            }
+            return;
+        }
+        if let Some(rec) = &mut self.active_recording
+            && rec.hud.annotating
+            && !rec.finalizing
+        {
+            if rec.hud.editor.delete_selected() {
+                rec.hud.needs_redraw = true;
             }
             return;
         }

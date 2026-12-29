@@ -23,7 +23,7 @@ use super::{
 };
 
 /// Update a layer surface's `zwlr_layer_shell_v1` layer when the bound global supports v2+.
-fn set_layer_if_supported(layer_surf: &LayerSurface, target: Layer) {
+pub(super) fn set_layer_if_supported(layer_surf: &LayerSurface, target: Layer) {
     match layer_surf.kind() {
         SurfaceKind::Wlr(wlr) if wlr.version() >= 2 => {
             layer_surf.set_layer(target);

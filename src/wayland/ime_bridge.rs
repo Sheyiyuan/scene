@@ -23,6 +23,17 @@ impl DaemonState {
                 return Some(ActiveTextTarget::Overlay(mon_idx));
             }
         }
+        if let Some(rec) = &self.active_recording
+            && rec.hud.annotating
+            && !rec.finalizing
+        {
+            if rec.hud.editor.is_font_picker_open() {
+                return Some(ActiveTextTarget::RecordHudFontSearch);
+            }
+            if rec.hud.editor.is_text_editing() {
+                return Some(ActiveTextTarget::RecordHud);
+            }
+        }
         for pin in &self.pins {
             if !pin.annotating {
                 continue;
@@ -57,6 +68,10 @@ impl DaemonState {
                 .iter()
                 .find(|p| p.id == pin_id)
                 .and_then(|p| p.wl_surface().cloned()),
+            ActiveTextTarget::RecordHudFontSearch | ActiveTextTarget::RecordHud => self
+                .active_recording
+                .as_ref()
+                .map(|rec| rec.hud.wl_surface().clone()),
         }
     }
 
@@ -80,6 +95,14 @@ impl DaemonState {
                 .iter()
                 .find(|p| p.id == pin_id)
                 .and_then(|p| p.editor.text_session.as_ref().map(|ts| &ts.ime)),
+            ActiveTextTarget::RecordHudFontSearch => self
+                .active_recording
+                .as_ref()
+                .map(|rec| &rec.hud.editor.font_picker.search),
+            ActiveTextTarget::RecordHud => self
+                .active_recording
+                .as_ref()
+                .and_then(|rec| rec.hud.editor.text_session.as_ref().map(|ts| &ts.ime)),
         }
     }
 
@@ -103,6 +126,14 @@ impl DaemonState {
                 .iter_mut()
                 .find(|p| p.id == pin_id)
                 .and_then(|p| p.editor.text_session.as_mut().map(|ts| &mut ts.ime)),
+            ActiveTextTarget::RecordHudFontSearch => self
+                .active_recording
+                .as_mut()
+                .map(|rec| &mut rec.hud.editor.font_picker.search),
+            ActiveTextTarget::RecordHud => self
+                .active_recording
+                .as_mut()
+                .and_then(|rec| rec.hud.editor.text_session.as_mut().map(|ts| &mut ts.ime)),
         }
     }
 
@@ -183,6 +214,37 @@ impl DaemonState {
                     );
                 }
             }
+            ActiveTextTarget::RecordHudFontSearch => {
+                if let Some(rec) = &self.active_recording {
+                    if let Some(rect) = rec.hud.editor.font_picker.last_caret_rect {
+                        return rect;
+                    }
+                    if let Some((sx, sy, _, sh)) = rec.hud.toolbar_layout().font_search_rect() {
+                        return CaretRectLogical::new(
+                            (sx + 24.0).round() as i32,
+                            sy.round() as i32,
+                            2,
+                            sh.round().max(18.0) as i32,
+                        );
+                    }
+                }
+            }
+            ActiveTextTarget::RecordHud => {
+                if let Some(rec) = &self.active_recording
+                    && let Some(ts) = &rec.hud.editor.text_session
+                {
+                    if let Some(rect) = ts.last_caret_rect {
+                        return rect;
+                    }
+                    let h = (ts.style.font_size * 1.35).round().max(16.0) as i32;
+                    return CaretRectLogical::new(
+                        rec.hud.record_rect.x + ts.canvas_x.round() as i32,
+                        rec.hud.record_rect.y + ts.canvas_y.round() as i32,
+                        2,
+                        h,
+                    );
+                }
+            }
         }
         CaretRectLogical::new(16, 16, 2, 22)
     }
@@ -239,6 +301,12 @@ impl DaemonState {
         for pin in &mut self.pins {
             let _ = pin.editor.font_picker.search.on_disable();
             if let Some(ts) = &mut pin.editor.text_session {
+                let _ = ts.ime.on_disable();
+            }
+        }
+        if let Some(rec) = &mut self.active_recording {
+            let _ = rec.hud.editor.font_picker.search.on_disable();
+            if let Some(ts) = &mut rec.hud.editor.text_session {
                 let _ = ts.ime.on_disable();
             }
         }
@@ -370,6 +438,22 @@ impl DaemonState {
         }
         let mut need_tray_sync = false;
         if let Some(rec) = &mut self.active_recording {
+            if rec.hud.annotating {
+                if let Some(ts) = &mut rec.hud.editor.text_session {
+                    let vis = ts.caret_visible_now();
+                    if vis != ts.last_caret_visible {
+                        ts.last_caret_visible = vis;
+                        rec.hud.needs_redraw = true;
+                    }
+                }
+                if rec.hud.editor.font_picker.open {
+                    let vis = rec.hud.editor.font_picker.caret_visible_now();
+                    if vis != rec.hud.editor.font_picker.last_caret_visible {
+                        rec.hud.editor.font_picker.last_caret_visible = vis;
+                        rec.hud.needs_redraw = true;
+                    }
+                }
+            }
             let status = rec.recorder.status();
             rec.hud
                 .update_status(status.elapsed, status.paused, rec.finalizing);
@@ -426,6 +510,14 @@ impl DaemonState {
                     }
                 }
             }
+            ActiveTextTarget::RecordHudFontSearch | ActiveTextTarget::RecordHud => {
+                if let Some(rec) = &mut self.active_recording {
+                    rec.hud.needs_redraw = true;
+                    if rec.hud.configured && !rec.hud.frame_pending {
+                        rec.hud.draw(&self.keymap, &mut self.text_engine, &self.qh);
+                    }
+                }
+            }
         }
     }
 }
@@ -477,6 +569,11 @@ impl Dispatch<ZwpTextInputV3, ()> for DaemonState {
                             ActiveTextTarget::Pin(pin_id) => {
                                 if let Some(pin) = state.pins.iter_mut().find(|p| p.id == pin_id) {
                                     pin.mark_dirty();
+                                }
+                            }
+                            ActiveTextTarget::RecordHudFontSearch | ActiveTextTarget::RecordHud => {
+                                if let Some(rec) = &mut state.active_recording {
+                                    rec.hud.needs_redraw = true;
                                 }
                             }
                         }
@@ -541,6 +638,21 @@ impl Dispatch<ZwpTextInputV3, ()> for DaemonState {
                         ActiveTextTarget::Pin(pin_id) => {
                             if let Some(pin) = state.pins.iter_mut().find(|p| p.id == pin_id)
                                 && let Some(ts) = &mut pin.editor.text_session
+                            {
+                                ts.reset_caret_blink();
+                            }
+                        }
+                        ActiveTextTarget::RecordHudFontSearch => {
+                            if let Some(rec) = &mut state.active_recording {
+                                rec.hud.editor.font_picker.reset_caret_blink();
+                                if outcome.text_changed {
+                                    rec.hud.editor.rebuild_font_entries(&state.text_engine);
+                                }
+                            }
+                        }
+                        ActiveTextTarget::RecordHud => {
+                            if let Some(rec) = &mut state.active_recording
+                                && let Some(ts) = &mut rec.hud.editor.text_session
                             {
                                 ts.reset_caret_blink();
                             }

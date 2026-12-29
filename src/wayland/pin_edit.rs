@@ -151,7 +151,10 @@ impl DaemonState {
                 ToolbarAction::Done | ToolbarAction::Cancel => {
                     self.exit_pin_annotate(pin_id);
                 }
-                ToolbarAction::Pin | ToolbarAction::LiveToggle | ToolbarAction::Record => {}
+                ToolbarAction::Pin
+                | ToolbarAction::LiveToggle
+                | ToolbarAction::Record
+                | ToolbarAction::ClearAll => {}
             },
             other => {
                 let mut outcome = Default::default();

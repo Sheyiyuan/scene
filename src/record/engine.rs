@@ -41,6 +41,9 @@ struct RecorderShared {
     audio: AudioMode,
     output_path: PathBuf,
     encoder: String,
+    region: RecordRegion,
+    pixel_format: PixelFormat,
+    latest_frame: Mutex<Arc<Frame>>,
     wake_mu: Mutex<u64>,
     wake_cv: Condvar,
 }
@@ -194,6 +197,9 @@ impl RecorderHandle {
             audio: resolved_audio.mode,
             output_path: output_path.clone(),
             encoder: encoder.clone(),
+            region,
+            pixel_format,
+            latest_frame: Mutex::new(Arc::clone(&first.frame)),
             wake_mu: Mutex::new(0),
             wake_cv: Condvar::new(),
         });
@@ -238,6 +244,21 @@ impl RecorderHandle {
     /// Return a lock-free snapshot of the current recording status.
     pub fn status(&self) -> RecordStatus {
         self.shared.status()
+    }
+
+    /// Capture the latest received video frame cropped to the recording region as straight RGBA8.
+    ///
+    /// Acquires the latest-frame mutex only long enough to clone an [`Arc<Frame>`] so the
+    /// background encoding loop is never stalled by cropping or pixel conversion.
+    pub fn snapshot_rgba(&self) -> Option<crate::image_io::RgbaImage> {
+        let frame = Arc::clone(
+            &self
+                .shared
+                .latest_frame
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        crop_frame_to_rgba(&frame, self.shared.region, self.shared.pixel_format)
     }
 
     /// Return `true` while recording is paused.
@@ -393,6 +414,10 @@ fn run_recorder_loop(
                 && region.x + region.width <= sf.frame.width()
                 && region.y + region.height <= sf.frame.height()
             {
+                *shared
+                    .latest_frame
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Arc::clone(&sf.frame);
                 *latest = sf.frame;
                 *dirty_flag = true;
             }
@@ -566,4 +591,36 @@ fn run_recorder_loop(
         size_bytes,
         format,
     })
+}
+
+/// Crop `region` out of `frame` and convert from `pixel_format` to straight RGBA8.
+pub(crate) fn crop_frame_to_rgba(
+    frame: &Frame,
+    region: RecordRegion,
+    pixel_format: PixelFormat,
+) -> Option<crate::image_io::RgbaImage> {
+    let mut buf = Vec::with_capacity(region.frame_byte_len());
+    if !crop_frame_into(frame, region, &mut buf) {
+        return None;
+    }
+    match pixel_format {
+        PixelFormat::Rgba => {}
+        PixelFormat::Rgbx => {
+            for px in buf.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+        PixelFormat::Bgra => {
+            for px in buf.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+        }
+        PixelFormat::Bgrx => {
+            for px in buf.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+        }
+    }
+    crate::image_io::RgbaImage::new(region.width, region.height, buf).ok()
 }

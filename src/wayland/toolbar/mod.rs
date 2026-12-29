@@ -41,6 +41,8 @@ pub enum ToolbarMode {
     Standalone,
     /// Pin in-place annotation: `[保存]`, `[复制 ✓]`, `[完成]`.
     Pin,
+    /// Recording HUD live screen annotation: `[清空]`, `[完成 ✓]`.
+    Record,
 }
 
 /// Action button inside the right-hand cluster of the main capsule.
@@ -52,6 +54,7 @@ pub enum ToolbarAction {
     Save,
     Copy,
     Cancel,
+    ClearAll,
     Done,
 }
 
@@ -304,7 +307,9 @@ const BTN_PIN_W: f32 = 58.0;
 const BTN_SAVE_W: f32 = 58.0;
 const BTN_COPY_W: f32 = 64.0;
 const BTN_CANCEL_W: f32 = 28.0;
+const BTN_CLEAR_W: f32 = 28.0;
 const BTN_DONE_W: f32 = 58.0;
+const BTN_RECORD_DONE_W: f32 = 64.0;
 
 const ATTR_GAP_Y: f32 = 8.0;
 const ATTR_PAD_X: f32 = 10.0;
@@ -340,6 +345,30 @@ pub const TOOLBAR_TOOLS: [(AnnotationTool, IconKind); 11] = [
     (AnnotationTool::Text, IconKind::Text),
 ];
 
+/// Ordered list of the 9 live-video-compatible vector tools shown in [`ToolbarMode::Record`].
+///
+/// Omits [`AnnotationTool::Mosaic`] and [`AnnotationTool::Loupe`], which require static base
+/// pixel sampling.
+pub const RECORD_TOOLBAR_TOOLS: [(AnnotationTool, IconKind); 9] = [
+    (AnnotationTool::Select, IconKind::Select),
+    (AnnotationTool::Rect, IconKind::Rect),
+    (AnnotationTool::Ellipse, IconKind::Ellipse),
+    (AnnotationTool::Line, IconKind::Line),
+    (AnnotationTool::Arrow, IconKind::Arrow),
+    (AnnotationTool::Freehand, IconKind::Pen),
+    (AnnotationTool::Highlighter, IconKind::Highlighter),
+    (AnnotationTool::StepBadge, IconKind::StepBadge),
+    (AnnotationTool::Text, IconKind::Text),
+];
+
+/// Return the ordered tool slice displayed in the main capsule for `mode`.
+pub const fn toolbar_tools_for_mode(mode: ToolbarMode) -> &'static [(AnnotationTool, IconKind)] {
+    match mode {
+        ToolbarMode::Record => &RECORD_TOOLBAR_TOOLS,
+        ToolbarMode::Overlay | ToolbarMode::Standalone | ToolbarMode::Pin => &TOOLBAR_TOOLS,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct HitItem {
     hit: ToolbarHit,
@@ -364,6 +393,7 @@ pub struct ToolbarLayout {
     pub picker_rect: Option<(f32, f32, f32, f32)>,
     pub font_picker_rect: Option<(f32, f32, f32, f32)>,
     pub record_popover_rect: Option<(f32, f32, f32, f32)>,
+    mode: ToolbarMode,
     live_mode: bool,
     record_audio_supported: bool,
     main_seps: [f32; 2],

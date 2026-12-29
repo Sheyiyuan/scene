@@ -3,15 +3,16 @@
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::{
-    annotate::{AnnotationTool, LOUPE_ZOOM_MAX, LOUPE_ZOOM_MIN},
+    annotate::{AnnotationTool, LOUPE_ZOOM_MAX, LOUPE_ZOOM_MIN, LoupeShape},
     text::TextEngine,
     theme::{self, ACCENT_LIME, TEXT_PRIMARY, TEXT_SECONDARY},
 };
 
 use super::{
-    ATTR_PAD_X, COLOR_SLOT_GAP, COLOR_SLOT_SIZE, FONT_BTN_W, LINK_BTN_SIZE, LOUPE_BADGE_W,
-    LOUPE_SHAPE_W, PICKER_BTN_SIZE, SEP_W, SLIDER_TRACK_COMPACT, SLIDER_TRACK_LOUPE,
-    SLIDER_TRACK_STD, SLIDER_TRACK_WIDE, SLIDER_VAL_W, SliderKind, ToolbarState,
+    ATTR_H, ATTR_PAD_X, COLOR_SLOT_GAP, COLOR_SLOT_SIZE, ColorChannel, FONT_BTN_W, HitItem,
+    LINK_BTN_SIZE, LOUPE_BADGE_W, LOUPE_SHAPE_W, PICKER_BTN_SIZE, PILL_H, SEP_W, SLIDER_HIT_H,
+    SLIDER_TRACK_COMPACT, SLIDER_TRACK_LOUPE, SLIDER_TRACK_STD, SLIDER_TRACK_WIDE, SLIDER_VAL_W,
+    SliderKind, ToolbarHit, ToolbarMode, ToolbarState,
 };
 
 /// Magnetic snap nodes for each slider type.
@@ -142,8 +143,8 @@ pub(super) struct SliderBlueprint {
 }
 
 impl AttrBlueprint {
-    pub(super) fn for_state(state: &ToolbarState) -> Self {
-        match state.effective_tool() {
+    pub(super) fn for_state(state: &ToolbarState, allow_eyedropper: bool) -> Self {
+        let mut bp = match state.effective_tool() {
             Some(AnnotationTool::Rect | AnnotationTool::Ellipse) => Self {
                 has_stroke_slot: true,
                 has_fill_slot: true,
@@ -313,7 +314,11 @@ impl AttrBlueprint {
                 has_loupe_badge_toggle: false,
                 sliders: Vec::new(),
             },
+        };
+        if !allow_eyedropper {
+            bp.has_picker_btn = false;
         }
+        bp
     }
 
     pub(super) fn color_cluster_width(&self) -> f32 {
@@ -510,4 +515,184 @@ pub(super) fn draw_snap_slider(
         TEXT_PRIMARY,
         scale,
     );
+}
+
+pub(super) struct AttrCapsuleLayout {
+    pub rect: Option<(f32, f32, f32, f32)>,
+    pub seps: Vec<f32>,
+    pub sliders: Vec<SnapSlider>,
+}
+
+pub(super) fn build_attr_capsule(
+    attr_origin: Option<(f32, f32)>,
+    mode: ToolbarMode,
+    state: &ToolbarState,
+    items: &mut Vec<HitItem>,
+) -> AttrCapsuleLayout {
+    let Some((ax, ay)) = attr_origin else {
+        return AttrCapsuleLayout {
+            rect: None,
+            seps: Vec::new(),
+            sliders: Vec::new(),
+        };
+    };
+
+    let bp = AttrBlueprint::for_state(state, mode != ToolbarMode::Record);
+    let aw = bp.width();
+    let ah = ATTR_H;
+    let mut attr_seps = Vec::new();
+    let mut sliders = Vec::new();
+
+    let mut acx = ax + ATTR_PAD_X;
+    let mut need_sep = false;
+
+    if bp.has_stroke_slot {
+        items.push(HitItem {
+            hit: ToolbarHit::ColorSlot(ColorChannel::Stroke),
+            x: acx,
+            y: ay + (ah - COLOR_SLOT_SIZE) * 0.5,
+            w: COLOR_SLOT_SIZE,
+            h: COLOR_SLOT_SIZE,
+        });
+        acx += COLOR_SLOT_SIZE;
+        need_sep = true;
+    }
+    if bp.has_fill_slot {
+        if need_sep {
+            acx += COLOR_SLOT_GAP;
+            items.push(HitItem {
+                hit: ToolbarHit::LinkFillColor,
+                x: acx,
+                y: ay + (ah - LINK_BTN_SIZE) * 0.5,
+                w: LINK_BTN_SIZE,
+                h: LINK_BTN_SIZE,
+            });
+            acx += LINK_BTN_SIZE + COLOR_SLOT_GAP;
+        }
+        items.push(HitItem {
+            hit: ToolbarHit::ColorSlot(ColorChannel::Fill),
+            x: acx,
+            y: ay + (ah - COLOR_SLOT_SIZE) * 0.5,
+            w: COLOR_SLOT_SIZE,
+            h: COLOR_SLOT_SIZE,
+        });
+        acx += COLOR_SLOT_SIZE;
+        need_sep = true;
+    }
+    if bp.has_picker_btn {
+        if need_sep {
+            acx += COLOR_SLOT_GAP;
+        }
+        items.push(HitItem {
+            hit: ToolbarHit::Eyedropper,
+            x: acx,
+            y: ay + (ah - PICKER_BTN_SIZE) * 0.5,
+            w: PICKER_BTN_SIZE,
+            h: PICKER_BTN_SIZE,
+        });
+        acx += PICKER_BTN_SIZE;
+        need_sep = true;
+    }
+
+    if bp.has_font_picker {
+        if need_sep {
+            attr_seps.push(acx + SEP_W * 0.5);
+            acx += SEP_W;
+        }
+        items.push(HitItem {
+            hit: ToolbarHit::FontButton,
+            x: acx,
+            y: ay + (ah - PILL_H) * 0.5,
+            w: FONT_BTN_W,
+            h: PILL_H,
+        });
+        acx += FONT_BTN_W;
+        need_sep = true;
+    }
+
+    if bp.has_loupe_shapes {
+        if need_sep {
+            attr_seps.push(acx + SEP_W * 0.5);
+            acx += SEP_W;
+        }
+        let py = ay + (ah - PILL_H) * 0.5;
+        for (i, shape) in [LoupeShape::Ellipse, LoupeShape::RoundedRect]
+            .into_iter()
+            .enumerate()
+        {
+            items.push(HitItem {
+                hit: ToolbarHit::LoupeShape(shape),
+                x: acx,
+                y: py,
+                w: LOUPE_SHAPE_W,
+                h: PILL_H,
+            });
+            acx += LOUPE_SHAPE_W;
+            if i == 0 {
+                acx += 4.0;
+            }
+        }
+        need_sep = true;
+    }
+
+    for sl in &bp.sliders {
+        if need_sep {
+            attr_seps.push(acx + SEP_W * 0.5);
+            acx += SEP_W;
+        }
+        let label_x = acx;
+        let track_x = label_x + sl.label_w + 6.0;
+        let val_x = track_x + sl.track_w + 6.0;
+        let hit_x = track_x - 6.0;
+        let hit_w = sl.track_w + 12.0;
+        let hit_y = ay + (ah - SLIDER_HIT_H) * 0.5;
+        let slider = SnapSlider {
+            kind: sl.kind,
+            min: sl.min,
+            max: sl.max,
+            snaps: sl.snaps,
+            label: sl.label,
+            label_x,
+            label_w: sl.label_w,
+            track_x,
+            track_w: sl.track_w,
+            center_y: ay + ah * 0.5,
+            val_x,
+            val_w: SLIDER_VAL_W,
+            hit_x,
+            hit_y,
+            hit_w,
+            hit_h: SLIDER_HIT_H,
+        };
+        items.push(HitItem {
+            hit: ToolbarHit::Slider(sl.kind),
+            x: hit_x,
+            y: hit_y,
+            w: hit_w,
+            h: SLIDER_HIT_H,
+        });
+        sliders.push(slider);
+        acx = val_x + SLIDER_VAL_W;
+        need_sep = true;
+    }
+
+    if bp.has_loupe_badge_toggle {
+        if need_sep {
+            attr_seps.push(acx + SEP_W * 0.5);
+            acx += SEP_W;
+        }
+        items.push(HitItem {
+            hit: ToolbarHit::LoupeBadgeToggle,
+            x: acx,
+            y: ay + (ah - PILL_H) * 0.5,
+            w: LOUPE_BADGE_W,
+            h: PILL_H,
+        });
+    }
+
+    AttrCapsuleLayout {
+        rect: Some((ax, ay, aw, ah)),
+        seps: attr_seps,
+        sliders,
+    }
 }

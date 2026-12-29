@@ -79,7 +79,12 @@ impl DaemonState {
             && rec.hud.needs_redraw
             && !rec.hud.frame_pending
         {
-            rec.hud.draw(&mut self.text_engine, &self.qh);
+            rec.hud.draw(&self.keymap, &mut self.text_engine, &self.qh);
+            if active_text == Some(ActiveTextTarget::RecordHud)
+                || active_text == Some(ActiveTextTarget::RecordHudFontSearch)
+            {
+                drew_active_text = true;
+            }
         }
 
         if drew_active_text {
@@ -202,7 +207,7 @@ impl CompositorHandler for DaemonState {
         {
             rec.hud.frame_pending = false;
             if rec.hud.configured && rec.hud.needs_redraw {
-                rec.hud.draw(&mut self.text_engine, &self.qh);
+                rec.hud.draw(&self.keymap, &mut self.text_engine, &self.qh);
             }
         }
     }
@@ -353,7 +358,7 @@ impl LayerShellHandler for DaemonState {
                 rec.hud.apply_input_region(&self.compositor_state);
             }
             if !rec.hud.frame_pending {
-                rec.hud.draw(&mut self.text_engine, &self.qh);
+                rec.hud.draw(&self.keymap, &mut self.text_engine, &self.qh);
             }
             return;
         }

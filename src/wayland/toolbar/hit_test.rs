@@ -216,14 +216,18 @@ pub fn tooltip_for_hit(
             )),
             ToolbarAction::Save => {
                 let action = match mode {
-                    ToolbarMode::Overlay | ToolbarMode::Standalone => Action::OverlaySave,
+                    ToolbarMode::Overlay | ToolbarMode::Standalone | ToolbarMode::Record => {
+                        Action::OverlaySave
+                    }
                     ToolbarMode::Pin => Action::PinSave,
                 };
                 Some(("保存".to_owned(), keymap.display_shortcut(action)))
             }
             ToolbarAction::Copy => {
                 let action = match mode {
-                    ToolbarMode::Overlay | ToolbarMode::Standalone => Action::OverlayCopy,
+                    ToolbarMode::Overlay | ToolbarMode::Standalone | ToolbarMode::Record => {
+                        Action::OverlayCopy
+                    }
                     ToolbarMode::Pin => Action::PinCopy,
                 };
                 Some(("复制".to_owned(), keymap.display_shortcut(action)))
@@ -232,10 +236,14 @@ pub fn tooltip_for_hit(
                 "取消".to_owned(),
                 keymap.display_shortcut(Action::OverlayCancel),
             )),
-            ToolbarAction::Done => Some((
-                "完成".to_owned(),
-                keymap.display_shortcut(Action::PinAnnotateToggle),
-            )),
+            ToolbarAction::ClearAll => Some(("清空批注".to_owned(), None)),
+            ToolbarAction::Done => match mode {
+                ToolbarMode::Record => Some(("退出批注".to_owned(), Some("Esc".to_owned()))),
+                ToolbarMode::Overlay | ToolbarMode::Standalone | ToolbarMode::Pin => Some((
+                    "完成".to_owned(),
+                    keymap.display_shortcut(Action::PinAnnotateToggle),
+                )),
+            },
         },
         ToolbarHit::ColorSlot(ColorChannel::Stroke) => Some(("描边".to_owned(), None)),
         ToolbarHit::ColorSlot(ColorChannel::Fill) => Some(("填充".to_owned(), None)),

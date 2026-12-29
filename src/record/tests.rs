@@ -465,3 +465,65 @@ fn synthetic_end_to_end_mp4_and_gif_encoding_with_real_ffmpeg() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn crop_frame_to_rgba_converts_all_pixel_formats_and_crops_accurately() {
+    use super::engine::crop_frame_to_rgba;
+
+    let width = 8u32;
+    let height = 6u32;
+    let region = RecordRegion {
+        x: 2,
+        y: 1,
+        width: 4,
+        height: 3,
+    };
+
+    let cases = [
+        (
+            PixelFormat::Bgrx,
+            [30u8, 120, 210, 0],
+            [210u8, 120, 30, 255],
+        ),
+        (PixelFormat::Bgra, [30, 120, 210, 180], [210, 120, 30, 180]),
+        (PixelFormat::Rgbx, [210, 120, 30, 0], [210, 120, 30, 255]),
+        (PixelFormat::Rgba, [210, 120, 30, 180], [210, 120, 30, 180]),
+    ];
+
+    for (fmt, raw_px, expected_rgba) in cases {
+        let mut raw = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            for x in 0..width {
+                let idx = ((y * width + x) * 4) as usize;
+                let inside = x >= region.x
+                    && x < region.x + region.width
+                    && y >= region.y
+                    && y < region.y + region.height;
+                let px = if inside { raw_px } else { [1, 2, 3, 4] };
+                raw[idx..idx + 4].copy_from_slice(&px);
+            }
+        }
+        let frame = Frame::copy(width, height, fmt, (width * 4) as i32, &raw).unwrap();
+        let img = crop_frame_to_rgba(&frame, region, fmt).expect("snapshot crop should succeed");
+        assert_eq!(img.width, region.width);
+        assert_eq!(img.height, region.height);
+        for y in 0..region.height {
+            for x in 0..region.width {
+                assert_eq!(
+                    img.pixel_at(x, y),
+                    Some(expected_rgba),
+                    "pixel mismatch for {fmt:?} at ({x}, {y})"
+                );
+            }
+        }
+
+        // Out-of-bounds crop must fail cleanly without panicking.
+        let oob = RecordRegion {
+            x: 6,
+            y: 4,
+            width: 4,
+            height: 4,
+        };
+        assert!(crop_frame_to_rgba(&frame, oob, fmt).is_none());
+    }
+}

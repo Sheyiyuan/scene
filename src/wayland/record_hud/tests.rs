@@ -1,16 +1,18 @@
 use std::time::{Duration, Instant};
 
-use tiny_skia::Pixmap;
+use tiny_skia::{Color, Pixmap};
 
 use crate::{
+    annotate::{AnnotationKind, AnnotationStyle, AnnotationTool, COLOR_LIME, COLOR_RED},
     geometry::{RectI, physical_size},
     record::RecordFormat,
     text::TextEngine,
-    wayland::overlay::ToolbarDragController,
+    wayland::{editor::CanvasEditor, overlay::ToolbarDragController},
 };
 
 use super::{
-    BORDER_THICKNESS, RecordHudHit, RecordHudLayout, compute_outer_border_strips,
+    BORDER_THICKNESS, RecordHudChromeState, RecordHudHit, RecordHudLayout,
+    compute_outer_border_strips, draw_clipped_annotations, is_record_tool_supported,
     layout::{CAPSULE_EDGE_MARGIN, CAPSULE_RECT_GAP},
     tooltip_for_hud_hit,
 };
@@ -55,12 +57,17 @@ fn outer_border_stays_strictly_outside_rect_and_zero_pixels_enter_interior() {
         let layout = RecordHudLayout::compute(rect, bw, bh, (0.0, 0.0), false);
         layout.draw(
             &mut pix,
-            RecordFormat::Mp4,
-            Duration::from_secs(75),
-            false,
-            2,
-            None,
-            false,
+            RecordHudChromeState {
+                format: RecordFormat::Mp4,
+                elapsed: Duration::from_secs(75),
+                paused: false,
+                pulse_phase: 2,
+                annotating: false,
+                has_annotations: false,
+                snapshot_flash: false,
+                hovered: None,
+                dragging: false,
+            },
             bw as f32,
             bh as f32,
             &mut text,
@@ -180,10 +187,12 @@ fn capsule_drag_clamping_double_click_reset_hit_test_and_tooltips() {
     assert!(drag.on_grip_press_at((582.0, 541.0), t1 + Duration::from_millis(150)));
     assert_eq!(drag.offset, (0.0, 0.0));
 
-    // Normal mode hit-tests all 4 controls; finalizing disables Pause/Stop/Cancel while keeping DragHandle.
+    // Normal mode hit-tests all 6 controls; finalizing disables action buttons while keeping DragHandle.
     let normal = RecordHudLayout::compute(rect, bw, bh, (0.0, 0.0), false);
     for hit in [
         RecordHudHit::DragHandle,
+        RecordHudHit::AnnotateToggle,
+        RecordHudHit::Snapshot,
         RecordHudHit::PauseToggle,
         RecordHudHit::Stop,
         RecordHudHit::Cancel,
@@ -194,15 +203,213 @@ fn capsule_drag_clamping_double_click_reset_hit_test_and_tooltips() {
             Some(hit)
         );
         for paused in [false, true] {
-            let tip = tooltip_for_hud_hit(hit, paused);
-            assert!(!tip.is_empty());
-            assert!(!tip.contains('(') && !tip.contains(')') && !tip.contains('（'));
+            for annotating in [false, true] {
+                let tip = tooltip_for_hud_hit(hit, paused, annotating);
+                assert!(!tip.is_empty());
+                assert!(!tip.contains('(') && !tip.contains(')') && !tip.contains('（'));
+            }
         }
     }
+    assert_eq!(
+        tooltip_for_hud_hit(RecordHudHit::AnnotateToggle, false, false),
+        "实时批注"
+    );
+    assert_eq!(
+        tooltip_for_hud_hit(RecordHudHit::AnnotateToggle, false, true),
+        "退出批注"
+    );
+    assert_eq!(
+        tooltip_for_hud_hit(RecordHudHit::Snapshot, false, false),
+        "录制截图"
+    );
 
     let finalizing = RecordHudLayout::compute(rect, bw, bh, (0.0, 0.0), true);
     assert!(finalizing.item_rect(RecordHudHit::DragHandle).is_some());
+    assert!(finalizing.item_rect(RecordHudHit::AnnotateToggle).is_none());
+    assert!(finalizing.item_rect(RecordHudHit::Snapshot).is_none());
     assert!(finalizing.item_rect(RecordHudHit::PauseToggle).is_none());
     assert!(finalizing.item_rect(RecordHudHit::Stop).is_none());
     assert!(finalizing.item_rect(RecordHudHit::Cancel).is_none());
+}
+
+#[test]
+fn clipped_annotations_never_bleed_outside_record_rect_and_toggle_selection_handles() {
+    let rect = RectI::new(80, 60, 160, 100);
+    let bw = 360u32;
+    let bh = 260u32;
+
+    let mut editor = CanvasEditor::new(false, Some(AnnotationTool::Rect));
+    let mut style = AnnotationStyle::default().with_stroke_width(12.0);
+    style.color = COLOR_RED;
+    style.set_fill_rgb(COLOR_RED[0], COLOR_RED[1], COLOR_RED[2]);
+    style.set_fill_alpha(255);
+    // Intentionally extend far outside [0..rect.w, 0..rect.h] on all 4 sides!
+    let idx = editor.doc.add(
+        style,
+        AnnotationKind::Rect {
+            x: -40.0,
+            y: -40.0,
+            w: 240.0,
+            h: 180.0,
+        },
+    );
+    editor.selected_item = Some(idx);
+
+    let mut text = TextEngine::new();
+    let mut annot_cache: Option<Pixmap> = None;
+
+    for scale in [1.0_f32, 1.5_f32] {
+        let (pw, ph) = physical_size(bw, bh, f64::from(scale));
+        let mut pix = Pixmap::new(pw, ph).unwrap();
+        pix.fill(Color::TRANSPARENT);
+
+        draw_clipped_annotations(
+            &mut pix,
+            &mut annot_cache,
+            rect,
+            &mut editor,
+            false,
+            &mut text,
+            scale,
+        );
+
+        let ix0 = (rect.x as f32 * scale).ceil() as u32;
+        let iy0 = (rect.y as f32 * scale).ceil() as u32;
+        let ix1 = (rect.right() as f32 * scale).floor() as u32;
+        let iy1 = (rect.bottom() as f32 * scale).floor() as u32;
+
+        // Interior center must be painted opaque red.
+        let center_px = pix.pixel((ix0 + ix1) / 2, (iy0 + iy1) / 2).unwrap();
+        assert_eq!(center_px.alpha(), 255);
+        assert!(center_px.red() > 220);
+
+        // EVERY pixel strictly outside `rect` (including the 2px outer border band) must have alpha == 0!
+        for y in 0..ph {
+            for x in 0..pw {
+                let inside = x >= ix0 && x < ix1 && y >= iy0 && y < iy1;
+                if !inside {
+                    let px = pix.pixel(x, y).unwrap();
+                    assert_eq!(
+                        px.alpha(),
+                        0,
+                        "annotation bled outside record_rect at ({x}, {y}) scale={scale}: {px:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Compare pass-through (show_selection=false) vs annotation mode (show_selection=true) on a
+    // smaller centered rect: selection mode must draw lime selection chrome around the rect.
+    let mut small_editor = CanvasEditor::new(false, Some(AnnotationTool::Select));
+    let mut st = AnnotationStyle::default().with_stroke_width(2.0);
+    st.color = COLOR_RED;
+    let small_idx = small_editor.doc.add(
+        st,
+        AnnotationKind::Rect {
+            x: 40.0,
+            y: 30.0,
+            w: 60.0,
+            h: 40.0,
+        },
+    );
+    small_editor.selected_item = Some(small_idx);
+
+    let mut pass_pix = Pixmap::new(bw, bh).unwrap();
+    pass_pix.fill(Color::TRANSPARENT);
+    draw_clipped_annotations(
+        &mut pass_pix,
+        &mut annot_cache,
+        rect,
+        &mut small_editor,
+        false,
+        &mut text,
+        1.0,
+    );
+
+    let mut ann_pix = Pixmap::new(bw, bh).unwrap();
+    ann_pix.fill(Color::TRANSPARENT);
+    draw_clipped_annotations(
+        &mut ann_pix,
+        &mut annot_cache,
+        rect,
+        &mut small_editor,
+        true,
+        &mut text,
+        1.0,
+    );
+
+    let count_lime = |p: &Pixmap| -> usize {
+        p.data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| {
+                px[3] > 180
+                    && (i16::from(px[0]) - i16::from(COLOR_LIME[0])).abs() < 40
+                    && (i16::from(px[1]) - i16::from(COLOR_LIME[1])).abs() < 40
+                    && px[2] < 100
+            })
+            .count()
+    };
+    assert_eq!(
+        count_lime(&pass_pix),
+        0,
+        "pass-through render must hide selection handles"
+    );
+    assert!(
+        count_lime(&ann_pix) > 20,
+        "annotation render must show lime selection chrome when item is selected"
+    );
+}
+
+#[test]
+fn clear_all_supports_undo_and_record_tool_filter_blocks_pixel_sampling_tools() {
+    assert!(!is_record_tool_supported(AnnotationTool::Mosaic));
+    assert!(!is_record_tool_supported(AnnotationTool::Loupe));
+    for tool in [
+        AnnotationTool::Select,
+        AnnotationTool::Rect,
+        AnnotationTool::Ellipse,
+        AnnotationTool::Line,
+        AnnotationTool::Arrow,
+        AnnotationTool::Freehand,
+        AnnotationTool::Highlighter,
+        AnnotationTool::StepBadge,
+        AnnotationTool::Text,
+    ] {
+        assert!(is_record_tool_supported(tool));
+    }
+
+    let mut editor = CanvasEditor::new(false, Some(AnnotationTool::Arrow));
+    editor.doc.add(
+        AnnotationStyle::default(),
+        AnnotationKind::Arrow {
+            x0: 10.0,
+            y0: 10.0,
+            x1: 80.0,
+            y1: 50.0,
+        },
+    );
+    editor.doc.add(
+        AnnotationStyle::default(),
+        AnnotationKind::StepBadge {
+            cx: 40.0,
+            cy: 40.0,
+            number: 1,
+        },
+    );
+    assert_eq!(editor.doc.len(), 2);
+
+    assert!(editor.clear_all());
+    assert!(editor.doc.is_empty());
+    assert!(!editor.clear_all(), "clearing an empty doc returns false");
+
+    // Undo restores all cleared annotations in a single step!
+    assert!(editor.undo());
+    assert_eq!(editor.doc.len(), 2);
+
+    // Redo clears them again.
+    assert!(editor.redo());
+    assert!(editor.doc.is_empty());
 }

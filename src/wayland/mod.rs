@@ -124,8 +124,10 @@ pub struct DragSyncCallback {
 enum ActiveTextTarget {
     OverlayFontSearch(usize),
     PinFontSearch(u64),
+    RecordHudFontSearch,
     Overlay(usize),
     Pin(u64),
+    RecordHud,
 }
 
 #[derive(Debug, Clone, Copy)]

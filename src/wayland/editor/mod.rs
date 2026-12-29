@@ -481,6 +481,17 @@ impl CanvasEditor {
         self.drag = None;
         self.doc.remove(idx)
     }
+
+    /// Clear all annotations as a single undoable step and cancel any active transient state.
+    pub fn clear_all(&mut self) -> bool {
+        let _ = self.close_font_picker();
+        let _ = self.cancel_text_session();
+        self.draft = None;
+        self.drag = None;
+        self.selected_item = None;
+        self.color_picker_open = false;
+        self.doc.clear_all()
+    }
 }
 
 fn annotation_tool_for_kind(kind: &AnnotationKind) -> AnnotationTool {

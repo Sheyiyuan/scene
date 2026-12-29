@@ -4,12 +4,18 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use skypath_core::ScreenRect;
+use smithay_client_toolkit::shell::{
+    WaylandSurface,
+    wlr_layer::{KeyboardInteractivity, Layer},
+};
 use wayland_client::protocol::wl_output;
 
 use crate::{
+    annotate::AnnotationDoc,
     config::RecordConfig,
     diagnostics,
     geometry::{MonitorRect, RectI},
+    history::HistoryKind,
     protocol::{CaptureCommand, CaptureDelivery, CaptureMode, RecordCommand},
     record::{self, RecordCompletion, RecordError, RecordOptions, RecorderHandle},
     session::captures_cover_monitors,
@@ -17,6 +23,7 @@ use crate::{
 
 use super::{
     ActiveRecording, DaemonState,
+    live_mode::set_layer_if_supported,
     multi_monitor::{OutputDescriptor, monitor_topology_key, resolve_recording_stream_target},
     record_hud::RecordHud,
 };
@@ -226,6 +233,7 @@ impl DaemonState {
             target_output,
             target_scale,
             format,
+            &self.persisted_style,
             &self.compositor_state,
             &self.layer_shell,
             &self.shm,
@@ -259,6 +267,16 @@ impl DaemonState {
         &mut self,
         serial: Option<u32>,
     ) -> Result<serde_json::Value, String> {
+        if self.active_recording.is_none() {
+            return Err("no active screen recording".to_owned());
+        }
+        if self
+            .active_recording
+            .as_ref()
+            .is_some_and(|rec| rec.hud.annotating)
+        {
+            self.set_recording_annotating(false);
+        }
         let Some(rec) = &mut self.active_recording else {
             return Err("no active screen recording".to_owned());
         };
@@ -272,6 +290,118 @@ impl DaemonState {
             let _ = self.conn.flush();
         }
         Ok(json!({ "stopping": true }))
+    }
+
+    pub(super) fn snapshot_recording(&mut self, serial: Option<u32>) {
+        let Some((image, logical_dims)) = self.active_recording.as_ref().and_then(|rec| {
+            if rec.finalizing {
+                return None;
+            }
+            let dims = (rec.hud.record_rect.w, rec.hud.record_rect.h);
+            Some((rec.recorder.snapshot_rgba(), dims))
+        }) else {
+            return;
+        };
+
+        let Some(image) = image else {
+            diagnostics::report_error("录制截图失败", "无法获取当前录屏画面帧");
+            return;
+        };
+
+        self.copy_image_to_clipboard(&image, serial);
+        match self.save_image_silent(&image, None) {
+            Ok(saved_path) => {
+                let label = format!("Record snapshot {}×{}", image.width, image.height);
+                self.push_history(
+                    HistoryKind::Capture,
+                    label,
+                    image,
+                    &AnnotationDoc::new(),
+                    logical_dims,
+                );
+                if let Some(rec) = &mut self.active_recording {
+                    rec.hud.trigger_snapshot_flash();
+                }
+                notify_record_snapshot_saved(&saved_path);
+            }
+            Err(err) => {
+                diagnostics::report_error("录制截图失败", &err);
+            }
+        }
+        let _ = self.conn.flush();
+    }
+
+    pub(super) fn set_recording_annotating(&mut self, enabled: bool) {
+        let Some((currently_annotating, finalizing)) = self
+            .active_recording
+            .as_ref()
+            .map(|rec| (rec.hud.annotating, rec.finalizing))
+        else {
+            return;
+        };
+        if enabled && finalizing {
+            return;
+        }
+        if currently_annotating == enabled {
+            return;
+        }
+
+        if enabled {
+            let style = self.persisted_style.style.clone();
+            let recents = self.persisted_style.recent_fonts.clone();
+            if let Some(rec) = &mut self.active_recording {
+                rec.hud.enter_annotate(style, recents);
+                rec.hud
+                    .layer
+                    .set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+            }
+            self.sync_recording_hud_layer();
+            if let Some(rec) = &self.active_recording {
+                rec.hud.apply_input_region(&self.compositor_state);
+            }
+        } else {
+            let had_ime = self
+                .active_recording
+                .as_mut()
+                .is_some_and(|rec| rec.hud.exit_annotate());
+            if had_ime {
+                self.disable_ime();
+            }
+            if let Some(rec) = &self.active_recording {
+                rec.hud
+                    .layer
+                    .set_keyboard_interactivity(KeyboardInteractivity::None);
+            }
+            self.sync_recording_hud_layer();
+            if let Some(rec) = &self.active_recording {
+                rec.hud.apply_input_region(&self.compositor_state);
+            }
+        }
+
+        self.refresh_cursor_at_last_pointer();
+        let _ = self.conn.flush();
+    }
+
+    /// Keep the recording HUD on `Layer::Overlay` normally so it stays above fullscreen apps,
+    /// dropping to `Layer::Top` only while text editing or font searching so Fcitx5 candidate
+    /// windows float cleanly above the HUD.
+    pub(super) fn sync_recording_hud_layer(&mut self) {
+        let Some(rec) = &mut self.active_recording else {
+            return;
+        };
+        let needs_top_for_ime = rec.hud.annotating
+            && !rec.finalizing
+            && (rec.hud.editor.is_text_editing() || rec.hud.editor.is_font_picker_open());
+        let target_layer = if needs_top_for_ime {
+            Layer::Top
+        } else {
+            Layer::Overlay
+        };
+        if rec.hud.current_layer != target_layer {
+            set_layer_if_supported(&rec.hud.layer, target_layer);
+            rec.hud.current_layer = target_layer;
+            rec.hud.layer.commit();
+        }
     }
 
     pub(super) fn toggle_pause_recording(&mut self) -> Result<serde_json::Value, String> {
@@ -290,6 +420,13 @@ impl DaemonState {
     }
 
     pub(super) fn cancel_recording(&mut self) -> Result<serde_json::Value, String> {
+        let had_ime = self.active_recording.as_ref().is_some_and(|rec| {
+            rec.hud.annotating
+                && (rec.hud.editor.is_text_editing() || rec.hud.editor.is_font_picker_open())
+        });
+        if had_ime {
+            self.disable_ime();
+        }
         let Some(mut rec) = self.active_recording.take() else {
             return Err("no active screen recording".to_owned());
         };
@@ -320,11 +457,19 @@ impl DaemonState {
             .active_recording
             .as_ref()
             .is_some_and(|rec| rec.session_id == session_id)
-            && let Some(mut rec) = self.active_recording.take()
         {
-            rec.hud.destroy();
-            let _ = self.conn.flush();
-            self.sync_tray();
+            let had_ime = self.active_recording.as_ref().is_some_and(|rec| {
+                rec.hud.annotating
+                    && (rec.hud.editor.is_text_editing() || rec.hud.editor.is_font_picker_open())
+            });
+            if had_ime {
+                self.disable_ime();
+            }
+            if let Some(mut rec) = self.active_recording.take() {
+                rec.hud.destroy();
+                let _ = self.conn.flush();
+                self.sync_tray();
+            }
         }
 
         match result {
@@ -356,4 +501,13 @@ fn notify_recording_saved(path: &Path) {
         .unwrap_or("recording");
     let body = format!("{filename}（已复制到剪贴板）");
     diagnostics::notify_desktop("录屏已保存", &body, "video-x-generic");
+}
+
+fn notify_record_snapshot_saved(path: &Path) {
+    let filename = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("snapshot.png");
+    let body = format!("{filename}（已复制到剪贴板）");
+    diagnostics::notify_desktop("录制截图已保存", &body, "camera-photo");
 }

@@ -10,8 +10,8 @@ use crate::{
 };
 
 use super::{
-    ColorChannel, HitItem, TOOLBAR_TOOLS, ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarState,
-    attributes, color_picker, font_picker, record_popover,
+    ColorChannel, HitItem, TOOLBAR_TOOLS, ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode,
+    ToolbarState, attributes, color_picker, font_picker, record_popover,
 };
 use crate::wayland::record_hud::RECORD_CORAL;
 
@@ -53,7 +53,7 @@ impl ToolbarLayout {
 
         for item in &self.items {
             let is_hovered = hovered == Some(item.hit);
-            draw_capsule_item(pixmap, *item, state, is_hovered, text, scale);
+            draw_capsule_item(pixmap, *item, self.mode, state, is_hovered, text, scale);
         }
 
         // Draw magnetic snap sliders inside the attribute capsule.
@@ -108,6 +108,7 @@ impl ToolbarLayout {
 fn draw_capsule_item(
     pixmap: &mut Pixmap,
     item: HitItem,
+    mode: ToolbarMode,
     state: &ToolbarState,
     is_hovered: bool,
     text: &mut TextEngine,
@@ -119,7 +120,7 @@ fn draw_capsule_item(
         | ToolbarHit::Undo
         | ToolbarHit::Redo
         | ToolbarHit::Action(_) => {
-            draw_main_item(pixmap, item, state, is_hovered, text, scale);
+            draw_main_item(pixmap, item, mode, state, is_hovered, text, scale);
         }
         ToolbarHit::ColorSlot(_)
         | ToolbarHit::LinkFillColor
@@ -147,9 +148,11 @@ fn draw_capsule_item(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_main_item(
     pixmap: &mut Pixmap,
     item: HitItem,
+    mode: ToolbarMode,
     state: &ToolbarState,
     is_hovered: bool,
     text: &mut TextEngine,
@@ -259,7 +262,7 @@ fn draw_main_item(
             draw_record_action_button(pixmap, item, state, is_hovered, scale);
         }
         ToolbarHit::Action(act) => {
-            draw_standard_action_button(pixmap, item, act, state, is_hovered, text, scale);
+            draw_standard_action_button(pixmap, item, act, mode, state, is_hovered, text, scale);
         }
         _ => {}
     }
@@ -328,17 +331,20 @@ fn draw_record_action_button(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_standard_action_button(
     pixmap: &mut Pixmap,
     item: HitItem,
     act: ToolbarAction,
+    mode: ToolbarMode,
     state: &ToolbarState,
     is_hovered: bool,
     text: &mut TextEngine,
     scale: f32,
 ) {
-    let primary =
-        act == ToolbarAction::Copy || (act == ToolbarAction::LiveToggle && state.live_mode);
+    let primary = act == ToolbarAction::Copy
+        || (act == ToolbarAction::LiveToggle && state.live_mode)
+        || (act == ToolbarAction::Done && mode == ToolbarMode::Record);
     let danger = act == ToolbarAction::Cancel;
     theme::draw_pill_button(
         pixmap, item.x, item.y, item.w, item.h, is_hovered, primary, danger, scale,
@@ -446,19 +452,54 @@ fn draw_standard_action_button(
                 scale,
             );
         }
-        ToolbarAction::Done => {
-            text.draw_label_centered(
+        ToolbarAction::ClearAll => {
+            theme::draw_icon(
                 pixmap,
-                "完成",
-                item.x,
-                item.y,
-                item.w,
-                item.h,
-                11.5,
-                false,
+                IconKind::ResetZoom,
+                item.x + item.w * 0.5,
+                item.y + item.h * 0.5,
+                13.0,
                 TEXT_PRIMARY,
                 scale,
             );
+        }
+        ToolbarAction::Done => {
+            if mode == ToolbarMode::Record {
+                theme::draw_icon(
+                    pixmap,
+                    IconKind::CopyCheck,
+                    item.x + 15.0,
+                    item.y + item.h * 0.5,
+                    13.0,
+                    ON_ACCENT,
+                    scale,
+                );
+                text.draw_label_centered(
+                    pixmap,
+                    "完成",
+                    item.x + 22.0,
+                    item.y,
+                    item.w - 25.0,
+                    item.h,
+                    11.5,
+                    false,
+                    ON_ACCENT,
+                    scale,
+                );
+            } else {
+                text.draw_label_centered(
+                    pixmap,
+                    "完成",
+                    item.x,
+                    item.y,
+                    item.w,
+                    item.h,
+                    11.5,
+                    false,
+                    TEXT_PRIMARY,
+                    scale,
+                );
+            }
         }
     }
 }
