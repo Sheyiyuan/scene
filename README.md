@@ -1,195 +1,227 @@
-# Scene
+<div align="center">
+  <p>
+    <img src="assets/scene.svg" width="84" alt="Scene Logo">
+  </p>
+  <h1>Scene</h1>
+  <p>
+    <strong>面向 Wayland 的原生截图、滚动长截图、区域录屏、贴图与离线识字工作台</strong>
+  </p>
+  <p>
+    基于 Rust 与自绘 Wayland 栈构建，零 GTK / Qt / OpenCV 运行时依赖，为 KDE Plasma 6 与主流 wlroots 合成器提供克制、跟手、1:1 高清的日常体验。
+  </p>
 
-Wayland-native screenshot, bidirectional scroll capture, screen recording, pinning, non-destructive vector annotation, and offline OCR/QR tool built on [`skypath-core`](https://github.com/Sheyiyuan/skypath-core), `smithay-client-toolkit`, `tiny-skia`, and `cosmic-text` — zero GTK/Qt runtime dependencies.
+  <p>
+    <a href="#安装与使用"><strong>安装与使用</strong></a> ·
+    <a href="#wayland-合成器与免弹窗适配"><strong>合成器适配</strong></a> ·
+    <a href="#交互手势与技巧"><strong>交互指南</strong></a> ·
+    <a href="CHANGELOG.md"><strong>更新日志</strong></a> ·
+    简体中文 / <a href="README_EN.md">English</a>
+  </p>
 
-## Features
+  <p>
+    <img src="https://img.shields.io/badge/Wayland-Native-181b22?style=flat-square" alt="Wayland Native">
+    <img src="https://img.shields.io/badge/Rust-Edition%202024-303644?style=flat-square" alt="Rust Edition 2024">
+    <a href="https://github.com/Sheyiyuan/scene/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Sheyiyuan/scene/ci.yml?branch=main&style=flat-square&label=CI" alt="CI Status"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0--or--later-4b5563?style=flat-square" alt="GPL-3.0-or-later"></a>
+  </p>
 
-- **Dual Dark/Light Flat Minimal UI & 3-mode `CaptureDeck`**:
-  - Automatic dark/light theme adaptation (`[ui] theme = "auto" | "dark" | "light"`) tracking the XDG Desktop Portal `color-scheme` setting.
-  - Constant-width `384 × 38` 3-mode `CaptureDeck` (`Photo` / `Record` / `Scroll`), Spectacle-style opposite-side `AnnotationPalette`, default vivid red annotation ink (`#ef4444`), zero layout shift, and 140ms UI transitions.
-  - Embedded official **Lucide** SVG icons, embedded **MiSans** UI font subset, draggable grip handle (double-click to reset anchor), and dynamic `wp_cursor_shape_v1` cursors.
-- **Zero-prompt static capture fast-path & multi-monitor support**:
-  - Automatic backend routing (`[capture] backend = "auto"`):
-    1. `zwlr_screencopy_manager_v1` on wlroots compositors (Hyprland, Sway, Niri, COSMIC).
-    2. `org.kde.KWin.ScreenShot2` on KDE Plasma 6 for zero-prompt native-HiDPI static screenshots when installed system-wide (`./install.sh --system`).
-    3. Automatic XDG Desktop Portal `ScreenCast` PipeWire fallback with dual-cursor lazy sessions (`restore_token` & `restore_token_cursor`), stale-token recovery, hotplug reset, and 1-to-1 `wl_output` assignment.
-  - 1:1 physical-pixel rendering via `wp_fractional_scale_v1` + `wp_viewporter`, automatic window hover-snapping (`HoverSnap`), 8-handle resize, pixel-accurate arrow-key nudging, and live **8× physical-pixel magnifier & color picker** (`C` copies HEX/RGB, `Space` toggles format).
-- **Live Mode**:
-  - Click-through live desktop viewing inside the active capture region with freeze-on-deliver, plus live recording annotations and mid-recording snapshots.
-- **Bidirectional Scroll Capture (`scene scroll`)**:
-  - Native refresh-rate capture (up to 240Hz) with an O(1) bidirectional stitching canvas, sticky header/footer deduplication, ambiguity rejection, and `CanvasWindow` relocation resync.
-- **Offline QR & Opt-in PaddleOCR (`scene qr` / `scene ocr`)**:
-  - Built-in pure-Rust `rqrr` QR code auto-detection pill on selections and floating pins (`Q` shortcut or `scene qr`).
-  - Opt-in `--features ocr` offline PP-OCRv5 ONNX engine with on-demand `curl`/`wget` model download, SHA256 verification, and interactive clickable OCR text boxes on floating pins (`O` shortcut or `scene ocr`).
-- **Non-destructive vector annotation engine & Fcitx5 CJK IME (`zwp_text_input_v3`)**:
-  - **10 vector primitives** stored in logical base-image coordinates with 64-step Undo/Redo, true painter's-order compositing for Mosaic and Loupe, strict canvas-bounds clipping, zero drift across selection resize and pin zoom, independent stroke/fill color & opacity snap-sliders with link toggle, HSV color picker, Eyedropper pixel sampler, and persisted `~/.local/state/scene/style.json`:
-    - `1` Rectangle · `2` Ellipse · `3` Line · `4` Arrow · `5` Freehand Pen · `6` Highlighter
-    - `7` Auto-incrementing Step Badge · `8` Block-averaging Mosaic
-    - `9` **Source-driven Callout Loupe Magnifier** (`Ellipse` / `RoundedRect`, `1.5×`-`4×`, optional zoom badge)
-    - `T` **Multiline Text Annotation** with native Wayland `zwp_text_input_v3` + Fcitx5 candidate tracking, `Shift+Enter` newline, `Enter` commit, double-click re-edit, and a **live-searchable system font picker**
-  - `V` Select tool to click, drag, restyle, or `Del`/`Backspace` existing annotations; `Shift` constrains squares, circles, and 45-degree lines.
-- **Always-on-top multi-pinning & in-place second-pass annotation (`Layer::Top`)**:
-  - Pinning from the overlay carries both the lossless base image and editable vector `AnnotationDoc` seamlessly onto the desktop.
-  - Press `E` (or right-click to enter in-place annotation) on any pin to open the detached draggable annotation toolbar directly on the floating pin.
-  - Zero-jitter drag via `zwp_relative_pointer_v1` batched `set_margin + commit` with multi-monitor crossing, center-anchored scroll zoom (`0.2×`-`4.0×`), `Ctrl + scroll` opacity (`0.15`-`1.0`), double-click collapse, horizontal flip (`H`), **Ghost click-through mode** (`T`), and right-click context menu.
-- **Region & screen recording (`scene record`)**:
-  - Outer-only `2px` pass-through viewfinder HUD (`Layer::Overlay`, zero dark scrim, zero keyboard steal) with a compact draggable timer/control capsule (`Pause` / `Resume` / `Stop` / `Cancel`).
-  - Pre-record setup popover right on the capture toolbar: **MP4** (auto-probes `h264_nvenc` with seamless `libx264` fallback), **2-pass palette GIF**, **WebP**, **WebM**; **15 / 24 / 30 / 60 fps** CFR pacing; optional PipeWire **system audio / microphone**; and mouse cursor toggle.
-  - Saves to `~/Videos/Scene/` by default, copies `text/uri-list` file URI to the clipboard, and sends a desktop notification.
-- **Standalone annotation (`scene annotate`), 20-entry history ring & native desktop integration**:
-  - Annotate any local PNG (`scene annotate ./shot.png`), stdin pipe (`cat shot.png | scene annotate -`), or in-memory history entry (`scene annotate --history 3`), and recover the latest capture or closed pin via `scene pin --last`, `Ctrl+Alt+F3`, or the tray menu.
-  - KDE StatusNotifierItem system tray (`ksni`), XDG `GlobalShortcuts` Portal, native `wl_data_device` resident clipboard (+ `wl-copy`/`wl-paste` fallback), and `SO_PEERCRED` Unix domain socket JSON-RPC 2.0 daemon with automatic CLI launch.
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/scene-showcase-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/scene-showcase-light.png">
+    <img src="docs/images/scene-showcase-dark.png" width="100%" alt="Scene 真实渲染界面总览：384×38 三态主控、Spectacle 式对侧批注、画家序马赛克与放大镜、自动二维码浮层胶囊">
+  </picture>
+</div>
 
-## Build & Install
+---
 
-Clone the repository and run `./install.sh`:
+## 核心特性
+
+- **截下想要的画面，尽量不再弹窗。** 静态截屏自动按 `zwlr_screencopy`（wlroots 系）→ `org.kde.KWin.ScreenShot2`（KDE Plasma 6）→ XDG Portal `ScreenCast` 路由；支持多屏 1:1 物理分辨率渲染、悬停智能吸附窗口、8 句柄拖拽、方向键 1px 微调与 0–15 秒延时重截。
+- **单行恒宽、亮暗自适应的克制界面。** 跟随系统 XDG Portal `color-scheme` 自动切换深浅双主题；`384 × 38` 三态恒宽主控条（拍照 / 录屏 / 长截图）零宽度跳变，批注工具栏采用 Spectacle 式对侧分离布局。
+- **上下双向高刷滚动长截图。** 直接贴合显示器原生刷新率采帧（最高 240Hz），支持从页面中间先上后下自由回滚拼接、自动剥离吸顶/吸底固定栏、周期纹理二义性拒识与失步自动重定位，选区内部 100% 滚轮穿透。
+- **无损矢量批注与原生中文输入法。** 内置 10 种矢量图元（矩形、椭圆、直线、箭头、画笔、荧光笔、自动序号、马赛克、引出式放大镜、多行文本），支持 64 步撤销/重做、严格画家顺序合成（马赛克与放大镜互不穿帮）、画布边界裁剪与 Fcitx5 候选框精准跟随。
+- **把参考图钉在桌面上，随时二次编辑。** 贴图完整携带无损底图与可编辑矢量层；支持零抖动跨屏拖拽、中心锚定滚轮缩放（`0.2×`–`4.0×`）、`Ctrl + 滚轮` 调透明度、双击折叠、水平翻转、幽灵点击穿透（`T`）与按 `E` 原地二次批注。
+- **所见即所得的区域与全屏录屏。** 仅在选区外侧绘制 2px 镂空穿透边框，零暗幕、不抢焦点；支持 MP4（自动探测 `h264_nvenc` / `libx264`）、双通道调色板 GIF、WebP、WebM，支持 15 / 24 / 30 / 60 fps、系统音频/麦克风，以及录屏中实时批注与一键截帧。
+- **离线扫码与按需本地 OCR。** 内置纯 Rust `rqrr` 二维码自动检测（选区命中后浮出「复制链接 / 打开链接」或「复制二维码」胶囊）；按需开启 `--features ocr` 即可启用本地 PP-OCRv5 ONNX 文字识别（`curl`/`wget` + SHA256 校验下载，不后台静默联网），贴图支持点选单个识别文字框单独复制。
+- **极轻原生栈。** 基于 [`skypath-core`](https://github.com/Sheyiyuan/skypath-core)、`smithay-client-toolkit`、`tiny-skia` 与 `cosmic-text`，默认发布版仅约 20 MB，非 libc 动态库只连 `libpipewire-0.3` 和 `libxkbcommon`。
+
+---
+
+## Wayland 合成器与免弹窗适配
+
+| 合成器 / 桌面 | 静态截屏通道 | 免弹窗条件 | 录屏 / 长截图 / Live 模式 |
+| :--- | :--- | :--- | :--- |
+| **KDE Plasma 6 (KWin)** | `org.kde.KWin.ScreenShot2` | 使用 `./install.sh --system` 将二进制与带 `X-KDE-DBUS-Restricted-Interfaces` 的 `.desktop` 安装到系统目录；未安装时自动降级 PipeWire | XDG Portal `ScreenCast` + PipeWire（保存 `restore_token` 后免重复确认） |
+| **Hyprland / Sway / Niri / COSMIC** | `zwlr_screencopy_manager_v1` | 开箱即用，无需系统级安装 | XDG Portal `ScreenCast` + PipeWire |
+| **其他支持 `wlr-layer-shell` 的 Wayland 环境** | XDG Portal `ScreenCast` | 首次授权勾选记住权限后自动复用令牌 | XDG Portal `ScreenCast` + PipeWire |
+
+> [!NOTE]
+> Scene 的选区遮罩、贴图与穿透 HUD 依赖 `wlr-layer-shell`，不支持未实现该协议的 GNOME Mutter。
+
+---
+
+## 安装与使用
+
+### 快速安装
 
 ```bash
 git clone https://github.com/Sheyiyuan/scene.git
 cd scene
 
-# User-local install (~/.local/bin, ~/.local/share, ~/.config/systemd/user)
+# 1. 用户级安装（~/.local/bin、~/.local/share、systemd --user）
 ./install.sh
 
-# System-wide install (recommended for KDE Plasma 6 zero-prompt KWin.ScreenShot2)
+# 2. 系统级安装（推荐 KDE Plasma 6：启用 KWin.ScreenShot2 静态截屏零弹窗）
 ./install.sh --system
 
-# System-wide install with offline PaddleOCR enabled and systemd --user daemon started
+# 3. 系统级安装 + 编译离线 PaddleOCR + 立即启用 systemd --user 后台服务
 ./install.sh --system --ocr --enable-service
 ```
 
-Installer flags:
+<details>
+<summary><strong>安装脚本选项、systemd 服务与各发行版编译依赖</strong></summary>
 
-- `--user` (default): installs into `~/.local/bin/scene`, `~/.local/share/applications/`, `~/.local/share/icons/hicolor/scalable/apps/`, and `~/.config/systemd/user/scene.service`.
-- `--system`: installs the binary into `/usr/local/bin/scene`, the `.desktop` file (with `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2` and absolute `Exec=/usr/local/bin/scene ...`) into `/usr/share/applications/`, and the icon into `/usr/share/icons/hicolor/scalable/apps/`, plus the user `systemd` unit.
-- `--prefix <dir>`: staged install under a custom directory (useful for distro packaging or verification).
-- `--ocr`: builds with `--features ocr` for offline PP-OCRv5 ONNX text recognition.
-- `--no-build`: installs an already-built `target/release/scene` without invoking Cargo.
-- `--enable-service`: runs `systemctl --user daemon-reload && systemctl --user enable --now scene.service`.
-- `--uninstall`: cleanly removes installed files and disables `scene.service` if active.
+**`install.sh` 常用选项**：
+- `--user`（默认）：安装至 `~/.local/bin/scene`、`~/.local/share/applications/`、`~/.local/share/icons/hicolor/scalable/apps/` 及 `~/.config/systemd/user/scene.service`。
+- `--system`：安装至 `/usr/local/bin/scene` 与 `/usr/share/applications/com.sheyiyuan.scene.desktop`（自动写入绝对路径 `Exec=` 与 `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2`），并配置当前用户的 `systemd --user` 单元。
+- `--prefix <目录>`：安装到指定目录（便于发行版打包或沙盒测试）。
+- `--ocr`：开启 `--features ocr` 编译离线 PP-OCRv5 ONNX 引擎（默认不启用以保持 20 MB 轻量版）。
+- `--no-build`：直接安装已编译好的 `target/release/scene`。
+- `--enable-service`：安装后自动执行 `systemctl --user daemon-reload && systemctl --user enable --now scene.service`。
+- `--uninstall`：干净卸载已安装文件并停用服务。
 
-Manage the `systemd --user` daemon after installation:
+**编译依赖（稳定版 Rust，Edition 2024）**：
 
 ```bash
-systemctl --user daemon-reload
+# Arch Linux / CachyOS / EndeavourOS
+sudo pacman -S --needed pipewire libxkbcommon clang pkgconf
+
+# Debian / Ubuntu
+sudo apt install libpipewire-0.3-dev libxkbcommon-dev libclang-dev pkg-config
+
+# Fedora
+sudo dnf install pipewire-devel libxkbcommon-devel clang-devel pkgconf-pkg-config
+```
+
+**管理 `systemd --user` 后台守护进程**：
+
+```bash
 systemctl --user enable --now scene.service
 systemctl --user status scene.service
 journalctl --user -u scene.service -f
 ```
 
-For manual builds without installing:
+**首次下载离线 OCR 模型（仅 `--features ocr` 需要；若本机已有 `skypath` 模型会自动离线复用）**：
 
 ```bash
-cargo build --release                 # Lightweight default build (includes offline QR)
-cargo build --release --features ocr  # Include offline PaddleOCR (PP-OCRv5 ONNX)
+scene ocr --download-models
 ```
 
-## Runtime Dependencies
+</details>
 
-Build-time dependencies on Debian/Ubuntu: `libpipewire-0.3-dev`, `libxkbcommon-dev`, `libclang-dev`, `pkg-config`, and a stable Rust toolchain (edition 2024).
+---
 
-| Dependency | Requirement | Purpose |
-| :--- | :--- | :--- |
-| `libpipewire-0.3` | Required | ScreenCast stream capture and recording pipeline |
-| `libxkbcommon` | Required | Wayland keyboard layout and shortcut resolution |
-| `ffmpeg` | Optional (on-demand) | MP4 (`h264_nvenc`/`libx264`), GIF, WebP, and WebM recording |
-| `pactl` | Optional (on-demand) | PipeWire/PulseAudio source discovery for system/mic recording audio |
-| `wl-copy` / `wl-paste` | Optional (on-demand) | Clipboard fallback alongside native `wl_data_device` |
-| `notify-send` | Optional (on-demand) | Desktop notifications after saving captures or recordings |
-| `xdg-open` | Optional (on-demand) | Opening decoded QR URLs and saved file locations |
-| `curl` / `wget` | Optional (on-demand) | Downloading SHA256-verified PP-OCRv5 ONNX models (`--features ocr`) |
+## 交互手势与技巧
 
-## CLI Quick Reference
+- **倒计时快调**：鼠标悬停在主控条的倒计时图标上，**滚动滚轮**以 `1s` 步进快速调整 `0–15s`；单击展开面板可直接输入 `1–15` 自定义秒数（输入框同样支持滚轮微调）。
+- **录屏参数分区滚轮**：切到录屏态后，悬停在 `MP4 | 30` 胶囊左半区滚轮**循环切换格式**（MP4 / GIF / WebP / WebM），悬停在右半区滚轮**快速调整帧率**；单击展开音频设置。
+- **取色器与 8× 放大镜**：普通框选时界面保持极简无遮挡；点击批注色板中的吸管（取色器）后，光标旁自动出现 `8×` 物理像素放大取色卡，`Space` 切换 HEX / RGB，`C` 复制色值。
+- **选区与贴图 OCR / 扫码**：
+  - 在选区中按 `O` 或点击「提取文字」、按 `Q` 或点击二维码胶囊复制，识别完成后会**保持当前界面并在画面上提示「已复制到剪贴板」**，便于继续贴图或保存；
+  - 在贴图上按 `O`（或右键「识别文字」）会自动复制全文并在贴图上高亮所有文字块，**单击任意高亮块即可单独复制该行**，按 `Esc` 退出高亮而不关闭贴图。
+- **滚动长截图**：切到长截图态点击开始后，直接在选区内部正常上下滚动目标窗口；支持回滚纠偏，若因滚动过快触发「请放慢」，稍微往回滚一点即可自动重定位续拼，按 `Enter` 完成复制或点击底部胶囊一键贴图/保存。
+- **Live 实时穿透模式**：点击主控条的播放图标进入 Live 穿透态，可先操作背后窗口（展开菜单、切换标签页），再按复制/贴图/保存时瞬间定格抓取。
 
-Interactive commands (`capture`, `scroll`, `ocr`, `qr`, `record`, `annotate`, `pin`, `pins`, `reauth`, `trigger`) automatically start `scene daemon` in the background if it is not already running.
+---
+
+## 完整参考
+
+<details>
+<summary><strong>CLI 命令速查</strong></summary>
+
+交互类命令（`capture`、`scroll`、`ocr`、`qr`、`record`、`annotate`、`pin`、`pins`、`reauth`、`trigger`）在守护进程未运行时会自动拉起 `scene daemon`。
 
 ```bash
-# Start daemon explicitly (foreground; normally managed by systemd --user)
+# 显式前台启动守护进程
 scene daemon
 
-# Capture workflows
-scene capture                                         # Interactive region capture + annotation
-scene capture --pin                                   # Select region and pin immediately
-scene capture --cursor                                # Include mouse cursor for this capture
-scene capture --no-cursor                             # Exclude mouse cursor for this capture
-scene capture --mode window --copy                    # Copy active window directly
-scene capture --mode screen --save ~/shot.png         # Save primary screen directly
-scene capture --delay 3                               # Freeze screen after 3 seconds
-scene capture --scroll                                # Start interactive scroll capture
+# 截图工作流
+scene capture                                         # 交互式区域截图与批注
+scene capture --pin                                   # 选区后直接贴图
+scene capture --cursor / --no-cursor                  # 单次覆盖光标显隐
+scene capture --mode window --copy                    # 直接复制当前窗口
+scene capture --mode screen --save ~/shot.png         # 直接保存主屏
+scene capture --delay 3                               # 3 秒延时截屏
+scene capture --scroll                                # 启动滚动长截图
 
-# Bidirectional scroll capture
-scene scroll                                          # Alias for `scene capture --scroll`
+# 双向滚动长截图
+scene scroll                                          # `scene capture --scroll` 别名
 
-# Offline OCR & QR code recognition
-scene ocr                                             # Interactive region OCR
-scene ocr ~/shot.png [--json] [--copy]                # Offline OCR on a PNG file
-scene ocr --download-models [--json]                  # Download & verify PP-OCRv5 ONNX models
-scene qr                                              # Interactive region QR decode
-scene qr ~/qr.png [--json] [--copy]                   # Offline QR decode on a PNG file
+# 离线 OCR 与二维码识别
+scene ocr                                             # 交互选区识字
+scene ocr ~/shot.png [--json] [--copy]                # 对本地 PNG 离线识字
+scene ocr --download-models [--json]                  # 手动下载并校验 PP-OCRv5 模型
+scene qr                                              # 交互选区扫码
+scene qr ~/qr.png [--json] [--copy]                   # 对本地 PNG 离线解码二维码
 
-# Region & screen recording
-scene record                                          # Select region + pre-record setup
-scene record --region --format mp4 --audio system     # Record region MP4 with system audio
-scene record --region --format gif                    # Record region 2-pass palette GIF
-scene record --screen --fps 60 --no-cursor            # Record full screen without cursor
-scene record --region -o ~/demo.mp4                   # Save recording to explicit output path
-scene record pause                                    # Pause / resume active recording
-scene record stop                                     # Stop and finalize active recording
-scene record cancel                                   # Abort and discard active recording
+# 区域与全屏录屏
+scene record                                          # 选区并打开录屏设置
+scene record --region --format mp4 --audio system     # 录制区域 MP4（含系统音频）
+scene record --region --format gif                    # 录制区域双通道调色板 GIF
+scene record --screen --fps 60 --no-cursor            # 全屏 60fps 无光标录屏
+scene record --region -o ~/demo.mp4                   # 指定输出路径
+scene record pause | stop | cancel                    # 暂停/继续、完成或取消录制
 
-# Standalone annotation (file, stdin pipe, or history entry)
-scene annotate ~/Pictures/diagram.png                 # Open PNG in centered annotation window
-cat shot.png | scene annotate - --copy                # Pipe PNG from stdin; Enter copies result
-scene annotate ~/shot.png --save ~/out.png            # Save annotated PNG to explicit path
-scene annotate --history 2 --pin                      # Re-annotate history #2 with vector layers
+# 独立批注与贴图恢复
+scene annotate ~/Pictures/diagram.png                 # 打开本地 PNG 进行矢量批注
+cat shot.png | scene annotate - --copy                # 从标准输入管道批注并复制
+scene annotate --history 2 --pin                      # 对历史记录第 2 条二次批注并贴图
+scene pin [--clipboard | --file ~/a.png | --text "..."]
+scene pin --last                                      # 恢复最近一次截图或已关闭贴图
+scene pin --history 5                                 # 恢复历史记录第 5 条为贴图
 
-# Floating pin windows & history recovery
-scene pin                                             # Pin clipboard image or text card
-scene pin --clipboard                                 # Explicit clipboard source
-scene pin --file ~/Pictures/example.png               # Pin a PNG file
-scene pin --text "Deploy checklist:\n1. Build\n2. Verify"
-scene pin --last                                      # Reopen latest capture/closed pin
-scene pin --history 5                                 # Reopen history entry #5 as a pin
-
-# Multi-monitor ScreenCast re-authorization, history & daemon inspection
-scene reauth                                          # Reset tokens & re-select displays in portal
-scene history [--json]                                # List up to 20 recent captures & closed pins
+# 状态、历史与多屏重授权
+scene reauth                                          # 重置 ScreenCast 令牌并重新选择屏幕
+scene history [--json]                                # 查看最近 20 条内存历史
 scene pins list [--json]
 scene pins hide | show | toggle | unghost | clear
-scene actions [--json]                                # Works offline without starting daemon
+scene actions [--json]                                # 离线列出全部可绑定动作 ID
 scene trigger capture.region
-scene status [--json]                                 # Does not auto-start daemon
+scene status [--json]
 scene quit
 ```
 
-## Shortcuts
+</details>
 
-| Scope | Key | Action |
+<details>
+<summary><strong>默认快捷键一览</strong></summary>
+
+| 作用域 | 快捷键 | 功能 |
 | :--- | :--- | :--- |
-| **Overlay** | `Enter` / `Ctrl+C` | Copy selection to clipboard |
-| **Overlay** | `P` / `Ctrl+T` | Pin selection onto desktop |
-| **Overlay** | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
-| **Overlay** | `O` / `Q` | Run offline OCR / decode QR code |
-| **Overlay** | `C` / `Space` | Copy color value / toggle HEX and RGB format |
-| **Overlay** | `Up` `Down` `Left` `Right` | Nudge selection by 1px |
-| **Overlay** | `Esc` | Cancel capture |
-| **Scroll** | `Enter` / `Esc` | Finish / cancel scroll capture |
-| **Annotate** | `V` | Select / move / double-click text to re-edit |
-| **Annotate** | `1` .. `9` | Rect, Ellipse, Line, Arrow, Pen, Highlighter, StepBadge, Mosaic, Loupe |
-| **Annotate** | `T` | Text annotation (with live font picker) |
-| **Annotate** | `Ctrl+Z` / `Ctrl+Shift+Z`, `Ctrl+Y` | Undo / Redo (up to 64 steps) |
-| **Annotate** | `Del` / `Backspace` | Delete selected annotation |
-| **Text Edit** | `Shift+Enter` / `Enter` / `Esc` | Newline / Commit / Cancel (Fcitx5 IME safe) |
-| **Pin** | `E` | Toggle in-place second-pass annotation |
-| **Pin** | `O` / `Q` | Run offline OCR (interactive text boxes) / decode QR code |
-| **Pin** | `T` / `H` / `0` / `Space` / `Esc` | Ghost mode / Horizontal flip / Reset zoom / Collapse / Close |
-| **Global** | `F1` | Region capture (`capture.region`) |
-| **Global** | `Ctrl+Shift+R` | Region screen recording (`record.region`) |
-| **Global** | `F3` / `Ctrl+Alt+F3` | Pin clipboard (`pin.clipboard`) / Reopen last (`pin.reopen_last`) |
+| **全局** | `F1` | 区域截图（`capture.region`） |
+| **全局** | `Ctrl+Shift+R` | 区域录屏（`record.region`） |
+| **全局** | `F3` / `Ctrl+Alt+F3` | 剪贴板贴图 / 恢复最近截图或贴图 |
+| **选区** | `Enter` / `Ctrl+C` | 复制选区到剪贴板 |
+| **选区** | `P` / `Ctrl+T` | 固定为桌面贴图 |
+| **选区** | `Ctrl+S` / `Ctrl+Shift+S` | 快速保存 / 另存为 |
+| **选区** | `O` / `Q` | 离线文字识别 / 二维码识别 |
+| **选区** | `C` / `Space` | 复制色值 / 切换 HEX 与 RGB |
+| **选区** | `↑` `↓` `←` `→` / `Esc` | 1px 微调选区 / 取消截图 |
+| **长截图** | `Enter` / `Esc` | 完成拼接并复制 / 取消长截图 |
+| **批注** | `V` | 选择、拖拽移动、双击文字二次编辑 |
+| **批注** | `1` .. `9` / `T` | 矩形、椭圆、直线、箭头、画笔、荧光笔、序号、马赛克、放大镜 / 文字 |
+| **批注** | `Ctrl+Z` / `Ctrl+Shift+Z` / `Del` | 撤销 / 重做 / 删除选中图元 |
+| **文本编辑** | `Shift+Enter` / `Enter` / `Esc` | 换行 / 确认 / 取消（Fcitx5 安全隔离） |
+| **贴图** | `E` | 开启或关闭原地二次批注 |
+| **贴图** | `O` / `Q` | 贴图文字识别（可点击高亮框）/ 二维码识别 |
+| **贴图** | `T` / `H` / `0` / `Space` / `Esc` | 幽灵穿透 / 水平翻转 / 还原缩放 / 折叠 / 关闭（OCR 态下先退出高亮） |
 
-## Configuration (`config.toml` & `keymap.toml`)
+</details>
 
-Optional application settings live at `${XDG_CONFIG_HOME:-~/.config}/scene/config.toml`:
+<details>
+<summary><strong>配置文件（<code>config.toml</code> 与 <code>keymap.toml</code>）</strong></summary>
+
+应用配置位于 `${XDG_CONFIG_HOME:-~/.config}/scene/config.toml`：
 
 ```toml
 # ~/.config/scene/config.toml
@@ -209,7 +241,7 @@ encoder = "auto" # "auto" | "h264_nvenc" | "libx264"
 # save_dir = "~/Videos/Scene"
 
 [ocr]
-# model_dir = "~/.local/share/scene/ocr-models"
+# model_dir = "~/.local/share/scene/models/ocr" # 默认也会离线复用 ~/.local/share/skypath/models/ocr
 auto_download = false
 auto_detect_qr = true
 
@@ -219,7 +251,7 @@ mono = "0xProto Nerd Font Mono"
 annotation = ""
 ```
 
-Optional keymap overrides live at `${XDG_CONFIG_HOME:-~/.config}/scene/keymap.toml` (set any binding to `""` or `[]` to disable it; run `scene actions` to inspect all action IDs):
+快捷键覆写位于 `${XDG_CONFIG_HOME:-~/.config}/scene/keymap.toml`（设为 `""` 或 `[]` 可禁用对应快捷键，执行 `scene actions` 查看全部动作 ID）：
 
 ```toml
 # ~/.config/scene/keymap.toml
@@ -234,7 +266,27 @@ undo = "Ctrl+Z"
 redo = ["Ctrl+Shift+Z", "Ctrl+Y"]
 ```
 
-## License
+</details>
 
-Licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for details.
-Embedded Lucide icons are licensed under the ISC License (see [assets/icons/LICENSE](assets/icons/LICENSE)).
+<details>
+<summary><strong>运行时依赖清单</strong></summary>
+
+| 依赖 | 类型 | 用途 |
+| :--- | :--- | :--- |
+| `libpipewire-0.3` | 必需 | PipeWire 画面采集、录屏与滚动长截图流 |
+| `libxkbcommon` | 必需 | Wayland 键盘映射与快捷键解析 |
+| `ffmpeg` | 可选（按需调用） | MP4（`h264_nvenc`/`libx264`）、GIF、WebP、WebM 录屏编码 |
+| `pactl` | 可选（按需调用） | 探测 PipeWire / PulseAudio 系统音频与麦克风源 |
+| `wl-copy` / `wl-paste` | 可选（按需调用） | 原生 `wl_data_device` 剪贴板的补充兜底 |
+| `notify-send` | 可选（按需调用） | 保存截图/录屏后的桌面通知 |
+| `xdg-open` | 可选（按需调用） | 打开识别到的二维码网页链接 |
+| `curl` / `wget` | 可选（按需调用） | `--features ocr` 模式下按需拉取 SHA256 校验的 PP-OCRv5 模型 |
+
+</details>
+
+---
+
+## 许可证
+
+本项目基于 **GNU General Public License v3.0 or later**（`GPL-3.0-or-later`）开源，详见 [LICENSE](LICENSE)。
+内置 Lucide 图标遵循 ISC 许可证，详见 [assets/icons/LICENSE](assets/icons/LICENSE)。
