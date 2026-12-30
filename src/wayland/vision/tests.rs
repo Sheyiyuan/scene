@@ -11,8 +11,8 @@ use crate::{
 };
 
 use super::{
-    PinOcrOverlay, QR_PILL_H, QrPillHit, compute_qr_pill_layout, draw_status_pill,
-    is_safe_http_url, ocr_error_message,
+    PinOcrOverlay, QR_PILL_H, QrPillHit, compute_qr_pill_layout, compute_qr_pill_layout_multi,
+    draw_qr_focus_bracket, draw_status_pill, is_safe_http_url, ocr_error_message,
 };
 
 fn rects_overlap(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
@@ -225,6 +225,91 @@ fn pin_ocr_overlay_hit_testing_transforms_flips_and_dual_theme_render() {
             pix.data().iter().any(|&b| b != 0),
             "PinOcrOverlay must render visible box highlights in {mode:?}"
         );
+    }
+    theme::set_theme_mode(prev);
+}
+
+#[test]
+fn multi_qr_pill_has_zero_layout_shift_and_renders_focus_brackets_in_both_themes() {
+    let sel = RectI::new(200, 150, 600, 320);
+    let crop_size = (1200, 640);
+    let deck = (308.0, 480.0, 384.0, 38.0);
+    let palette = (270.0, 102.0, 460.0, 38.0);
+    let dim_pill = (200.0, 118.0, 112.0, 24.0);
+    let avoid = [deck, palette, dim_pill];
+
+    let qr_right_url = QrHit {
+        content: "https://github.com/Sheyiyuan/scene".to_owned(),
+        kind: QrKind::Url,
+        px_rect: [900, 120, 1120, 340],
+    };
+    let qr_left_text = QrHit {
+        content: "WIFI:T:WPA;S:Lab;P:12345678;;".to_owned(),
+        kind: QrKind::Wifi,
+        px_rect: [80, 120, 300, 340],
+    };
+
+    // Anchoring on qr_hits[0] keeps the exact same pill rect even when switching
+    // from a right-side URL QR (1/2) to a left-side non-URL QR (2/2).
+    let lay_0 = compute_qr_pill_layout_multi(
+        &qr_right_url,
+        &qr_right_url,
+        0,
+        2,
+        sel,
+        Some(crop_size),
+        1920,
+        1080,
+        &avoid,
+    );
+    let lay_1 = compute_qr_pill_layout_multi(
+        &qr_left_text,
+        &qr_right_url,
+        1,
+        2,
+        sel,
+        Some(crop_size),
+        1920,
+        1080,
+        &avoid,
+    );
+    assert_eq!(
+        lay_0.rect, lay_1.rect,
+        "multi-QR wheel switching must have zero layout shift"
+    );
+    assert!(lay_0.is_url && lay_0.open_rect.is_some());
+    assert!(!lay_1.is_url && lay_1.open_rect.is_none());
+    assert_eq!((lay_0.active_index, lay_0.total_count), (0, 2));
+    assert_eq!((lay_1.active_index, lay_1.total_count), (1, 2));
+
+    let _theme_guard = theme::TEST_THEME_LOCK.write().unwrap();
+    let prev = theme::theme_mode();
+    let mut text = TextEngine::new();
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        theme::set_theme_mode(mode);
+        let mut pix = Pixmap::new(1920, 1080).unwrap();
+        draw_qr_focus_bracket(&mut pix, &qr_right_url, sel, crop_size, 1.0);
+        // Verify icon-matched #C8F526 lime pixels were painted on the focused QR bracket.
+        let has_lime = pix
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] >= 170 && px[1] >= 210 && px[2] <= 70 && px[3] >= 200);
+        assert!(
+            has_lime,
+            "focus bracket must render #C8F526 lime in {mode:?}"
+        );
+
+        lay_0.draw(
+            &mut pix,
+            Some(QrPillHit::Copy),
+            1920.0,
+            1080.0,
+            &mut text,
+            1.0,
+        );
+        lay_1.draw(&mut pix, None, 1920.0, 1080.0, &mut text, 1.0);
     }
     theme::set_theme_mode(prev);
 }

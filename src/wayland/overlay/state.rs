@@ -288,6 +288,7 @@ impl CaptureOverlay {
             self.record_countdown_remaining = None;
             self.scroll_countdown_remaining = None;
             self.annotate_open = self.photo_annotate_pref;
+            self.refresh_auto_qr();
             true
         } else {
             false
@@ -343,7 +344,10 @@ impl CaptureOverlay {
                 self.editor.selected_item = None;
                 self.editor.draft = None;
                 self.qr_hits.clear();
+                self.active_qr_idx = 0;
+                self.hovered_qr_idx = None;
                 self.hovered_qr_pill = None;
+                self.qr_scroll_accum = 0.0;
                 self.mark_all_dirty();
                 if was_live {
                     OverlayPointerOutcome::SyncLiveInputRegion
@@ -443,6 +447,8 @@ impl CaptureOverlay {
                 ref mut hovered_window,
             } => {
                 self.hovered_toolbar = None;
+                self.hovered_qr_pill = None;
+                self.hovered_qr_idx = None;
                 if let Some(mon) = self.monitors.get(monitor_idx) {
                     let snapped = snap_window_at(
                         &self.windows,
@@ -459,15 +465,34 @@ impl CaptureOverlay {
             } if sel_mon == monitor_idx => {
                 let layout = self.toolbar_layout(monitor_idx, rect);
                 self.hovered_toolbar = layout.hit_test(pos.0, pos.1);
-                self.hovered_qr_pill = if self.hovered_toolbar.is_none() {
+                let over_chrome =
+                    self.hovered_toolbar.is_some() || layout.contains_any_capsule(pos.0, pos.1);
+                self.hovered_qr_pill = if !over_chrome {
                     self.hit_test_qr_pill(monitor_idx, rect, pos)
                 } else {
                     None
                 };
+                let can_hover_qr = !over_chrome
+                    && self.hovered_qr_pill.is_none()
+                    && !self.live_mode
+                    && !self.is_toolbar_dragging()
+                    && !self.editor.is_toolbar_dragging()
+                    && !self.editor.is_dragging()
+                    && !self.editor.eyedropper_active();
+                if can_hover_qr {
+                    let qr_idx = self.hit_test_qr_region(monitor_idx, rect, pos);
+                    self.hovered_qr_idx = qr_idx;
+                    if let Some(idx) = qr_idx {
+                        self.active_qr_idx = idx;
+                    }
+                } else {
+                    self.hovered_qr_idx = None;
+                }
             }
             _ => {
                 self.hovered_toolbar = None;
                 self.hovered_qr_pill = None;
+                self.hovered_qr_idx = None;
             }
         }
     }

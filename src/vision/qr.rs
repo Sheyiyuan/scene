@@ -9,8 +9,9 @@ use super::{QrHit, QrKind};
 /// Decode all QR codes present in a straight-alpha RGBA8 image.
 ///
 /// Alpha is composited onto a white background before grayscale conversion.
-/// If the initial pass finds no decodable QR codes, a second pass retries on
-/// inverted luminance so white-on-dark QR codes decode reliably.
+/// Both normal (dark-on-light) and inverted (light-on-dark) luminance passes are
+/// executed and merged with content deduplication so mixed-polarity scenes decode
+/// every QR code reliably.
 pub fn decode_qr_rgba(img: &RgbaImage) -> Vec<QrHit> {
     let w = img.width as usize;
     let h = img.height as usize;
@@ -20,11 +21,11 @@ pub fn decode_qr_rgba(img: &RgbaImage) -> Vec<QrHit> {
     }
 
     let luma = rgba_to_luma_on_white(&img.pixels[..expected], w * h);
-    let hits = decode_luma_pass(&luma, w, h, false);
-    if !hits.is_empty() {
-        return hits;
-    }
-    decode_luma_pass(&luma, w, h, true)
+    let mut seen = HashSet::new();
+    let mut hits = Vec::new();
+    decode_luma_pass(&luma, w, h, false, &mut seen, &mut hits);
+    decode_luma_pass(&luma, w, h, true, &mut seen, &mut hits);
+    hits
 }
 
 /// Classify a decoded QR payload into URL, Wi-Fi, or plain text.
@@ -67,16 +68,20 @@ fn rgba_to_luma_on_white(rgba: &[u8], pixel_count: usize) -> Vec<u8> {
     luma
 }
 
-fn decode_luma_pass(luma: &[u8], width: usize, height: usize, invert: bool) -> Vec<QrHit> {
+fn decode_luma_pass(
+    luma: &[u8],
+    width: usize,
+    height: usize,
+    invert: bool,
+    seen: &mut HashSet<String>,
+    hits: &mut Vec<QrHit>,
+) {
     let mut prepared = rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| {
         let v = luma[y * width + x];
         if invert { 255 - v } else { v }
     });
 
     let grids = prepared.detect_grids();
-    let mut seen = HashSet::new();
-    let mut hits = Vec::new();
-
     for grid in grids {
         let Ok((_meta, content)) = grid.decode() else {
             continue;
@@ -101,6 +106,4 @@ fn decode_luma_pass(luma: &[u8], width: usize, height: usize, invert: bool) -> V
             px_rect: [min_x, min_y, max_x, max_y],
         });
     }
-
-    hits
 }

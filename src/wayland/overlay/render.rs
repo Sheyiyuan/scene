@@ -18,7 +18,7 @@ use crate::{
 
 use super::super::{
     DaemonState,
-    vision::{draw_qr_brackets, draw_status_pill},
+    vision::{draw_qr_focus_bracket, draw_status_pill},
 };
 use super::{CaptureOverlay, OverlayPhase, state::sample_physical_coords};
 
@@ -104,10 +104,10 @@ impl CaptureOverlay {
         };
         let toolbar_layout = selected_rect.map(|rect| self.toolbar_layout(monitor_idx, rect));
         let qr_pill_layout = selected_rect.and_then(|rect| self.qr_pill_layout(monitor_idx, rect));
-        let qr_hits_snapshot = if qr_pill_layout.is_some() {
-            self.qr_hits.clone()
+        let focused_qr_hit = if qr_pill_layout.is_some() {
+            self.focused_qr_hit().cloned()
         } else {
-            Vec::new()
+            None
         };
         let qr_crop_size = selected_rect.and_then(|rect| {
             self.cached_crop
@@ -496,6 +496,9 @@ impl CaptureOverlay {
             .as_ref()
             .is_some_and(|l| l.contains_any_capsule(cursor_pos.0, cursor_pos.1));
         if let (Some(toolbar), Some(sel_rect)) = (toolbar_layout.as_ref(), selected_rect) {
+            if let (Some(hit), Some(crop_size)) = (focused_qr_hit.as_ref(), qr_crop_size) {
+                draw_qr_focus_bracket(pixmap, hit, sel_rect, crop_size, scale_f);
+            }
             if let Some(search_caret) = self.toolbar_anim.draw_overlay_layers(
                 pixmap,
                 toolbar,
@@ -520,9 +523,6 @@ impl CaptureOverlay {
                 scale_f,
             );
             if let Some(qr_pill) = qr_pill_layout.as_ref() {
-                if let Some(crop_size) = qr_crop_size {
-                    draw_qr_brackets(pixmap, &qr_hits_snapshot, sel_rect, crop_size, scale_f);
-                }
                 qr_pill.draw(
                     pixmap,
                     hovered_qr_pill,

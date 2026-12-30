@@ -148,23 +148,23 @@ impl DaemonState {
 
     /// Handle a left-click on the overlay's floating auto-QR pill.
     pub(crate) fn handle_overlay_qr_pill_click(&mut self, hit: QrPillHit, serial: Option<u32>) {
-        let Some(primary) = self
+        let Some(target) = self
             .overlay
             .as_ref()
-            .and_then(|ov| ov.qr_hits.first().cloned())
+            .and_then(|ov| ov.active_qr_hit().cloned())
         else {
             return;
         };
         match hit {
             QrPillHit::Copy => {
-                self.write_clipboard(ClipboardContent::Text(primary.content), serial);
+                self.write_clipboard(ClipboardContent::Text(target.content), serial);
                 eprintln!("scene: copied QR payload from auto-QR pill");
                 if let Some(ov) = &mut self.overlay {
                     ov.ocr_status = Some(TransientStatus::timed("已复制到剪贴板", STATUS_MEDIUM));
                     ov.mark_all_dirty();
                 }
             }
-            QrPillHit::OpenUrl => match open_url_detached(&primary.content) {
+            QrPillHit::OpenUrl => match open_url_detached(&target.content) {
                 Ok(()) => {
                     eprintln!("scene: opened QR URL via xdg-open");
                     self.close_overlay();

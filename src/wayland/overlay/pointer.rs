@@ -46,6 +46,7 @@ impl CaptureOverlay {
             self.cursor_monitor = None;
             self.hovered_toolbar = None;
             self.hovered_qr_pill = None;
+            self.hovered_qr_idx = None;
             if let OverlayPhase::HoverSnap { hovered_window } = &mut self.phase
                 && hovered_window.is_some_and(|(idx, _)| idx == monitor_idx)
             {
@@ -139,9 +140,11 @@ impl CaptureOverlay {
             && sel_mon == monitor_idx
             && self.editor.is_dragging()
         {
+            let cleared =
+                self.hovered_qr_idx.take().is_some() | self.hovered_qr_pill.take().is_some();
             let cx = pos.0 as f32 - rect.x as f32;
             let cy = pos.1 as f32 - rect.y as f32;
-            if self.editor.on_motion(cx, cy, shift) {
+            if self.editor.on_motion(cx, cy, shift) || cleared {
                 self.mark_dirty(monitor_idx);
             }
             return;
@@ -195,9 +198,20 @@ impl CaptureOverlay {
                 }
             }
             OverlayPhase::Selected { .. } => {
-                let prev = (self.hovered_toolbar, self.hovered_qr_pill);
+                let prev = (
+                    self.hovered_toolbar,
+                    self.hovered_qr_pill,
+                    self.hovered_qr_idx,
+                    self.active_qr_idx,
+                );
                 self.update_hover_state(monitor_idx, pos);
-                if prev != (self.hovered_toolbar, self.hovered_qr_pill)
+                if prev
+                    != (
+                        self.hovered_toolbar,
+                        self.hovered_qr_pill,
+                        self.hovered_qr_idx,
+                        self.active_qr_idx,
+                    )
                     || self.editor.eyedropper_active()
                 {
                     self.mark_dirty(monitor_idx);
@@ -417,6 +431,8 @@ impl CaptureOverlay {
                     && handle != SelectionHandle::Move
                 {
                     self.hovered_toolbar = None;
+                    self.hovered_qr_pill = None;
+                    self.hovered_qr_idx = None;
                     self.reset_panel_drags();
                     self.editor.selected_item = None;
                     self.phase = OverlayPhase::Adjusting {
@@ -432,6 +448,7 @@ impl CaptureOverlay {
                 }
 
                 if inside || self.standalone {
+                    self.hovered_qr_idx = None;
                     let evt = self.editor.on_press(cx, cy, rect.w as f32, rect.h as f32);
                     self.mark_dirty(monitor_idx);
                     return match evt {
@@ -505,6 +522,8 @@ impl CaptureOverlay {
             && let Some(handle) = hit_test_selection(rect, pos.0, pos.1, HANDLE_HIT_RADIUS)
         {
             self.hovered_toolbar = None;
+            self.hovered_qr_pill = None;
+            self.hovered_qr_idx = None;
             self.reset_panel_drags();
             self.phase = OverlayPhase::Adjusting {
                 monitor_idx,
@@ -580,7 +599,10 @@ impl CaptureOverlay {
         }
 
         if self.editor.is_dragging() {
-            if self.editor.on_release() {
+            let changed = self.editor.on_release();
+            let prev = (self.hovered_qr_idx, self.hovered_qr_pill);
+            self.update_hover_state(monitor_idx, pos);
+            if changed || prev != (self.hovered_qr_idx, self.hovered_qr_pill) {
                 self.mark_dirty(monitor_idx);
             }
             return OverlayPointerOutcome::None;

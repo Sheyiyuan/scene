@@ -5,7 +5,7 @@ use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, S
 use crate::{
     geometry::RectI,
     text::TextEngine,
-    theme::{self, CONTROL_RADIUS, IconKind, PANEL_RADIUS, rgba_tuple},
+    theme::{self, CONTROL_RADIUS, IconKind, PANEL_RADIUS, ThemeMode, rgba_tuple},
     vision::{QrHit, QrKind},
     wayland::toolbar::draw_tooltip,
 };
@@ -36,6 +36,8 @@ pub struct QrPillLayout {
     pub open_rect: Option<(f32, f32, f32, f32)>,
     pub divider_x: Option<f32>,
     pub is_url: bool,
+    pub active_index: usize,
+    pub total_count: usize,
 }
 
 impl QrPillLayout {
@@ -108,18 +110,68 @@ impl QrPillLayout {
         } else {
             "复制二维码"
         };
-        text.draw_label_centered(
-            pixmap,
-            label,
-            cx + 22.0,
-            cy,
-            cw - 26.0,
-            ch,
-            11.5,
-            false,
-            rgba_tuple(pal.text_primary),
-            scale,
-        );
+        if self.total_count > 1 {
+            let badge_text = format!(
+                "{}/{}",
+                self.active_index.min(self.total_count - 1) + 1,
+                self.total_count
+            );
+            let badge_w = multi_qr_badge_width(self.total_count);
+            let badge_h = 18.0_f32;
+            let badge_x = cx + cw - badge_w - 6.0;
+            let badge_y = cy + (ch - badge_h) * 0.5;
+            let label_w = (badge_x - (cx + 22.0) - 4.0).max(20.0);
+            text.draw_label_centered(
+                pixmap,
+                label,
+                cx + 22.0,
+                cy,
+                label_w,
+                ch,
+                11.5,
+                false,
+                rgba_tuple(pal.text_primary),
+                scale,
+            );
+            if let Some(path) = theme::rounded_rect_path(badge_x, badge_y, badge_w, badge_h, 4.5) {
+                let mut bp = Paint {
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                bp.set_color_rgba8(
+                    pal.surface_inner[0],
+                    pal.surface_inner[1],
+                    pal.surface_inner[2],
+                    pal.surface_inner[3],
+                );
+                pixmap.fill_path(&path, &bp, FillRule::Winding, xf, None);
+            }
+            text.draw_label_centered(
+                pixmap,
+                &badge_text,
+                badge_x,
+                badge_y,
+                badge_w,
+                badge_h,
+                10.0,
+                true,
+                rgba_tuple(pal.text_secondary),
+                scale,
+            );
+        } else {
+            text.draw_label_centered(
+                pixmap,
+                label,
+                cx + 22.0,
+                cy,
+                cw - 26.0,
+                ch,
+                11.5,
+                false,
+                rgba_tuple(pal.text_primary),
+                scale,
+            );
+        }
 
         if let (Some(div_x), Some((ox, oy, ow, oh))) = (self.divider_x, self.open_rect) {
             if let Some(div) = Rect::from_xywh(div_x - px_line * 0.5, y + 6.0, px_line, h - 12.0) {
@@ -181,29 +233,70 @@ pub fn qr_hit_logical_rect(
     ))
 }
 
-/// Draw crisp, restrained 4-corner scanner brackets around every detected QR code inside `sel_rect`.
+/// Draw icon-matched 4-corner lock brackets (`#C8F526` lime with `#1A1D24` dark charcoal halo)
+/// around a single focused QR code inside `sel_rect`.
 ///
 /// Preview-only overlay chrome; never baked into copied or saved images.
-pub fn draw_qr_brackets(
+pub fn draw_qr_focus_bracket(
     pixmap: &mut Pixmap,
-    hits: &[QrHit],
+    hit: &QrHit,
     sel_rect: RectI,
     crop_size: (u32, u32),
     scale: f32,
 ) {
-    if hits.is_empty() {
+    let Some((qx, qy, qw, qh)) = qr_hit_logical_rect(hit, sel_rect, crop_size) else {
+        return;
+    };
+    let min_x = sel_rect.x as f32 + 2.0;
+    let min_y = sel_rect.y as f32 + 2.0;
+    let max_x = sel_rect.right() as f32 - 2.0;
+    let max_y = sel_rect.bottom() as f32 - 2.0;
+    let pad = 5.0_f32;
+    let x0 = (qx - pad).clamp(min_x, max_x);
+    let y0 = (qy - pad).clamp(min_y, max_y);
+    let x1 = (qx + qw + pad).clamp(min_x, max_x);
+    let y1 = (qy + qh + pad).clamp(min_y, max_y);
+    let bw = x1 - x0;
+    let bh = y1 - y0;
+    if bw < 10.0 || bh < 10.0 {
         return;
     }
-    let pal = theme::palette();
+    let arm = (bw.min(bh) * 0.19).clamp(10.0, 18.0);
+
+    let mut pb = PathBuilder::new();
+    // Top-left
+    pb.move_to(x0, y0 + arm);
+    pb.line_to(x0, y0);
+    pb.line_to(x0 + arm, y0);
+    // Top-right
+    pb.move_to(x1 - arm, y0);
+    pb.line_to(x1, y0);
+    pb.line_to(x1, y0 + arm);
+    // Bottom-right
+    pb.move_to(x1, y1 - arm);
+    pb.line_to(x1, y1);
+    pb.line_to(x1 - arm, y1);
+    // Bottom-left
+    pb.move_to(x0 + arm, y1);
+    pb.line_to(x0, y1);
+    pb.line_to(x0, y1 - arm);
+
+    let Some(path) = pb.finish() else {
+        return;
+    };
     let xf = Transform::from_scale(scale, scale);
+    let halo_alpha = match theme::theme_mode() {
+        ThemeMode::Dark => 220,
+        ThemeMode::Light => 235,
+    };
     let halo_stroke = Stroke {
-        width: 4.0,
+        width: 4.6,
         line_cap: LineCap::Round,
         line_join: LineJoin::Round,
         ..Stroke::default()
     };
     let fg_stroke = Stroke {
-        width: 2.2,
+        width: 2.4,
         line_cap: LineCap::Round,
         line_join: LineJoin::Round,
         ..Stroke::default()
@@ -212,63 +305,21 @@ pub fn draw_qr_brackets(
         anti_alias: true,
         ..Paint::default()
     };
-    halo_paint.set_color_rgba8(
-        pal.selection_outer[0],
-        pal.selection_outer[1],
-        pal.selection_outer[2],
-        175,
-    );
+    // Brand dark charcoal outer halo (#1A1D24) keeps lime crisp on white quiet zones and dark cards.
+    halo_paint.set_color_rgba8(26, 29, 36, halo_alpha);
     let mut fg_paint = Paint {
         anti_alias: true,
         ..Paint::default()
     };
-    // Restrained emerald scanner bracket: clearly distinct from both white QR cards and red annotations.
-    fg_paint.set_color_rgba8(16, 185, 129, 245);
+    // Brand lime viewfinder corner accent (#C8F526) matched to assets/scene.svg.
+    fg_paint.set_color_rgba8(200, 245, 38, 245);
 
-    let min_x = sel_rect.x as f32 + 2.0;
-    let min_y = sel_rect.y as f32 + 2.0;
-    let max_x = sel_rect.right() as f32 - 2.0;
-    let max_y = sel_rect.bottom() as f32 - 2.0;
+    pixmap.stroke_path(&path, &halo_paint, &halo_stroke, xf, None);
+    pixmap.stroke_path(&path, &fg_paint, &fg_stroke, xf, None);
+}
 
-    for hit in hits {
-        let Some((qx, qy, qw, qh)) = qr_hit_logical_rect(hit, sel_rect, crop_size) else {
-            continue;
-        };
-        let pad = 5.0_f32;
-        let x0 = (qx - pad).clamp(min_x, max_x);
-        let y0 = (qy - pad).clamp(min_y, max_y);
-        let x1 = (qx + qw + pad).clamp(min_x, max_x);
-        let y1 = (qy + qh + pad).clamp(min_y, max_y);
-        let bw = x1 - x0;
-        let bh = y1 - y0;
-        if bw < 10.0 || bh < 10.0 {
-            continue;
-        }
-        let arm = (bw.min(bh) * 0.22).clamp(10.0, 18.0);
-
-        let mut pb = PathBuilder::new();
-        // Top-left
-        pb.move_to(x0, y0 + arm);
-        pb.line_to(x0, y0);
-        pb.line_to(x0 + arm, y0);
-        // Top-right
-        pb.move_to(x1 - arm, y0);
-        pb.line_to(x1, y0);
-        pb.line_to(x1, y0 + arm);
-        // Bottom-right
-        pb.move_to(x1, y1 - arm);
-        pb.line_to(x1, y1);
-        pb.line_to(x1 - arm, y1);
-        // Bottom-left
-        pb.move_to(x0 + arm, y1);
-        pb.line_to(x0, y1);
-        pb.line_to(x0, y1 - arm);
-
-        if let Some(path) = pb.finish() {
-            pixmap.stroke_path(&path, &halo_paint, &halo_stroke, xf, None);
-            pixmap.stroke_path(&path, &fg_paint, &fg_stroke, xf, None);
-        }
-    }
+fn multi_qr_badge_width(total_count: usize) -> f32 {
+    if total_count >= 10 { 36.0 } else { 28.0 }
 }
 
 /// Compute a non-overlapping position for the QR pill near `sel_rect` within `(bounds_w, bounds_h)`.
@@ -295,11 +346,48 @@ pub fn compute_qr_pill_layout_for_crop(
     bounds_h: u32,
     avoid_rects: &[(f32, f32, f32, f32)],
 ) -> QrPillLayout {
-    let is_url = hit.kind == QrKind::Url && is_safe_http_url(&hit.content);
-    let pill_w = if is_url {
-        QR_PILL_URL_W
+    compute_qr_pill_layout_multi(
+        hit,
+        hit,
+        0,
+        1,
+        sel_rect,
+        crop_size,
+        bounds_w,
+        bounds_h,
+        avoid_rects,
+    )
+}
+
+/// Compute a non-overlapping QR pill layout supporting multi-QR focus with zero layout shift.
+///
+/// `anchor_hit` stabilizes pill placement (typically `qr_hits[0]`) so scrolling through multiple
+/// QR codes never moves the pill away from the pointer, while `active_hit` drives URL vs text
+/// actions and `active_index`/`total_count` drive the compact index badge.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_qr_pill_layout_multi(
+    active_hit: &QrHit,
+    anchor_hit: &QrHit,
+    active_index: usize,
+    total_count: usize,
+    sel_rect: RectI,
+    crop_size: Option<(u32, u32)>,
+    bounds_w: u32,
+    bounds_h: u32,
+    avoid_rects: &[(f32, f32, f32, f32)],
+) -> QrPillLayout {
+    let total_count = total_count.max(1);
+    let active_index = active_index.min(total_count - 1);
+    let is_url = active_hit.kind == QrKind::Url && is_safe_http_url(&active_hit.content);
+    let (pill_w, url_copy_w) = if total_count > 1 {
+        let extra = multi_qr_badge_width(total_count) + 6.0;
+        // Keep identical total pill width for URL and non-URL hits so wheel switching
+        // between mixed QR types never shifts the pill under the pointer.
+        (QR_PILL_URL_W + extra, QR_PILL_URL_COPY_W + extra)
+    } else if is_url {
+        (QR_PILL_URL_W, QR_PILL_URL_COPY_W)
     } else {
-        QR_PILL_TEXT_W
+        (QR_PILL_TEXT_W, QR_PILL_TEXT_W)
     };
     let pill_h = QR_PILL_H;
     let bw = bounds_w as f32;
@@ -313,7 +401,7 @@ pub fn compute_qr_pill_layout_for_crop(
     let sb = sel_rect.bottom() as f32;
 
     let qr_on_right = crop_size
-        .and_then(|cs| qr_hit_logical_rect(hit, sel_rect, cs))
+        .and_then(|cs| qr_hit_logical_rect(anchor_hit, sel_rect, cs))
         .is_some_and(|(qx, _, qw, _)| qx + qw * 0.5 >= sx + sel_rect.w as f32 * 0.5);
 
     // Candidate anchors ordered to stay closest to the QR side while remaining cleanly outside
@@ -363,15 +451,17 @@ pub fn compute_qr_pill_layout_for_crop(
 
     let (x, y) = chosen;
     if is_url {
-        let copy_rect = (x, y, QR_PILL_URL_COPY_W, pill_h);
-        let divider_x = x + QR_PILL_URL_COPY_W + 0.5;
-        let open_rect = (x + QR_PILL_URL_COPY_W + 1.0, y, QR_PILL_URL_OPEN_W, pill_h);
+        let copy_rect = (x, y, url_copy_w, pill_h);
+        let divider_x = x + url_copy_w + 0.5;
+        let open_rect = (x + url_copy_w + 1.0, y, QR_PILL_URL_OPEN_W, pill_h);
         QrPillLayout {
             rect: (x, y, pill_w, pill_h),
             copy_rect,
             open_rect: Some(open_rect),
             divider_x: Some(divider_x),
             is_url: true,
+            active_index,
+            total_count,
         }
     } else {
         let copy_rect = (x, y, pill_w, pill_h);
@@ -381,6 +471,8 @@ pub fn compute_qr_pill_layout_for_crop(
             open_rect: None,
             divider_x: None,
             is_url: false,
+            active_index,
+            total_count,
         }
     }
 }
@@ -417,10 +509,13 @@ fn rects_overlap_padded(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), pad: f
 }
 
 impl crate::wayland::overlay::CaptureOverlay {
-    /// Clear cached QR hits, hover state, in-flight OCR job token, and status pill.
+    /// Clear cached QR hits, hover/focus state, in-flight OCR job token, and status pill.
     pub(crate) fn clear_vision_state(&mut self) {
         self.qr_hits.clear();
+        self.active_qr_idx = 0;
+        self.hovered_qr_idx = None;
         self.hovered_qr_pill = None;
+        self.qr_scroll_accum = 0.0;
         self.active_ocr_job = None;
         self.ocr_trigger_serial = None;
         self.ocr_status = None;
@@ -436,7 +531,10 @@ impl crate::wayland::overlay::CaptureOverlay {
     /// Scan the finalized Photo-mode selection for QR codes when `auto_detect_qr` is enabled.
     pub(crate) fn refresh_auto_qr(&mut self) {
         self.qr_hits.clear();
+        self.active_qr_idx = 0;
+        self.hovered_qr_idx = None;
         self.hovered_qr_pill = None;
+        self.qr_scroll_accum = 0.0;
         if !self.auto_detect_qr
             || self.standalone
             || self.live_mode
@@ -453,6 +551,102 @@ impl crate::wayland::overlay::CaptureOverlay {
         }
     }
 
+    /// Return the currently selected QR hit (`active_qr_idx`, clamped cleanly to `qr_hits`).
+    pub(crate) fn active_qr_hit(&self) -> Option<&QrHit> {
+        if self.qr_hits.is_empty() {
+            return None;
+        }
+        let idx = self.active_qr_idx.min(self.qr_hits.len() - 1);
+        self.qr_hits.get(idx)
+    }
+
+    /// Return the single QR hit that should display the 4-corner lock bracket right now, or `None`
+    /// when neither a QR region nor the floating QR pill is hovered.
+    pub(crate) fn focused_qr_hit(&self) -> Option<&QrHit> {
+        if self.qr_hits.is_empty()
+            || self.standalone
+            || self.live_mode
+            || self.deck_mode != crate::wayland::toolbar::DeckMode::Photo
+            || self.is_toolbar_dragging()
+            || self.editor.is_toolbar_dragging()
+            || self.editor.is_dragging()
+            || !matches!(
+                self.phase,
+                crate::wayland::overlay::OverlayPhase::Selected { .. }
+            )
+        {
+            return None;
+        }
+        if let Some(idx) = self.hovered_qr_idx {
+            return self.qr_hits.get(idx);
+        }
+        if self.hovered_qr_pill.is_some() {
+            return self.active_qr_hit();
+        }
+        None
+    }
+
+    /// Hit-test a surface-local logical pointer coordinate against detected QR code regions.
+    pub(crate) fn hit_test_qr_region(
+        &self,
+        monitor_idx: usize,
+        rect: RectI,
+        pos: (f64, f64),
+    ) -> Option<usize> {
+        if self.standalone
+            || self.live_mode
+            || self.deck_mode != crate::wayland::toolbar::DeckMode::Photo
+            || self.qr_hits.is_empty()
+        {
+            return None;
+        }
+        let crop_size = self
+            .cached_crop
+            .as_ref()
+            .filter(|(m, r, _)| *m == monitor_idx && *r == rect)
+            .map(|(_, _, img)| (img.width, img.height))?;
+        let px = pos.0 as f32;
+        let py = pos.1 as f32;
+        self.qr_hits.iter().enumerate().find_map(|(idx, hit)| {
+            let qr_rect = qr_hit_logical_rect(hit, rect, crop_size)?;
+            rect_contains(qr_rect, px, py).then_some(idx)
+        })
+    }
+
+    /// Cycle `active_qr_idx` when scrolling the mouse wheel over the multi-QR pill.
+    ///
+    /// Returns `true` when the wheel event was consumed (`qr_hits.len() > 1`).
+    pub(crate) fn cycle_active_qr(&mut self, steps: f32) -> bool {
+        if self.standalone
+            || self.live_mode
+            || self.deck_mode != crate::wayland::toolbar::DeckMode::Photo
+            || self.qr_hits.len() <= 1
+            || !steps.is_finite()
+            || steps.abs() < 1e-4
+        {
+            return false;
+        }
+        // Standard wheel detent: scroll down (`steps < 0`) advances to next QR,
+        // scroll up (`steps > 0`) moves to previous QR.
+        self.qr_scroll_accum -= steps;
+        if self.qr_scroll_accum.abs() < 1.0 {
+            return true;
+        }
+        let forward = self.qr_scroll_accum > 0.0;
+        self.qr_scroll_accum = 0.0;
+        let len = self.qr_hits.len();
+        let cur = self.active_qr_idx.min(len - 1);
+        self.active_qr_idx = if forward {
+            (cur + 1) % len
+        } else {
+            (cur + len - 1) % len
+        };
+        if let Some(idx) = self.selected_monitor_idx() {
+            self.mark_dirty(idx);
+        }
+        true
+    }
+
     /// Compute the floating QR action pill layout for the active Photo selection, if any.
     pub(crate) fn qr_pill_layout(&self, monitor_idx: usize, rect: RectI) -> Option<QrPillLayout> {
         if self.standalone
@@ -461,7 +655,9 @@ impl crate::wayland::overlay::CaptureOverlay {
         {
             return None;
         }
-        let primary = self.qr_hits.first()?;
+        let anchor = self.qr_hits.first()?;
+        let active_idx = self.active_qr_idx.min(self.qr_hits.len() - 1);
+        let active = self.qr_hits.get(active_idx)?;
         let mon = self.monitors.get(monitor_idx)?;
         let tb = self.toolbar_layout(monitor_idx, rect);
         let mut avoid = Vec::with_capacity(7);
@@ -489,8 +685,11 @@ impl crate::wayland::overlay::CaptureOverlay {
             .as_ref()
             .filter(|(m, r, _)| *m == monitor_idx && *r == rect)
             .map(|(_, _, img)| (img.width, img.height));
-        Some(compute_qr_pill_layout_for_crop(
-            primary,
+        Some(compute_qr_pill_layout_multi(
+            active,
+            anchor,
+            active_idx,
+            self.qr_hits.len(),
             rect,
             crop_size,
             mon.logical_w,

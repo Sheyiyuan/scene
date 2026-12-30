@@ -47,6 +47,13 @@ impl CaptureOverlay {
             self.update_hover_state(monitor_idx, pos);
             return true;
         }
+        if !layout.contains_any_capsule(pos.0, pos.1)
+            && self.hit_test_qr_pill(monitor_idx, rect, pos).is_some()
+            && self.cycle_active_qr(steps)
+        {
+            self.update_hover_state(monitor_idx, pos);
+            return true;
+        }
         false
     }
     /// Return `true` when the Delay Timer Popover's custom numeric input currently has focus.

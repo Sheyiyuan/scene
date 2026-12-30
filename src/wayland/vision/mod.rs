@@ -23,7 +23,7 @@ use crate::{
 pub use pin_ocr::PinOcrOverlay;
 pub use qr_pill::{
     QR_PILL_H, QrPillHit, QrPillLayout, compute_qr_pill_layout, compute_qr_pill_layout_for_crop,
-    draw_qr_brackets, qr_hit_logical_rect,
+    compute_qr_pill_layout_multi, draw_qr_focus_bracket, qr_hit_logical_rect,
 };
 pub use worker::{VisionOcrCompletion, VisionTarget, VisionWorker};
 

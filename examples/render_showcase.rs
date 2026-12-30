@@ -21,7 +21,7 @@ use scene::{
             ColorChannel, DeckMode, DelayPopoverState, RecordPopoverState, ToolbarLayout,
             ToolbarMode, ToolbarState, rgb_to_hsv,
         },
-        vision::{compute_qr_pill_layout_for_crop, draw_qr_brackets},
+        vision::{QrPillHit, compute_qr_pill_layout_for_crop, draw_qr_focus_bracket},
     },
 };
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
@@ -678,11 +678,11 @@ fn render_mode(mode: ThemeMode, out_path: &Path, qr_img: Option<&RgbaImage>) {
     );
     let _ = layout.draw(&mut pixmap, &tb_state, None, &mut text, SCALE);
 
-    // 8. Real Auto-QR Detection + Real 4-corner QR Scanner Brackets + Real QrPillLayout!
+    // 8. Real Auto-QR Detection + Focused 4-corner Lock Bracket + Hovered QrPillLayout!
     let qr_hits = decode_qr_rgba(&crop_img);
     if let Some(primary) = qr_hits.first() {
         let crop_size = (crop_img.width, crop_img.height);
-        draw_qr_brackets(&mut pixmap, &qr_hits, sel, crop_size, SCALE);
+        draw_qr_focus_bracket(&mut pixmap, primary, sel, crop_size, SCALE);
         let mut avoid = vec![(dim_x, dim_y, dim_w, dim_h)];
         if let Some(r) = layout.deck_rect {
             avoid.push(r);
@@ -701,7 +701,7 @@ fn render_mode(mode: ThemeMode, out_path: &Path, qr_img: Option<&RgbaImage>) {
         );
         qr_pill.draw(
             &mut pixmap,
-            None,
+            Some(QrPillHit::Copy),
             LOGICAL_W as f32,
             LOGICAL_H as f32,
             &mut text,

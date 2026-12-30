@@ -299,6 +299,40 @@ fn decode_qr_rgba_decodes_normal_and_inverted_url_and_wifi() {
 }
 
 #[test]
+fn decode_qr_rgba_decodes_mixed_normal_and_inverted_in_same_image() {
+    let normal_qr = render_qr_rgba(&encode_qr_v1_l(b"https://a.co"), 6, 4, false);
+    let inverted_qr = render_qr_rgba(&encode_qr_v1_l(b"WIFI:S:A;P:1;;"), 6, 4, true);
+    let gap = 32u32;
+    let width = normal_qr.width + gap + inverted_qr.width;
+    let height = normal_qr.height.max(inverted_qr.height);
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    for px in pixels.as_chunks_mut::<4>().0 {
+        *px = [120, 124, 132, 255];
+    }
+    let blit = |dst: &mut [u8], src: &RgbaImage, ox: u32, oy: u32| {
+        for y in 0..src.height {
+            let src_row = (y * src.width * 4) as usize;
+            let dst_row = (((oy + y) * width + ox) * 4) as usize;
+            let len = (src.width * 4) as usize;
+            dst[dst_row..dst_row + len].copy_from_slice(&src.pixels[src_row..src_row + len]);
+        }
+    };
+    blit(&mut pixels, &normal_qr, 0, 0);
+    blit(&mut pixels, &inverted_qr, normal_qr.width + gap, 0);
+
+    let mixed = RgbaImage::new(width, height, pixels).unwrap();
+    let hits = decode_qr_rgba(&mixed);
+    assert_eq!(hits.len(), 2, "expected both normal and inverted QR hits");
+
+    let url_hit = hits.iter().find(|h| h.content == "https://a.co").unwrap();
+    let wifi_hit = hits.iter().find(|h| h.content == "WIFI:S:A;P:1;;").unwrap();
+    assert_eq!(url_hit.kind, QrKind::Url);
+    assert_eq!(wifi_hit.kind, QrKind::Wifi);
+    assert!(url_hit.px_rect[2] <= normal_qr.width as i32);
+    assert!(wifi_hit.px_rect[0] >= (normal_qr.width + gap) as i32);
+}
+
+#[test]
 fn decode_qr_rgba_returns_empty_for_blank_and_noise_images() {
     let blank = RgbaImage::new(64, 64, vec![255u8; 64 * 64 * 4]).unwrap();
     assert!(decode_qr_rgba(&blank).is_empty());
