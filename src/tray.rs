@@ -5,7 +5,9 @@ use std::thread::{self, JoinHandle};
 
 use ksni::menu::{CheckmarkItem, StandardItem};
 use ksni::{Icon, MenuItem, ToolTip, Tray, TrayMethods};
-use tiny_skia::{FillRule, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{
+    FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, Transform,
+};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::action::Action;
@@ -36,7 +38,7 @@ enum TrayCommand {
 struct SceneTray {
     tx: calloop::channel::Sender<Action>,
     snapshot: TraySnapshot,
-    icon: Icon,
+    icons: Vec<Icon>,
 }
 
 impl SceneTray {
@@ -55,7 +57,7 @@ impl Tray for SceneTray {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        vec![self.icon.clone()]
+        self.icons.clone()
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -73,7 +75,7 @@ impl Tray for SceneTray {
             };
             return ToolTip {
                 icon_name: String::new(),
-                icon_pixmap: vec![self.icon.clone()],
+                icon_pixmap: self.icons.clone(),
                 title,
                 description,
             };
@@ -92,7 +94,7 @@ impl Tray for SceneTray {
         };
         ToolTip {
             icon_name: String::new(),
-            icon_pixmap: vec![self.icon.clone()],
+            icon_pixmap: self.icons.clone(),
             title: "Scene".into(),
             description,
         }
@@ -270,7 +272,7 @@ impl TrayHandle {
                     let tray = SceneTray {
                         tx,
                         snapshot: TraySnapshot::default(),
-                        icon: render_tray_icon(),
+                        icons: render_tray_icons(),
                     };
                     let handle = match tray.spawn().await {
                         Ok(h) => {
@@ -338,69 +340,136 @@ impl Drop for TrayHandle {
     }
 }
 
-/// Render the 32x32 Scene unified 11-hole 5-petal hairpin emblem (matching `assets/scene.svg`)
-/// on a transparent canvas as big-endian straight-alpha ARGB32 (`[A, R, G, B]`).
+/// Render the full Scene app logo (`assets/scene.svg`: dark faceted rounded-square tile,
+/// four lime viewfinder corners, 11-hole ivory 5-petal hairpin emblem, and warm gold stamen)
+/// at both 32x32 and 64x64 for crisp HiDPI system tray rendering.
+pub fn render_tray_icons() -> Vec<Icon> {
+    vec![render_tray_icon_sized(32), render_tray_icon_sized(64)]
+}
+
+/// Render the full Scene app logo (`assets/scene.svg`) at 32x32 as big-endian ARGB32 (`[A, R, G, B]`).
 pub fn render_tray_icon() -> Icon {
-    const SIZE: u32 = 32;
-    const CENTER_SRC: f32 = 256.0;
-    const CENTER_DST: f32 = 16.0;
-    // Outer petal tips reach radius ~169.3 in 512x512 SVG space; map to ~14.5 px radius in 32x32.
-    const SCALE: f32 = 14.5 / 170.0;
-    const OFFSET: f32 = CENTER_DST - CENTER_SRC * SCALE;
-    // Ivory white body (#f4f3ec) matching `assets/scene.svg`.
-    const IVORY_WHITE: (u8, u8, u8, u8) = (244, 243, 236, 255);
+    render_tray_icon_sized(32)
+}
 
-    let mut pixmap = Pixmap::new(SIZE, SIZE).expect("32x32 tray pixmap allocation");
-    let xf = Transform::from_row(SCALE, 0.0, 0.0, SCALE, OFFSET, OFFSET);
+/// Render the full Scene app logo (`assets/scene.svg`) into a square `size x size` ARGB32 icon.
+pub fn render_tray_icon_sized(size: u32) -> Icon {
+    let scale = size as f32 / 512.0;
+    let xf = Transform::from_scale(scale, scale);
 
-    // 1. Subtle dark charcoal outer rim so ivory petals stay crisp on both dark and light panels,
-    //    without encroaching on the 11 transparent cutouts.
-    if let Some(outer_path) = build_hairpin_outer_path() {
-        let mut rim_paint = Paint {
-            anti_alias: true,
-            ..Paint::default()
-        };
-        rim_paint.set_color_rgba8(20, 22, 26, 92);
-        let rim_stroke = Stroke {
-            width: 0.9 / SCALE,
+    let mut pixmap = Pixmap::new(size, size).expect("tray pixmap allocation");
+
+    // Clip mask matching `<rect x="32" y="32" width="448" height="448" rx="108"/>` in `assets/scene.svg`.
+    let tile_path =
+        build_rounded_rect_path(32.0, 32.0, 448.0, 448.0, 108.0).expect("rounded tile path");
+    let mut clip_mask = Mask::new(size, size).expect("tray clip mask allocation");
+    clip_mask.fill_path(&tile_path, FillRule::Winding, true, xf);
+
+    // 1. Dark base tile (#1a1d24).
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    paint.set_color_rgba8(26, 29, 36, 255);
+    pixmap.fill_path(&tile_path, &paint, FillRule::Winding, xf, Some(&clip_mask));
+
+    // 2. Faceted diagonal shading polygons (#12141a bottom-left, #232731 top-right).
+    if let Some(bl_tri) = build_triangle_path((32.0, 296.0), (244.0, 480.0), (32.0, 480.0)) {
+        paint.set_color_rgba8(18, 20, 26, 255);
+        pixmap.fill_path(&bl_tri, &paint, FillRule::Winding, xf, Some(&clip_mask));
+    }
+    if let Some(tr_tri) = build_triangle_path((244.0, 32.0), (480.0, 32.0), (480.0, 268.0)) {
+        paint.set_color_rgba8(35, 39, 49, 255);
+        pixmap.fill_path(&tr_tri, &paint, FillRule::Winding, xf, Some(&clip_mask));
+    }
+
+    // 3. Four lime viewfinder corner brackets (#c8f526, opacity 0.86).
+    if let Some(corners) = build_viewfinder_corners_path() {
+        paint.set_color_rgba8(200, 245, 38, 219);
+        let stroke = Stroke {
+            width: 10.0_f32.max(1.25 / scale),
+            line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
-        pixmap.stroke_path(&outer_path, &rim_paint, &rim_stroke, xf, None);
+        pixmap.stroke_path(&corners, &paint, &stroke, xf, Some(&clip_mask));
     }
 
-    // 2. Unified 5-petal silhouette minus 5 outer almond holes, 5 inner 36°-offset almond holes,
-    //    and 1 center circular hole using EvenOdd single-pass anti-aliasing.
+    // 4. Unified 11-hole 5-petal ivory hairpin emblem (#f4f3ec).
     if let Some(body_path) = build_hairpin_body_with_holes_path() {
-        let mut ivory_paint = Paint {
-            anti_alias: true,
-            ..Paint::default()
-        };
-        ivory_paint.set_color_rgba8(IVORY_WHITE.0, IVORY_WHITE.1, IVORY_WHITE.2, IVORY_WHITE.3);
-        pixmap.fill_path(&body_path, &ivory_paint, FillRule::EvenOdd, xf, None);
+        paint.set_color_rgba8(244, 243, 236, 255);
+        pixmap.fill_path(&body_path, &paint, FillRule::EvenOdd, xf, Some(&clip_mask));
     }
 
-    // 3. Brand hairpin stamen dot (#c8f526) centered in the hub hole (matches `assets/scene.svg`).
-    const HAIRPIN_STAMEN_LIME: (u8, u8, u8, u8) = (200, 245, 38, 255);
-    if let Some(stamen) = PathBuilder::from_circle(CENTER_SRC, CENTER_SRC, 11.5) {
-        let mut stamen_paint = Paint {
-            anti_alias: true,
-            ..Paint::default()
-        };
-        stamen_paint.set_color_rgba8(
-            HAIRPIN_STAMEN_LIME.0,
-            HAIRPIN_STAMEN_LIME.1,
-            HAIRPIN_STAMEN_LIME.2,
-            HAIRPIN_STAMEN_LIME.3,
-        );
-        pixmap.fill_path(&stamen, &stamen_paint, FillRule::Winding, xf, None);
+    // 5. Warm gold center stamen dot (#f5b82e, r=7.71 in 512 space; keep >= 1.1px readable).
+    let stamen_r = 7.71_f32.max(1.1 / scale);
+    if let Some(stamen) = PathBuilder::from_circle(256.0, 256.0, stamen_r) {
+        paint.set_color_rgba8(245, 184, 46, 255);
+        pixmap.fill_path(&stamen, &paint, FillRule::Winding, xf, Some(&clip_mask));
     }
+
+    // 6. Subtle rim highlight so the dark rounded tile stays crisp on pitch-black panels.
+    paint.set_color_rgba8(255, 255, 255, 32);
+    let rim_stroke = Stroke {
+        width: 0.9 / scale,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&tile_path, &paint, &rim_stroke, xf, Some(&clip_mask));
 
     Icon {
-        width: SIZE as i32,
-        height: SIZE as i32,
+        width: size as i32,
+        height: size as i32,
         data: premul_rgba_to_straight_argb32_be(pixmap.data()),
     }
+}
+
+fn build_rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let r = r.min(w * 0.5).min(h * 0.5);
+    let k = r * 0.552_284_8;
+    let x1 = x + w;
+    let y1 = y + h;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x1 - r, y);
+    pb.cubic_to(x1 - r + k, y, x1, y + r - k, x1, y + r);
+    pb.line_to(x1, y1 - r);
+    pb.cubic_to(x1, y1 - r + k, x1 - r + k, y1, x1 - r, y1);
+    pb.line_to(x + r, y1);
+    pb.cubic_to(x + r - k, y1, x, y1 - r + k, x, y1 - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn build_triangle_path(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    pb.move_to(p0.0, p0.1);
+    pb.line_to(p1.0, p1.1);
+    pb.line_to(p2.0, p2.1);
+    pb.close();
+    pb.finish()
+}
+
+fn build_viewfinder_corners_path() -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    pb.move_to(84.0, 120.0);
+    pb.line_to(84.0, 84.0);
+    pb.line_to(120.0, 84.0);
+
+    pb.move_to(392.0, 84.0);
+    pb.line_to(428.0, 84.0);
+    pb.line_to(428.0, 120.0);
+
+    pb.move_to(428.0, 392.0);
+    pb.line_to(428.0, 428.0);
+    pb.line_to(392.0, 428.0);
+
+    pb.move_to(120.0, 428.0);
+    pb.line_to(84.0, 428.0);
+    pb.line_to(84.0, 392.0);
+    pb.finish()
 }
 
 /// Push the continuous 5-petal rounded silhouette (`-96°` rotated, `512x512` space from `assets/scene.svg`).
@@ -417,12 +486,6 @@ fn push_hairpin_outer_contour(pb: &mut PathBuilder) {
     pb.cubic_to(135.05, 290.68, 92.61, 254.57, 90.38, 220.80);
     pb.cubic_to(106.16, 190.85, 159.61, 175.12, 198.67, 192.33);
     pb.close();
-}
-
-fn build_hairpin_outer_path() -> Option<Path> {
-    let mut pb = PathBuilder::new();
-    push_hairpin_outer_contour(&mut pb);
-    pb.finish()
 }
 
 fn build_hairpin_body_with_holes_path() -> Option<Path> {
@@ -584,49 +647,68 @@ mod tests {
     }
 
     #[test]
-    fn tray_icon_is_valid_32x32_argb32() {
-        let icon = render_tray_icon();
-        assert_eq!(icon.width, 32);
-        assert_eq!(icon.height, 32);
-        assert_eq!(icon.data.len(), 32 * 32 * 4);
+    fn tray_icon_renders_full_app_logo_at_32_and_64() {
+        let icons = render_tray_icons();
+        assert_eq!(icons.len(), 2);
+        assert_eq!((icons[0].width, icons[0].height), (32, 32));
+        assert_eq!((icons[1].width, icons[1].height), (64, 64));
 
-        // All 4 outer corners must remain fully transparent (A == 0).
-        for (x, y) in [(0, 0), (31, 0), (0, 31), (31, 31)] {
-            let off = (y * 32 + x) * 4;
-            assert_eq!(icon.data[off], 0, "corner ({x}, {y}) should be transparent");
+        for icon in &icons {
+            let size = icon.width as usize;
+            assert_eq!(icon.data.len(), size * size * 4);
+
+            // Outer 4 corners remain strictly transparent (rounded tile inset at 32/512).
+            for (x, y) in [(0, 0), (size - 1, 0), (0, size - 1), (size - 1, size - 1)] {
+                let off = (y * size + x) * 4;
+                assert_eq!(icon.data[off], 0, "corner ({x}, {y}) should be transparent");
+            }
+
+            let (pixels, _) = icon.data.as_chunks::<4>();
+            // Dark rounded tile pixels must cover substantial interior area.
+            let dark_tile_pixels = pixels
+                .iter()
+                .filter(|p| p[0] >= 240 && p[1] <= 50 && p[2] <= 55 && p[3] <= 65)
+                .count();
+            assert!(
+                dark_tile_pixels >= size * size / 5,
+                "expected dark faceted tile pixels at {size}px, got {dark_tile_pixels}"
+            );
+
+            // Ivory white hairpin petals must be clearly visible.
+            let ivory_pixels = pixels
+                .iter()
+                .filter(|p| p[0] >= 220 && p[1] >= 220 && p[2] >= 220 && p[3] >= 210)
+                .count();
+            assert!(
+                ivory_pixels >= size * size / 16,
+                "expected substantial ivory petal body at {size}px, got {ivory_pixels}"
+            );
+
+            // Lime viewfinder corner brackets (#c8f526) must be present.
+            let lime_pixels = pixels
+                .iter()
+                .filter(|p| p[0] >= 180 && p[2] > p[1] && p[1] >= 110 && p[3] <= 90)
+                .count();
+            assert!(
+                lime_pixels >= 8,
+                "expected lime viewfinder corner brackets at {size}px, got {lime_pixels}"
+            );
+
+            // Center pixel must display the warm gold stamen (#f5b82e) from assets/scene.svg.
+            let mid = size / 2;
+            let center = (mid * size + mid) * 4;
+            let [ca, cr, cg, cb] = [
+                icon.data[center],
+                icon.data[center + 1],
+                icon.data[center + 2],
+                icon.data[center + 3],
+            ];
+            assert!(ca >= 180, "center stamen alpha too low at {size}px: {ca}");
+            assert!(
+                cr > cg && cg > cb && cr >= 150 && cb <= 100,
+                "center stamen should be warm gold at {size}px, got ARGB=[{ca}, {cr}, {cg}, {cb}]"
+            );
         }
-
-        // Non-transparent coverage should match a hollow 5-petal emblem (not empty, not solid box).
-        let (pixels, _) = icon.data.as_chunks::<4>();
-        let non_transparent = pixels.iter().filter(|p| p[0] > 0).count();
-        assert!(
-            (250..=750).contains(&non_transparent),
-            "unexpected non-transparent pixel count: {non_transparent}"
-        );
-
-        // Ivory white petal pixels must be present.
-        let ivory_pixels = pixels
-            .iter()
-            .filter(|p| p[0] >= 220 && p[1] >= 220 && p[2] >= 220 && p[3] >= 210)
-            .count();
-        assert!(
-            ivory_pixels >= 120,
-            "expected substantial ivory petal body, got {ivory_pixels}"
-        );
-
-        // Center pixel (16, 16) must display the fluorescent Scene lime stamen (#c8f526).
-        let center = (16 * 32 + 16) * 4;
-        let [ca, cr, cg, cb] = [
-            icon.data[center],
-            icon.data[center + 1],
-            icon.data[center + 2],
-            icon.data[center + 3],
-        ];
-        assert!(ca >= 150, "center stamen alpha too low: {ca}");
-        assert!(
-            cg > cr && cr > cb && cb < 100,
-            "center stamen should be fluorescent lime, got ARGB=[{ca}, {cr}, {cg}, {cb}]"
-        );
     }
 
     #[test]
@@ -642,7 +724,7 @@ mod tests {
                 capture_show_cursor: true,
                 ..TraySnapshot::default()
             },
-            icon: render_tray_icon(),
+            icons: render_tray_icons(),
         };
 
         // Idle state: tooltip is "Scene", menu includes "区域录屏" and checked "截图包含鼠标光标".
