@@ -385,6 +385,9 @@ impl DaemonState {
                     ov.nudge(1, 0, false);
                 }
             }
+            Action::OverlayOcr | Action::OverlayQr => {
+                // Wired in SC-007 Stage 2 (overlay OCR and QR workflow).
+            }
 
             // ── Pin actions ──────────────────────────────────────────────────
             Action::PinCopy => {
@@ -538,6 +541,9 @@ impl DaemonState {
                     }
                     self.remove_pin(pin_id);
                 }
+            }
+            Action::PinOcr | Action::PinQr => {
+                // Wired in SC-007 Stage 2 (pin OCR and QR workflow).
             }
 
             // ── Shared Annotate actions ──────────────────────────────────────

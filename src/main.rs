@@ -1,296 +1,29 @@
 //! `scene` first-class CLI and Wayland daemon entrypoint.
 
+mod cli;
+
 use std::env;
-use std::fs;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use serde_json::{Value, json};
+use clap::Parser;
+use serde_json::Value;
 
-use scene::action::{Action, ActionScope, KeyStroke, Keymap};
-use scene::history::{HistoryKind, HistorySummary};
+use crate::cli::{
+    Cli, Commands, PinsCommand, RecordSubcommand, print_actions, print_history, print_pins_list,
+    print_status, resolve_cli_path,
+};
+use scene::action::Action;
 use scene::protocol::{
     AnnotateSource, CaptureCommand, CaptureDelivery, CaptureMode, DaemonRequest, DaemonStatus,
-    PinSource, PinSummary, RecordCommand, RpcClient, RpcError, base64_encode, default_socket_path,
+    PinSource, RecordCommand, RpcClient, RpcError, base64_encode, default_socket_path,
 };
-use scene::record::{AudioMode, RecordFormat};
 
 const AUTOSTART_TIMEOUT: Duration = Duration::from_millis(2500);
 const AUTOSTART_POLL: Duration = Duration::from_millis(50);
-
-#[derive(Debug, Parser)]
-#[command(
-    name = "scene",
-    version,
-    about = "Wayland-native screenshot, screen-pinning, and vector annotation tool built on skypath-core"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Commands,
-}
-
-#[derive(Debug, Subcommand)]
-enum Commands {
-    /// Run the resident Wayland daemon (tray, GlobalShortcuts, Unix RPC, pins, IME)
-    Daemon,
-    /// Capture screen region, active window, or full display
-    Capture(CaptureArgs),
-    /// Start interactive vertical scroll capture (`scene capture --scroll` alias)
-    Scroll,
-    /// Record screen region or full display to MP4, GIF, WebP, or WebM
-    Record(RecordArgs),
-    /// Annotate an existing PNG file, stdin PNG (`-`), or history entry in a standalone window
-    Annotate(AnnotateArgs),
-    /// Pin an image, text card, or history item onto the desktop
-    Pin(PinArgs),
-    /// Manage active floating pin windows
-    Pins(PinsArgs),
-    /// List the recent in-memory capture and closed-pin history (up to 20 entries)
-    History {
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Trigger any semantic action by ID (see `scene actions`)
-    Trigger {
-        /// Semantic action identifier (e.g. `capture.region`, `pin.reopen_last`)
-        action_id: String,
-    },
-    /// List all semantic actions and their current keymap bindings (offline, no daemon needed)
-    Actions {
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show daemon status without auto-starting it
-    Status {
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Clear saved ScreenCast authorization and re-select displays
-    Reauth,
-    /// Stop the running daemon cleanly
-    Quit,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliCaptureMode {
-    Region,
-    Window,
-    Screen,
-}
-
-impl From<CliCaptureMode> for CaptureMode {
-    fn from(value: CliCaptureMode) -> Self {
-        match value {
-            CliCaptureMode::Region => Self::Region,
-            CliCaptureMode::Window => Self::Window,
-            CliCaptureMode::Screen => Self::Screen,
-        }
-    }
-}
-
-#[derive(Debug, Args)]
-struct CaptureArgs {
-    /// Capture mode
-    #[arg(long, value_enum, default_value_t = CliCaptureMode::Region)]
-    mode: CliCaptureMode,
-
-    /// Delay in seconds before freezing/capturing
-    #[arg(long, value_name = "SECS", default_value_t = 0)]
-    delay: u64,
-
-    /// Copy captured result directly to clipboard
-    #[arg(long, group = "delivery")]
-    copy: bool,
-
-    /// Pin captured result directly onto the desktop
-    #[arg(long, group = "delivery")]
-    pin: bool,
-
-    /// Save captured result directly to a PNG file
-    #[arg(long, value_name = "PATH", group = "delivery")]
-    save: Option<PathBuf>,
-
-    /// Open capture overlay directly in vertical scroll capture mode
-    #[arg(long, group = "delivery")]
-    scroll: bool,
-
-    /// Include system mouse cursor in screenshot
-    #[arg(long, conflicts_with = "no_cursor")]
-    cursor: bool,
-
-    /// Exclude system mouse cursor from screenshot
-    #[arg(long = "no-cursor", conflicts_with = "cursor")]
-    no_cursor: bool,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliRecordFormat {
-    Mp4,
-    Gif,
-    Webp,
-    Webm,
-}
-
-impl From<CliRecordFormat> for RecordFormat {
-    fn from(value: CliRecordFormat) -> Self {
-        match value {
-            CliRecordFormat::Mp4 => Self::Mp4,
-            CliRecordFormat::Gif => Self::Gif,
-            CliRecordFormat::Webp => Self::Webp,
-            CliRecordFormat::Webm => Self::Webm,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliAudioMode {
-    None,
-    System,
-    Mic,
-    Both,
-}
-
-impl From<CliAudioMode> for AudioMode {
-    fn from(value: CliAudioMode) -> Self {
-        match value {
-            CliAudioMode::None => Self::None,
-            CliAudioMode::System => Self::System,
-            CliAudioMode::Mic => Self::Mic,
-            CliAudioMode::Both => Self::Both,
-        }
-    }
-}
-
-#[derive(Debug, Args)]
-struct RecordArgs {
-    #[command(subcommand)]
-    action: Option<RecordSubcommand>,
-
-    /// Select a screen region to record (default)
-    #[arg(long, group = "record_mode")]
-    region: bool,
-
-    /// Record the primary screen immediately
-    #[arg(long, group = "record_mode")]
-    screen: bool,
-
-    /// Output format: mp4, gif, webp, or webm
-    #[arg(long, value_enum)]
-    format: Option<CliRecordFormat>,
-
-    /// Target frame rate (5..=120)
-    #[arg(long, value_name = "FPS")]
-    fps: Option<u32>,
-
-    /// Audio capture mode: none, system, mic, or both
-    #[arg(long, value_enum)]
-    audio: Option<CliAudioMode>,
-
-    /// Include mouse cursor in recording
-    #[arg(long, conflicts_with = "no_cursor")]
-    cursor: bool,
-
-    /// Hide mouse cursor in recording
-    #[arg(long = "no-cursor", conflicts_with = "cursor")]
-    no_cursor: bool,
-
-    /// Explicit output file path
-    #[arg(short = 'o', long = "out", value_name = "FILE")]
-    out: Option<PathBuf>,
-}
-
-#[derive(Debug, Subcommand)]
-enum RecordSubcommand {
-    /// Stop the active screen recording and finalize the output file
-    Stop,
-    /// Pause or resume the active screen recording
-    Pause,
-    /// Cancel the active screen recording and discard temporary files
-    Cancel,
-}
-
-#[derive(Debug, Args)]
-struct AnnotateArgs {
-    /// PNG file path, or `-` to read PNG bytes from stdin
-    #[arg(
-        value_name = "SOURCE",
-        required_unless_present = "history",
-        conflicts_with = "history"
-    )]
-    source: Option<String>,
-
-    /// Annotate an existing entry from the in-memory history by ID (see `scene history`)
-    #[arg(long, value_name = "ID")]
-    history: Option<u64>,
-
-    /// Default Enter action: copy annotated image to clipboard
-    #[arg(long, group = "delivery")]
-    copy: bool,
-
-    /// Default Enter action: pin annotated image onto desktop
-    #[arg(long, group = "delivery")]
-    pin: bool,
-
-    /// Default Enter/Save action: write annotated PNG to PATH
-    #[arg(long, value_name = "PATH", group = "delivery")]
-    save: Option<PathBuf>,
-}
-
-#[derive(Debug, Args)]
-struct PinArgs {
-    /// Pin current clipboard PNG image or plain text (default)
-    #[arg(long, group = "source")]
-    clipboard: bool,
-
-    /// Pin a local PNG file
-    #[arg(long, value_name = "PATH", group = "source")]
-    file: Option<PathBuf>,
-
-    /// Render plain text as a dark SkyPath card and pin it
-    #[arg(long, value_name = "STR", group = "source")]
-    text: Option<String>,
-
-    /// Reopen the most recent capture or closed pin (preserving vector annotations)
-    #[arg(long, group = "source")]
-    last: bool,
-
-    /// Reopen a specific history entry by ID (see `scene history`)
-    #[arg(long, value_name = "ID", group = "source")]
-    history: Option<u64>,
-}
-
-#[derive(Debug, Args)]
-struct PinsArgs {
-    #[command(subcommand)]
-    action: PinsCommand,
-
-    /// Emit machine-readable JSON
-    #[arg(long, global = true)]
-    json: bool,
-}
-
-#[derive(Debug, Subcommand)]
-enum PinsCommand {
-    /// List all active pin windows
-    List,
-    /// Hide all pin windows
-    Hide,
-    /// Show all hidden pin windows
-    Show,
-    /// Toggle visibility of all pin windows
-    Toggle,
-    /// Close and clear all pin windows
-    Clear,
-    /// Disable click-through ghost mode on all pins
-    Unghost,
-}
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -507,41 +240,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&val)?);
             } else if matches!(args.action, PinsCommand::List) {
-                let pins: Vec<PinSummary> = serde_json::from_value(val)?;
-                if pins.is_empty() {
-                    println!("No active pins.");
-                } else {
-                    println!(
-                        "{:<5} {:<13} {:<11} {:<6} {:<6} FLAGS",
-                        "ID", "POS", "SIZE", "ZOOM", "ALPHA"
-                    );
-                    for p in pins {
-                        let mut flags = Vec::new();
-                        if !p.visible {
-                            flags.push("hidden");
-                        }
-                        if p.ghost {
-                            flags.push("ghost");
-                        }
-                        if p.collapsed {
-                            flags.push("collapsed");
-                        }
-                        let flags_str = if flags.is_empty() {
-                            "-".to_owned()
-                        } else {
-                            flags.join(",")
-                        };
-                        println!(
-                            "{:<5} {:<13} {:<11} {:<6} {:<6} {}",
-                            p.id,
-                            format!("({},{})", p.x, p.y),
-                            format!("{}x{}", p.width, p.height),
-                            format!("{}%", (p.zoom * 100.0).round() as u32),
-                            format!("{}%", (p.alpha * 100.0).round() as u32),
-                            flags_str
-                        );
-                    }
-                }
+                print_pins_list(val)?;
             } else {
                 let status: DaemonStatus = serde_json::from_value(val)?;
                 println!(
@@ -562,168 +261,6 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
-}
-
-fn resolve_cli_path(path: &Path) -> io::Result<PathBuf> {
-    if path.is_absolute() {
-        return Ok(path.to_path_buf());
-    }
-    if let Ok(canon) = fs::canonicalize(path) {
-        return Ok(canon);
-    }
-    Ok(env::current_dir()?.join(path))
-}
-
-fn print_actions(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let keymap = Keymap::load_default_path();
-    if as_json {
-        let items: Vec<Value> = Action::all()
-            .iter()
-            .map(|&a| {
-                let shortcuts: Vec<String> = keymap
-                    .shortcuts_for(a)
-                    .iter()
-                    .map(KeyStroke::to_label)
-                    .collect();
-                json!({
-                    "id": a.id(),
-                    "scope": a.scope(),
-                    "description": a.description(),
-                    "shortcuts": shortcuts,
-                })
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&items)?);
-    } else {
-        println!(
-            "{:<28} {:<10} {:<22} DESCRIPTION",
-            "ACTION ID", "SCOPE", "SHORTCUTS"
-        );
-        for &a in Action::all() {
-            let scope = match a.scope() {
-                ActionScope::Global => "global",
-                ActionScope::Overlay => "overlay",
-                ActionScope::Pin => "pin",
-                ActionScope::Annotate => "annotate",
-                ActionScope::Scroll => "scroll",
-            };
-            let shortcuts: Vec<String> = keymap
-                .shortcuts_for(a)
-                .iter()
-                .map(KeyStroke::to_label)
-                .collect();
-            let sc = if shortcuts.is_empty() {
-                "-".to_owned()
-            } else {
-                shortcuts.join(", ")
-            };
-            println!(
-                "{:<28} {:<10} {:<22} {}",
-                a.id(),
-                scope,
-                sc,
-                a.description()
-            );
-        }
-    }
-    Ok(())
-}
-
-fn print_history(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let sock = default_socket_path();
-    match RpcClient::send_request(&sock, &DaemonRequest::HistoryList) {
-        Ok(val) => {
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&val)?);
-            } else {
-                let entries: Vec<HistorySummary> = serde_json::from_value(val)?;
-                if entries.is_empty() {
-                    println!("No history entries.");
-                } else {
-                    println!(
-                        "{:<5} {:<11} {:<12} {:<10} LABEL",
-                        "ID", "KIND", "SIZE", "ANNOTATED"
-                    );
-                    for entry in entries {
-                        let kind = match entry.kind {
-                            HistoryKind::Capture => "capture",
-                            HistoryKind::ClosedPin => "closed_pin",
-                        };
-                        let ann = if entry.has_annotations { "yes" } else { "no" };
-                        println!(
-                            "{:<5} {:<11} {:<12} {:<10} {}",
-                            entry.id,
-                            kind,
-                            format!("{}x{}", entry.width, entry.height),
-                            ann,
-                            entry.label
-                        );
-                    }
-                }
-            }
-            Ok(())
-        }
-        Err(RpcError::DaemonNotRunning(_)) => {
-            if as_json {
-                println!("[]");
-            } else {
-                println!("No history entries (daemon is not running).");
-            }
-            Ok(())
-        }
-        Err(err) => Err(Box::new(err)),
-    }
-}
-
-fn print_status(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let sock = default_socket_path();
-    match RpcClient::send_request(&sock, &DaemonRequest::Status) {
-        Ok(val) => {
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&val)?);
-            } else {
-                let status: DaemonStatus = serde_json::from_value(val)?;
-                println!(
-                    "running: true (pid {})\npins: {} (ghost: {}, hidden: {})\nhistory: {}\noverlay_active: {}\nrecording: {} (paused: {}, elapsed: {}s)\nscrolling: {}\ncapture_show_cursor: {}",
-                    status.pid,
-                    status.pin_count,
-                    status.ghost_count,
-                    status.hidden,
-                    status.history_count,
-                    status.overlay_active,
-                    status.recording,
-                    status.recording_paused,
-                    status.recording_elapsed_secs,
-                    status.scrolling,
-                    status.capture_show_cursor,
-                );
-            }
-            Ok(())
-        }
-        Err(RpcError::DaemonNotRunning(_)) => {
-            let offline = DaemonStatus {
-                running: false,
-                pid: 0,
-                pin_count: 0,
-                ghost_count: 0,
-                hidden: false,
-                overlay_active: false,
-                history_count: 0,
-                recording: false,
-                recording_paused: false,
-                recording_elapsed_secs: 0,
-                capture_show_cursor: false,
-                scrolling: false,
-            };
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&offline)?);
-            } else {
-                println!("running: false");
-            }
-            Ok(())
-        }
-        Err(err) => Err(Box::new(err)),
-    }
 }
 
 fn send_with_autostart(sock: &Path, req: &DaemonRequest) -> Result<Value, RpcError> {
@@ -793,7 +330,10 @@ fn spawn_daemon_background() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::cli::{CaptureArgs, CliAudioMode, CliRecordFormat, RecordArgs};
 
     #[test]
     fn cli_parses_reauth_and_reauth_action_trigger() {

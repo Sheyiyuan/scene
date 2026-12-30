@@ -24,6 +24,36 @@ pub struct AppConfig {
     pub capture: CaptureConfig,
     pub record: RecordConfig,
     pub ui: UiConfig,
+    pub ocr: OcrConfig,
+}
+
+/// Offline OCR and QR code recognition preferences (`[ocr]` in `config.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcrConfig {
+    /// Optional override directory containing PP-OCR ONNX models.
+    pub model_dir: Option<String>,
+    /// Whether to automatically download verified PP-OCRv5 ONNX models when missing (default `false`).
+    pub auto_download: bool,
+    /// Whether to automatically scan selections and pins for QR codes (default `true`).
+    pub auto_detect_qr: bool,
+}
+
+impl Default for OcrConfig {
+    fn default() -> Self {
+        Self {
+            model_dir: None,
+            auto_download: false,
+            auto_detect_qr: true,
+        }
+    }
+}
+
+impl OcrConfig {
+    /// Configured model directory override, normalizing empty or whitespace-only values to `None`.
+    pub fn model_dir_str(&self) -> Option<&str> {
+        normalize_opt_str(self.model_dir.as_deref())
+    }
 }
 
 /// User interface appearance preferences (`[ui]` in `config.toml`).
@@ -382,5 +412,38 @@ mod tests {
 
         // Invalid theme string produces a TOML parse error.
         assert!(AppConfig::from_toml_str("[ui]\ntheme = \"sepia\"\n").is_err());
+    }
+
+    #[test]
+    fn parse_ocr_config_and_defaults() {
+        let def = AppConfig::from_toml_str("").unwrap();
+        assert_eq!(def.ocr, OcrConfig::default());
+        assert_eq!(def.ocr.model_dir_str(), None);
+        assert!(!def.ocr.auto_download);
+        assert!(def.ocr.auto_detect_qr);
+
+        let partial = AppConfig::from_toml_str(
+            r#"
+            [ocr]
+            model_dir = "  /opt/scene/ocr-models  "
+            "#,
+        )
+        .unwrap();
+        assert_eq!(partial.ocr.model_dir_str(), Some("/opt/scene/ocr-models"));
+        assert!(!partial.ocr.auto_download);
+        assert!(partial.ocr.auto_detect_qr);
+
+        let custom = AppConfig::from_toml_str(
+            r#"
+            [ocr]
+            model_dir = "   "
+            auto_download = true
+            auto_detect_qr = false
+            "#,
+        )
+        .unwrap();
+        assert_eq!(custom.ocr.model_dir_str(), None);
+        assert!(custom.ocr.auto_download);
+        assert!(!custom.ocr.auto_detect_qr);
     }
 }

@@ -5,6 +5,10 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Wayland-native screenshot, screen-pinning, and annotation tool built on skypath-core"
 
+[features]
+default = []
+ocr = ["dep:paddle-ocr-rs", "dep:ort", "dep:image", "dep:sha2", "dep:libc"]
+
 [dependencies]
 skypath-core = { version = "0.1", default-features = false, features = ["capture", "stream", "windows"] }
 
@@ -28,3 +32,12 @@ thiserror = "2"
 ashpd = { version = "0.13", default-features = false, features = ["tokio", "global_shortcuts", "file_chooser", "settings"] }
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 futures-util = "0.3"
+
+# Offline QR decoding & optional PaddleOCR (PP-OCRv5 ONNX)
+rqrr = "0.9"
+paddle-ocr-rs = { version = "0.6.1", optional = true }
+# Pin ort to the exact RC compatible with paddle-ocr-rs 0.6.1 (ndarray 0.16).
+ort = { version = "=2.0.0-rc.10", default-features = false, optional = true }
+image = { version = "0.25", default-features = false, optional = true }
+sha2 = { version = "0.10", optional = true }
+libc = { version = "0.2", optional = true }

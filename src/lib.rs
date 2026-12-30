@@ -17,4 +17,5 @@ pub mod shortcuts;
 pub mod text;
 pub mod theme;
 pub mod tray;
+pub mod vision;
 pub mod wayland;
