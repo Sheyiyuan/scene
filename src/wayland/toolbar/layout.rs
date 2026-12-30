@@ -10,6 +10,7 @@ use super::{
     attributes::{self, AttrBlueprint},
     color_picker::{self, PICKER_H, PICKER_W},
     deck::{self, CAPTURE_DECK_W},
+    deck_popovers,
     font_picker::{self, FONT_PICKER_H, FONT_PICKER_W},
     toolbar_tools_for_mode,
 };
@@ -19,6 +20,8 @@ const PANEL_GAP: f32 = 8.0;
 
 struct LayoutSpec {
     deck_origin: Option<(f32, f32)>,
+    delay_popover_origin: Option<(f32, f32)>,
+    record_popover_origin: Option<(f32, f32)>,
     palette_rect: Option<(f32, f32, f32, f32)>,
     tools_row_rect: Option<(f32, f32, f32, f32)>,
     attr_row_rect: Option<(f32, f32, f32, f32)>,
@@ -368,9 +371,20 @@ impl ToolbarLayout {
                 (None, None, None, None, None)
             };
 
+        let deck_popovers = deck_popovers::compute_deck_popover_origins(
+            deck_rect,
+            palette_rect,
+            bw,
+            bh,
+            mode,
+            state,
+        );
+
         Self::build(
             LayoutSpec {
                 deck_origin: deck_rect.map(|(x, y, _, _)| (x, y)),
+                delay_popover_origin: deck_popovers.delay,
+                record_popover_origin: deck_popovers.record,
                 palette_rect,
                 tools_row_rect,
                 attr_row_rect,
@@ -458,6 +472,8 @@ impl ToolbarLayout {
         Self::build(
             LayoutSpec {
                 deck_origin: None,
+                delay_popover_origin: None,
+                record_popover_origin: None,
                 palette_rect: Some((px, py, pw, ph)),
                 tools_row_rect: Some(tools_r),
                 attr_row_rect: attr_r,
@@ -598,6 +614,8 @@ impl ToolbarLayout {
         Self::build(
             LayoutSpec {
                 deck_origin: None,
+                delay_popover_origin: None,
+                record_popover_origin: None,
                 palette_rect: Some((pal_x, pal_y, pw, ph)),
                 tools_row_rect: Some(tools_r),
                 attr_row_rect: attr_r,
@@ -610,7 +628,7 @@ impl ToolbarLayout {
     }
 
     fn build(spec: LayoutSpec, mode: ToolbarMode, state: &ToolbarState) -> Self {
-        let mut items = Vec::with_capacity(48);
+        let mut items = Vec::with_capacity(56);
 
         let deck_data = deck::build_layout(spec.deck_origin, state, &mut items);
         let main_seps = if let Some(tools_r) = spec.tools_row_rect {
@@ -621,6 +639,10 @@ impl ToolbarLayout {
         let attr = attributes::build_attr_capsule(spec.attr_row_rect, mode, state, &mut items);
         let picker = color_picker::build_layout(spec.picker_origin, &mut items);
         let font_picker = font_picker::build_layout(spec.font_picker_origin, state, &mut items);
+        let delay_popover_rect =
+            deck_popovers::build_delay_popover_layout(spec.delay_popover_origin, &mut items);
+        let record_popover_rect =
+            deck_popovers::build_record_popover_layout(spec.record_popover_origin, &mut items);
 
         let main_rect = spec
             .tools_row_rect
@@ -632,6 +654,8 @@ impl ToolbarLayout {
             main_rect,
             attr_rect: attr.rect,
             deck_rect: deck_data.rect,
+            delay_popover_rect,
+            record_popover_rect,
             picker_rect: picker.panel_rect,
             font_picker_rect: font_picker.panel_rect,
             mode,
@@ -639,7 +663,7 @@ impl ToolbarLayout {
             deck_mode: state.deck_mode,
             has_annotations: state.has_annotations,
             record_audio_supported: state.record.format.supports_audio(),
-            deck_photo_sep_x: deck_data.photo_sep_x,
+            delay_secs: state.delay.delay_secs,
             main_seps,
             attr_seps: attr.seps,
             sliders: attr.sliders,

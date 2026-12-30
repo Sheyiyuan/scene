@@ -11,13 +11,28 @@ use wayland_client::protocol::wl_output;
 
 use crate::{
     action::Action,
-    annotate::{self, AnnotationDoc},
+    annotate::{self, AnnotationDoc, AnnotationStyle},
     diagnostics,
     geometry::{MonitorRect, RectI},
     history::HistoryKind,
     image_io::RgbaImage,
     protocol::{AnnotateSource, CaptureCommand, CaptureDelivery, CaptureMode, base64_decode},
 };
+
+struct PendingDelayRecapture {
+    token: u64,
+    delivery: CaptureDelivery,
+    selection: Option<(usize, RectI)>,
+    doc: AnnotationDoc,
+    style: AnnotationStyle,
+    recent_fonts: Vec<String>,
+    show_cursor: bool,
+    delay_secs: u8,
+    annotate_open: bool,
+    photo_annotate_pref: bool,
+    deck_offset: (f32, f32),
+    toolbar_offset: (f32, f32),
+}
 
 use super::{
     DaemonState,
@@ -53,6 +68,7 @@ impl DaemonState {
     // ── Capture & Standalone Annotate workflows ──────────────────────────────
 
     pub(super) fn reauthorize_displays(&mut self) -> Result<usize, String> {
+        self.pending_delay_recapture_token = None;
         self.close_overlay();
         self.reauth_attempted_topology = None;
         self.low_res_stream_notified = false;
@@ -100,6 +116,7 @@ impl DaemonState {
         cmd: CaptureCommand,
         serial: Option<u32>,
     ) -> Result<serde_json::Value, String> {
+        self.pending_delay_recapture_token = None;
         self.close_context_menu();
         if let Some(ann_id) = self.annotating_pin_id() {
             self.exit_pin_annotate(ann_id);
@@ -107,43 +124,8 @@ impl DaemonState {
         self.close_overlay();
 
         self.initial_outputs_seen = true;
-        let output_entries = self.collect_output_descriptors();
-        let output_descs: Vec<OutputDescriptor> = output_entries.iter().map(|(_, d)| *d).collect();
-        let monitor_rects: Vec<MonitorRect> = output_descs.iter().map(|d| d.rect).collect();
-        let topology_key = monitor_topology_key(&monitor_rects);
-        let allow_reauth = self.reauth_attempted_topology.as_ref() != Some(&topology_key);
-
         let show_cursor = cmd.show_cursor.unwrap_or(self.capture_show_cursor);
-        let (captures, reauthed) = self
-            .session
-            .capture_all_displays_with_cursor(&monitor_rects, allow_reauth, show_cursor)
-            .map_err(|e| format!("screen capture failed: {e}"))?;
-        if reauthed {
-            self.reauth_attempted_topology = Some(topology_key);
-        }
-
-        let raw_displays: Vec<(DisplayInfo, RgbaImage)> = captures
-            .into_iter()
-            .map(|cap| {
-                let img = RgbaImage::from_raw_frame(&cap.frame);
-                (cap.display, img)
-            })
-            .collect();
-        let (slices, was_sliced) = prepare_display_slices(raw_displays, &output_descs);
-        let prepared: Vec<PreparedDisplay> = slices
-            .into_iter()
-            .map(|slice| PreparedDisplay {
-                display: slice.display,
-                output: slice
-                    .output_index
-                    .and_then(|i| output_entries.get(i).map(|(o, _)| o.clone())),
-                image: slice.image,
-            })
-            .collect();
-
-        if was_sliced {
-            self.warn_if_low_res_combined_stream(&prepared);
-        }
+        let (prepared, total_outputs, was_sliced) = self.capture_prepared_displays(show_cursor)?;
 
         let visible_windows = self.session.list_windows();
         let window_rects: Vec<ScreenRect> =
@@ -245,42 +227,8 @@ impl DaemonState {
             .unwrap_or(0)
             .min(prepared.len().saturating_sub(1));
 
-        let viewporter = self.viewporter_proxy().cloned();
-        let frac_mgr = self.fractional_scale_proxy().cloned();
-
-        let total_outputs = output_entries.len();
-        let mut summary_parts = Vec::with_capacity(prepared.len());
-        let mut monitors = Vec::with_capacity(prepared.len());
-        for (idx, cap) in prepared.into_iter().enumerate() {
-            summary_parts.push(format!(
-                "{}x{}@{},{}",
-                cap.display.rect.width,
-                cap.display.rect.height,
-                cap.display.rect.x,
-                cap.display.rect.y
-            ));
-            let interactivity = if idx == active_monitor_idx {
-                KeyboardInteractivity::Exclusive
-            } else {
-                KeyboardInteractivity::OnDemand
-            };
-            let mon = OverlayMonitor::new(
-                session_id,
-                idx,
-                cap.display,
-                cap.output,
-                cap.image,
-                false,
-                interactivity,
-                &self.compositor_state,
-                &self.layer_shell,
-                &self.shm,
-                viewporter.as_ref(),
-                frac_mgr.as_ref(),
-                &self.qh,
-            )?;
-            monitors.push(mon);
-        }
+        let (monitors, summary_parts) =
+            self.build_overlay_monitors(session_id, prepared, active_monitor_idx)?;
 
         if total_outputs > 1 {
             if monitors.len() < total_outputs {
@@ -360,11 +308,204 @@ impl DaemonState {
         }
     }
 
+    /// Option-A delayed recapture: save current selection, annotations, and panel offsets, close
+    /// the overlay unobstructed for `delay_secs`, then recapture all displays and restore state.
+    pub(super) fn schedule_delay_recapture(&mut self, delay_secs: u8) {
+        if delay_secs == 0 {
+            return;
+        }
+        let Some(snap) = self.overlay.as_mut().and_then(|ov| {
+            if ov.standalone {
+                return None;
+            }
+            let _ = ov.editor.commit_text_session();
+            let _ = ov.editor.close_font_picker();
+            let token = self.next_delay_recapture_token;
+            self.next_delay_recapture_token += 1;
+            Some(PendingDelayRecapture {
+                token,
+                delivery: ov.delivery.clone(),
+                selection: ov.active_selection(),
+                doc: ov.editor.doc.clone(),
+                style: ov.editor.style.clone(),
+                recent_fonts: ov.editor.recent_fonts.clone(),
+                show_cursor: ov.capture_show_cursor,
+                delay_secs,
+                annotate_open: ov.annotate_open,
+                photo_annotate_pref: ov.photo_annotate_pref,
+                deck_offset: ov.deck_offset(),
+                toolbar_offset: ov.toolbar_offset(),
+            })
+        }) else {
+            return;
+        };
+
+        let token = snap.token;
+        self.pending_delay_recapture_token = Some(token);
+        self.close_overlay();
+        diagnostics::notify_desktop(
+            "Scene · 延时重截",
+            &format!("{delay_secs} 秒后将重新截取当前画面"),
+            "camera-photo",
+        );
+
+        let mut snap_opt = Some(snap);
+        let _ = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_secs(u64::from(delay_secs))),
+            move |_, _, state| {
+                if state.pending_delay_recapture_token == Some(token) {
+                    state.pending_delay_recapture_token = None;
+                    if let Some(snap) = snap_opt.take()
+                        && let Err(err) = state.execute_delayed_recapture(snap)
+                    {
+                        diagnostics::report_error("延时重截失败", &err);
+                    }
+                }
+                TimeoutAction::Drop
+            },
+        );
+    }
+
+    fn capture_prepared_displays(
+        &mut self,
+        show_cursor: bool,
+    ) -> Result<(Vec<PreparedDisplay>, usize, bool), String> {
+        let output_entries = self.collect_output_descriptors();
+        let output_descs: Vec<OutputDescriptor> = output_entries.iter().map(|(_, d)| *d).collect();
+        let monitor_rects: Vec<MonitorRect> = output_descs.iter().map(|d| d.rect).collect();
+        let topology_key = monitor_topology_key(&monitor_rects);
+        let allow_reauth = self.reauth_attempted_topology.as_ref() != Some(&topology_key);
+
+        let (captures, reauthed) = self
+            .session
+            .capture_all_displays_with_cursor(&monitor_rects, allow_reauth, show_cursor)
+            .map_err(|e| format!("screen capture failed: {e}"))?;
+        if reauthed {
+            self.reauth_attempted_topology = Some(topology_key);
+        }
+
+        let raw_displays: Vec<(DisplayInfo, RgbaImage)> = captures
+            .into_iter()
+            .map(|cap| {
+                let img = RgbaImage::from_raw_frame(&cap.frame);
+                (cap.display, img)
+            })
+            .collect();
+        let (slices, was_sliced) = prepare_display_slices(raw_displays, &output_descs);
+        let prepared: Vec<PreparedDisplay> = slices
+            .into_iter()
+            .map(|slice| PreparedDisplay {
+                display: slice.display,
+                output: slice
+                    .output_index
+                    .and_then(|i| output_entries.get(i).map(|(o, _)| o.clone())),
+                image: slice.image,
+            })
+            .collect();
+        if was_sliced {
+            self.warn_if_low_res_combined_stream(&prepared);
+        }
+        Ok((prepared, output_entries.len(), was_sliced))
+    }
+
+    fn build_overlay_monitors(
+        &self,
+        session_id: u64,
+        prepared: Vec<PreparedDisplay>,
+        active_monitor_idx: usize,
+    ) -> Result<(Vec<OverlayMonitor>, Vec<String>), String> {
+        let viewporter = self.viewporter_proxy().cloned();
+        let frac_mgr = self.fractional_scale_proxy().cloned();
+        let mut summary_parts = Vec::with_capacity(prepared.len());
+        let mut monitors = Vec::with_capacity(prepared.len());
+        for (idx, cap) in prepared.into_iter().enumerate() {
+            summary_parts.push(format!(
+                "{}x{}@{},{}",
+                cap.display.rect.width,
+                cap.display.rect.height,
+                cap.display.rect.x,
+                cap.display.rect.y
+            ));
+            let interactivity = if idx == active_monitor_idx {
+                KeyboardInteractivity::Exclusive
+            } else {
+                KeyboardInteractivity::OnDemand
+            };
+            monitors.push(OverlayMonitor::new(
+                session_id,
+                idx,
+                cap.display,
+                cap.output,
+                cap.image,
+                false,
+                interactivity,
+                &self.compositor_state,
+                &self.layer_shell,
+                &self.shm,
+                viewporter.as_ref(),
+                frac_mgr.as_ref(),
+                &self.qh,
+            )?);
+        }
+        Ok((monitors, summary_parts))
+    }
+
+    fn execute_delayed_recapture(&mut self, snap: PendingDelayRecapture) -> Result<(), String> {
+        self.close_context_menu();
+        if let Some(ann_id) = self.annotating_pin_id() {
+            self.exit_pin_annotate(ann_id);
+        }
+        self.close_overlay();
+
+        self.initial_outputs_seen = true;
+        let (prepared, _, _) = self.capture_prepared_displays(snap.show_cursor)?;
+        let visible_windows = self.session.list_windows();
+        let window_rects: Vec<ScreenRect> =
+            visible_windows.iter().filter_map(|w| w.bounds).collect();
+
+        let restored_selection = snap.selection.and_then(|(idx, rect)| {
+            let cap = prepared.get(idx)?;
+            let bounds = RectI::new(0, 0, cap.display.rect.width, cap.display.rect.height);
+            let clamped = rect.intersection(bounds)?;
+            (!clamped.is_empty()).then_some((idx, clamped))
+        });
+        let active_monitor_idx = restored_selection
+            .map(|(idx, _)| idx)
+            .unwrap_or(0)
+            .min(prepared.len().saturating_sub(1));
+
+        let session_id = self.next_overlay_session_id;
+        self.next_overlay_session_id += 1;
+        let (monitors, _) =
+            self.build_overlay_monitors(session_id, prepared, active_monitor_idx)?;
+
+        let mut ov = CaptureOverlay::new(
+            session_id,
+            snap.delivery,
+            monitors,
+            window_rects,
+            restored_selection,
+            snap.style,
+            snap.recent_fonts,
+            &self.app_config.record,
+            snap.show_cursor,
+        );
+        ov.editor.doc = snap.doc;
+        ov.delay_popover.set_delay(snap.delay_secs);
+        ov.annotate_open = snap.annotate_open;
+        ov.photo_annotate_pref = snap.photo_annotate_pref;
+        ov.restore_panel_offsets(snap.deck_offset, snap.toolbar_offset);
+        self.overlay = Some(ov);
+        let _ = self.conn.flush();
+        Ok(())
+    }
+
     pub(super) fn start_annotate(
         &mut self,
         source: AnnotateSource,
         delivery: CaptureDelivery,
     ) -> Result<serde_json::Value, String> {
+        self.pending_delay_recapture_token = None;
         self.close_context_menu();
         if let Some(ann_id) = self.annotating_pin_id() {
             self.exit_pin_annotate(ann_id);
@@ -549,10 +690,22 @@ impl DaemonState {
     }
 
     pub(super) fn deliver_overlay_selection(&mut self, serial: Option<u32>) {
-        if let Some(opts) = self.overlay.as_ref().and_then(|ov| {
-            (ov.is_record_mode() || matches!(ov.delivery, CaptureDelivery::Record(_)))
-                .then(|| ov.current_record_options())
+        if let Some((opts, delay_secs, counting_down)) = self.overlay.as_ref().and_then(|ov| {
+            (ov.is_record_mode() || matches!(ov.delivery, CaptureDelivery::Record(_))).then(|| {
+                (
+                    ov.current_record_options(),
+                    ov.delay_popover.delay_secs,
+                    ov.record_countdown_remaining.is_some(),
+                )
+            })
         }) {
+            if counting_down {
+                return;
+            }
+            if delay_secs > 0 {
+                self.start_record_countdown(delay_secs);
+                return;
+            }
             if let Err(err) = self.start_recording_from_overlay(opts) {
                 eprintln!("scene: {err}");
             }

@@ -12,8 +12,9 @@ use crate::{
 
 use super::{
     super::{
-        CAPTURE_DECK_PHOTO_H, CAPTURE_DECK_RECORD_H, CAPTURE_DECK_W, DeckMode, FONT_VISIBLE_ROWS,
-        FontPickerEntry, SliderKind, ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode,
+        CAPTURE_DECK_H, CAPTURE_DECK_W, DELAY_POPOVER_H, DELAY_POPOVER_W, DELAY_PRESETS, DeckMode,
+        FONT_VISIBLE_ROWS, FontPickerEntry, RECORD_POPOVER_H, RECORD_POPOVER_W, SliderKind,
+        TOOLS_ROW_H, ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode,
         font_picker::{FONT_PICKER_H, FONT_PICKER_W},
         tooltip_for_hit,
     },
@@ -172,25 +173,27 @@ fn live_mode_hides_palette_dims_annotate_and_keeps_capture_deck_interactive() {
     let deck = layout.deck_rect.expect("CaptureDeck visible in live mode");
     assert_eq!(layout.primary_rect(), deck);
     assert!((deck.2 - CAPTURE_DECK_W).abs() < 0.01);
-    assert!((deck.3 - CAPTURE_DECK_PHOTO_H).abs() < 0.01);
+    assert!((deck.3 - CAPTURE_DECK_H).abs() < 0.01);
 
-    // ToggleAnnotate is non-interactive in live mode (falls through to DeckPanel).
-    let ann_r = layout
-        .item_rect(ToolbarHit::Action(ToolbarAction::ToggleAnnotate))
-        .unwrap();
-    assert_eq!(
-        layout.hit_test(
-            (ann_r.0 + ann_r.2 * 0.5) as f64,
-            (ann_r.1 + ann_r.3 * 0.5) as f64
-        ),
-        Some(ToolbarHit::DeckPanel)
-    );
+    // ToggleAnnotate and DeckTimerToggle are non-interactive in live mode.
+    for disabled_hit in [
+        ToolbarHit::Action(ToolbarAction::ToggleAnnotate),
+        ToolbarHit::DeckTimerToggle,
+    ] {
+        let r = layout.item_rect(disabled_hit).unwrap();
+        assert_eq!(
+            layout.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
+            Some(ToolbarHit::DeckPanel),
+            "{disabled_hit:?} must be disabled in Live Mode"
+        );
+    }
 
-    // DeckDragHandle, DeckMode tabs, LiveToggle, Pin, Save, Copy, Cancel remain interactive.
+    // DeckDragHandle, DeckMode tabs, DeckCursorToggle, LiveToggle, Pin, Save, Copy, Cancel remain interactive.
     for hit in [
         ToolbarHit::DeckDragHandle,
         ToolbarHit::DeckMode(DeckMode::Photo),
         ToolbarHit::DeckMode(DeckMode::Record),
+        ToolbarHit::DeckCursorToggle,
         ToolbarHit::Action(ToolbarAction::LiveToggle),
         ToolbarHit::Action(ToolbarAction::Pin),
         ToolbarHit::Action(ToolbarAction::Save),
@@ -250,26 +253,34 @@ fn live_mode_hides_palette_dims_annotate_and_keeps_capture_deck_interactive() {
 }
 
 #[test]
-fn capture_deck_constant_width_zero_shift_inline_record_controls_and_themes() {
+fn capture_deck_single_row_332x38_alignment_wheel_logic_and_themes() {
     let sel = RectI::new(300, 180, 640, 360);
 
-    // 1. Photo mode (annotate_open = false): exact 324 x 84, no AnnotationPalette.
+    // 1. Photo mode (default-open slim AnnotationPalette when active_tool == None):
+    //    CaptureDeck is exact 332 x 38 below selection, slim 38px palette above selection.
     let mut photo_state = sample_state(None, false);
-    photo_state.annotate_open = false;
+    photo_state.annotate_open = true;
     photo_state.deck_mode = DeckMode::Photo;
 
     let photo_layout =
         ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &photo_state);
     let photo_deck = photo_layout.deck_rect.expect("Photo CaptureDeck rect");
+    assert!((photo_deck.2 - 332.0).abs() < 0.01);
+    assert!((photo_deck.3 - 38.0).abs() < 0.01);
     assert!((photo_deck.2 - CAPTURE_DECK_W).abs() < 0.01);
-    assert!((photo_deck.3 - CAPTURE_DECK_PHOTO_H).abs() < 0.01);
-    assert!(photo_layout.palette_rect.is_none());
+    assert!((photo_deck.3 - CAPTURE_DECK_H).abs() < 0.01);
+    let slim_pal = photo_layout
+        .palette_rect
+        .expect("default-open AnnotationPalette");
+    assert!((slim_pal.3 - TOOLS_ROW_H).abs() < 0.01);
+    assert!(photo_deck.1 >= sel.bottom() as f32);
+    assert!(slim_pal.1 + slim_pal.3 <= sel.y as f32);
 
-    // 2. Record mode: exact 324 x 224 at IDENTICAL X coordinate (zero horizontal shift!).
+    // 2. Record Ready mode: IDENTICAL 332 x 38 rect at IDENTICAL (x, y) (zero shift!).
     let mut rec_state = sample_state(Some(AnnotationTool::Text), true);
     rec_state.font_picker_open = true;
     rec_state.deck_mode = DeckMode::Record;
-    rec_state.record.open = true;
+    rec_state.record.open = false;
     assert!(rec_state.show_record_controls());
     assert!(!rec_state.show_palette(ToolbarMode::Overlay));
     assert!(!rec_state.show_color_picker());
@@ -278,48 +289,38 @@ fn capture_deck_constant_width_zero_shift_inline_record_controls_and_themes() {
     let rec_layout =
         ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &rec_state);
     let rec_deck = rec_layout.deck_rect.expect("Record CaptureDeck rect");
-    assert!((rec_deck.2 - CAPTURE_DECK_W).abs() < 0.01);
-    assert!((rec_deck.3 - CAPTURE_DECK_RECORD_H).abs() < 0.01);
-    assert!(
-        (rec_deck.0 - photo_deck.0).abs() < 0.01,
-        "switching Photo <-> Record must have zero horizontal shift: photo_x={} record_x={}",
-        photo_deck.0,
-        rec_deck.0
-    );
+    assert_eq!(rec_deck, photo_deck);
     assert!(rec_layout.palette_rect.is_none());
-    assert!(rec_layout.picker_rect.is_none());
-    assert!(rec_layout.font_picker_rect.is_none());
+    assert!(rec_layout.record_popover_rect.is_none());
 
-    // LiveToggle is disabled in Record mode (falls through to DeckPanel).
-    let live_r = rec_layout
-        .item_rect(ToolbarHit::Action(ToolbarAction::LiveToggle))
-        .unwrap();
-    assert_eq!(
-        rec_layout.hit_test(
-            (live_r.0 + live_r.2 * 0.5) as f64,
-            (live_r.1 + live_r.3 * 0.5) as f64
-        ),
-        Some(ToolbarHit::DeckPanel)
-    );
+    // Exact x/y/w/h alignment of shared left cluster & right-edge Close button across both modes!
+    for shared_hit in [
+        ToolbarHit::DeckDragHandle,
+        ToolbarHit::DeckMode(DeckMode::Photo),
+        ToolbarHit::DeckMode(DeckMode::Record),
+        ToolbarHit::DeckCursorToggle,
+        ToolbarHit::DeckTimerToggle,
+        ToolbarHit::Action(ToolbarAction::Cancel),
+    ] {
+        let pr = photo_layout.item_rect(shared_hit).unwrap();
+        let rr = rec_layout.item_rect(shared_hit).unwrap();
+        assert_eq!(
+            pr, rr,
+            "shared control {shared_hit:?} must keep exact coordinates across Photo & Record"
+        );
+    }
 
-    // MP4 supports audio: all format, fps, audio, cursor, and coral CTA controls hit-test cleanly.
+    // Record Ready bar exposes split-wheel summary pill + coral Start CTA.
     for hit in [
         ToolbarHit::DeckDragHandle,
         ToolbarHit::DeckMode(DeckMode::Photo),
         ToolbarHit::DeckMode(DeckMode::Record),
-        ToolbarHit::Action(ToolbarAction::Cancel),
-        ToolbarHit::RecordFormat(RecordFormat::Mp4),
-        ToolbarHit::RecordFormat(RecordFormat::Gif),
-        ToolbarHit::RecordFormat(RecordFormat::Webp),
-        ToolbarHit::RecordFormat(RecordFormat::Webm),
-        ToolbarHit::RecordFps(15),
-        ToolbarHit::RecordFps(24),
-        ToolbarHit::RecordFps(30),
-        ToolbarHit::RecordFps(60),
-        ToolbarHit::RecordSystemAudio,
-        ToolbarHit::RecordMicAudio,
-        ToolbarHit::RecordCursor,
+        ToolbarHit::DeckCursorToggle,
+        ToolbarHit::DeckTimerToggle,
+        ToolbarHit::RecordSummaryFormat,
+        ToolbarHit::RecordSummaryFps,
         ToolbarHit::RecordStart,
+        ToolbarHit::Action(ToolbarAction::Cancel),
     ] {
         let r = rec_layout.item_rect(hit).unwrap();
         assert_eq!(
@@ -328,59 +329,73 @@ fn capture_deck_constant_width_zero_shift_inline_record_controls_and_themes() {
         );
     }
 
-    // Format -> FPS auto-adjustment & GIF audio disabling.
-    rec_state.record.system_audio = true;
-    rec_state.record.mic_audio = true;
-    rec_state.record.select_format(RecordFormat::Gif);
-    assert_eq!(rec_state.record.fps, 15);
-    assert_eq!(
-        rec_state.record.to_options(None, None).audio,
-        AudioMode::None
-    );
+    // 3. Format circular wrapping, FPS clamping, and Delay 0..=15 clamping.
+    let mut rec = rec_state.record;
+    rec.select_format(RecordFormat::Webm);
+    assert!(rec.cycle_format(1));
+    assert_eq!(rec.format, RecordFormat::Mp4);
+    assert!(rec.cycle_format(-1));
+    assert_eq!(rec.format, RecordFormat::Webm);
+    assert!(rec.cycle_format(-1));
+    assert_eq!(rec.format, RecordFormat::Webp);
 
-    let gif_layout =
-        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &rec_state);
-    for hit in [ToolbarHit::RecordSystemAudio, ToolbarHit::RecordMicAudio] {
-        let r = gif_layout.item_rect(hit).unwrap();
-        assert_eq!(
-            gif_layout.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
-            Some(ToolbarHit::DeckPanel),
-            "{hit:?} must be disabled in GIF mode"
-        );
-    }
-    let cur_r = gif_layout.item_rect(ToolbarHit::RecordCursor).unwrap();
-    assert_eq!(
-        gif_layout.hit_test(
-            (cur_r.0 + cur_r.2 * 0.5) as f64,
-            (cur_r.1 + cur_r.3 * 0.5) as f64
-        ),
-        Some(ToolbarHit::RecordCursor)
-    );
+    rec.fps = 15;
+    assert!(!rec.step_fps(-1));
+    assert_eq!(rec.fps, 15);
+    assert!(rec.step_fps(1));
+    assert_eq!(rec.fps, 24);
+    assert!(rec.step_fps(1));
+    assert_eq!(rec.fps, 30);
+    assert!(rec.step_fps(1));
+    assert_eq!(rec.fps, 60);
+    assert!(!rec.step_fps(1));
+    assert_eq!(rec.fps, 60);
 
-    // Concise tooltips have zero parentheses.
-    let km = Keymap::default_map();
-    for hit in [
-        ToolbarHit::DeckDragHandle,
-        ToolbarHit::DeckMode(DeckMode::Photo),
-        ToolbarHit::DeckMode(DeckMode::Record),
-        ToolbarHit::Action(ToolbarAction::ToggleAnnotate),
-        ToolbarHit::RecordSystemAudio,
-        ToolbarHit::RecordMicAudio,
-        ToolbarHit::RecordCursor,
-        ToolbarHit::RecordStart,
-    ] {
-        let (label, _) = tooltip_for_hit(hit, ToolbarMode::Overlay, false, &km).unwrap();
-        assert!(!label.is_empty());
-        assert!(!label.contains('(') && !label.contains(')') && !label.contains('（'));
-    }
+    let mut delay = photo_state.delay.clone();
+    assert!(!delay.step(-1));
+    assert_eq!(delay.delay_secs, 0);
+    delay.set_delay(15);
+    assert!(!delay.step(1));
+    assert_eq!(delay.delay_secs, 15);
+    assert!(delay.step(-3));
+    assert_eq!(delay.delay_secs, 12);
 
-    // Render CaptureDeck in both Dark and Light themes and verify coral CTA renders record_coral.
+    // 4. Render animated dial for 0s, 3s, 15s + Copy/RecordStart CTAs in Dark & Light themes.
     let _theme_guard = theme::TEST_THEME_LOCK.write().unwrap();
     let prev_mode = theme::theme_mode();
     let mut text = TextEngine::new();
     for mode in [ThemeMode::Dark, ThemeMode::Light] {
         theme::set_theme_mode(mode);
         let pal = theme::palette();
+
+        let mut dial_hashes = Vec::new();
+        for secs in [0u8, 3, 15] {
+            let mut st = photo_state.clone();
+            st.delay.set_delay(secs);
+            let lay =
+                ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &st);
+            let mut pix = Pixmap::new(1920, 1080).unwrap();
+            lay.draw(&mut pix, &st, None, &mut text, 1.0);
+            let tr = lay.item_rect(ToolbarHit::DeckTimerToggle).unwrap();
+            let mut sum: u64 = 0;
+            for py in (tr.1 as u32)..((tr.1 + tr.3) as u32) {
+                for px in (tr.0 as u32)..((tr.0 + tr.2) as u32) {
+                    let p = pix.pixel(px, py).unwrap();
+                    sum = sum.wrapping_mul(31).wrapping_add(
+                        u64::from(p.red()) + u64::from(p.green()) + u64::from(p.blue()),
+                    );
+                }
+            }
+            dial_hashes.push(sum);
+        }
+        assert_ne!(
+            dial_hashes[0], dial_hashes[1],
+            "0s and 3s dial must differ in {mode:?}"
+        );
+        assert_ne!(
+            dial_hashes[1], dial_hashes[2],
+            "3s and 15s dial must differ in {mode:?}"
+        );
 
         let mut photo_pix = Pixmap::new(1920, 1080).unwrap();
         photo_layout.draw(&mut photo_pix, &photo_state, None, &mut text, 1.0);
@@ -389,7 +404,7 @@ fn capture_deck_constant_width_zero_shift_inline_record_controls_and_themes() {
             .unwrap();
         let copy_px = photo_pix
             .pixel(
-                (copy_r.0 + 4.0).round() as u32,
+                (copy_r.0 + 3.0).round() as u32,
                 (copy_r.1 + copy_r.3 * 0.5).round() as u32,
             )
             .unwrap();
@@ -405,9 +420,11 @@ fn capture_deck_constant_width_zero_shift_inline_record_controls_and_themes() {
         );
 
         let mut rec_pix = Pixmap::new(1920, 1080).unwrap();
+        let mut counting_state = rec_state.clone();
+        counting_state.record_countdown_remaining = Some(3);
         rec_layout.draw(
             &mut rec_pix,
-            &rec_state,
+            &counting_state,
             Some(ToolbarHit::RecordStart),
             &mut text,
             1.0,
@@ -415,7 +432,7 @@ fn capture_deck_constant_width_zero_shift_inline_record_controls_and_themes() {
         let start_r = rec_layout.item_rect(ToolbarHit::RecordStart).unwrap();
         let start_px = rec_pix
             .pixel(
-                (start_r.0 + 12.0).round() as u32,
+                (start_r.0 + 4.0).round() as u32,
                 (start_r.1 + start_r.3 * 0.5).round() as u32,
             )
             .unwrap();
@@ -431,6 +448,175 @@ fn capture_deck_constant_width_zero_shift_inline_record_controls_and_themes() {
         );
     }
     theme::set_theme_mode(prev_mode);
+}
+
+#[test]
+fn delay_and_record_popovers_layout_hit_testing_and_mutual_exclusivity() {
+    let sel = RectI::new(300, 180, 640, 360);
+
+    // 1. Delay Timer Popover (254 x 118): presets, stepper, custom input, disabled CTA at 0s.
+    let mut delay_state = sample_state(Some(AnnotationTool::Rect), true);
+    delay_state.delay.open = true;
+    delay_state.delay.set_delay(0);
+    // Mutual exclusivity: Delay popover suppresses Color picker and Record popover.
+    assert!(delay_state.show_delay_popover(ToolbarMode::Overlay));
+    assert!(!delay_state.show_color_picker());
+    assert!(!delay_state.show_record_popover(ToolbarMode::Overlay));
+
+    let lay0 =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &delay_state);
+    let dp = lay0.delay_popover_rect.expect("Delay popover rect");
+    assert!((dp.2 - DELAY_POPOVER_W).abs() < 0.01);
+    assert!((dp.3 - DELAY_POPOVER_H).abs() < 0.01);
+    assert!(lay0.picker_rect.is_none());
+    assert!(lay0.record_popover_rect.is_none());
+
+    for &secs in &DELAY_PRESETS {
+        let r = lay0.item_rect(ToolbarHit::DelayPreset(secs)).unwrap();
+        assert_eq!(
+            lay0.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
+            Some(ToolbarHit::DelayPreset(secs))
+        );
+    }
+    let dec_r = lay0.item_rect(ToolbarHit::DelayStep(-1)).unwrap();
+    assert_eq!(
+        lay0.hit_test(
+            (dec_r.0 + dec_r.2 * 0.5) as f64,
+            (dec_r.1 + dec_r.3 * 0.5) as f64
+        ),
+        Some(ToolbarHit::DelayPopoverPanel),
+        "decrement must be disabled at 0s"
+    );
+    let cta_r = lay0.item_rect(ToolbarHit::DelayRecapture).unwrap();
+    assert_eq!(
+        lay0.hit_test(
+            (cta_r.0 + cta_r.2 * 0.5) as f64,
+            (cta_r.1 + cta_r.3 * 0.5) as f64
+        ),
+        Some(ToolbarHit::DelayPopoverPanel),
+        "DelayRecapture CTA must be disabled at 0s"
+    );
+    let input_r = lay0.item_rect(ToolbarHit::DelayCustomInput).unwrap();
+    assert_eq!(
+        lay0.hit_test(
+            (input_r.0 + input_r.2 * 0.5) as f64,
+            (input_r.1 + input_r.3 * 0.5) as f64
+        ),
+        Some(ToolbarHit::DelayCustomInput)
+    );
+
+    // At 5s: decrement, increment, and DelayRecapture CTA are all active.
+    delay_state.delay.set_delay(5);
+    delay_state.delay.input_focused = true;
+    let lay5 =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &delay_state);
+    for hit in [
+        ToolbarHit::DelayStep(-1),
+        ToolbarHit::DelayStep(1),
+        ToolbarHit::DelayRecapture,
+    ] {
+        let r = lay5.item_rect(hit).unwrap();
+        assert_eq!(
+            lay5.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
+            Some(hit)
+        );
+    }
+
+    // 2. Compact Record Settings Popover (254 x 114): 4 formats, 4 fps, 2 audio pills (no cursor).
+    let mut rec_state = sample_state(None, false);
+    rec_state.deck_mode = DeckMode::Record;
+    rec_state.record.open = true;
+    assert!(rec_state.show_record_popover(ToolbarMode::Overlay));
+    let rec_lay =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &rec_state);
+    let rp = rec_lay.record_popover_rect.expect("Record popover rect");
+    assert!((rp.2 - RECORD_POPOVER_W).abs() < 0.01);
+    assert!((rp.3 - RECORD_POPOVER_H).abs() < 0.01);
+
+    for hit in [
+        ToolbarHit::RecordFormat(RecordFormat::Mp4),
+        ToolbarHit::RecordFormat(RecordFormat::Gif),
+        ToolbarHit::RecordFormat(RecordFormat::Webp),
+        ToolbarHit::RecordFormat(RecordFormat::Webm),
+        ToolbarHit::RecordFps(15),
+        ToolbarHit::RecordFps(24),
+        ToolbarHit::RecordFps(30),
+        ToolbarHit::RecordFps(60),
+        ToolbarHit::RecordSystemAudio,
+        ToolbarHit::RecordMicAudio,
+    ] {
+        let r = rec_lay.item_rect(hit).unwrap();
+        assert_eq!(
+            rec_lay.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
+            Some(hit)
+        );
+    }
+
+    // GIF disables audio pills while keeping cursor toggle on the shared deck bar active.
+    rec_state.record.system_audio = true;
+    rec_state.record.mic_audio = true;
+    rec_state.record.select_format(RecordFormat::Gif);
+    assert_eq!(rec_state.record.fps, 15);
+    assert_eq!(
+        rec_state.record.to_options(None, None).audio,
+        AudioMode::None
+    );
+    let gif_lay =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &rec_state);
+    for hit in [ToolbarHit::RecordSystemAudio, ToolbarHit::RecordMicAudio] {
+        let r = gif_lay.item_rect(hit).unwrap();
+        assert_eq!(
+            gif_lay.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
+            Some(ToolbarHit::RecordPopoverPanel)
+        );
+    }
+
+    // Render both popovers in Dark & Light themes cleanly without panic.
+    let _theme_guard = theme::TEST_THEME_LOCK.write().unwrap();
+    let prev_mode = theme::theme_mode();
+    let mut text = TextEngine::new();
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        theme::set_theme_mode(mode);
+        let mut pix1 = Pixmap::new(1920, 1080).unwrap();
+        lay5.draw(
+            &mut pix1,
+            &delay_state,
+            Some(ToolbarHit::DelayRecapture),
+            &mut text,
+            1.0,
+        );
+        assert!(pix1.data().iter().any(|&b| b != 0));
+        let mut pix2 = Pixmap::new(1920, 1080).unwrap();
+        rec_lay.draw(
+            &mut pix2,
+            &rec_state,
+            Some(ToolbarHit::RecordSystemAudio),
+            &mut text,
+            1.0,
+        );
+        assert!(pix2.data().iter().any(|&b| b != 0));
+    }
+    theme::set_theme_mode(prev_mode);
+
+    let km = Keymap::default_map();
+    assert!(
+        tooltip_for_hit(
+            ToolbarHit::DeckCursorToggle,
+            ToolbarMode::Overlay,
+            false,
+            &km
+        )
+        .is_some()
+    );
+    assert!(
+        tooltip_for_hit(
+            ToolbarHit::DeckTimerToggle,
+            ToolbarMode::Overlay,
+            false,
+            &km
+        )
+        .is_some()
+    );
 }
 
 #[test]

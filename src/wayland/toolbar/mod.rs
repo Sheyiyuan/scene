@@ -8,6 +8,7 @@
 mod attributes;
 mod color_picker;
 mod deck;
+mod deck_popovers;
 mod draw;
 mod font_picker;
 mod hit_test;
@@ -29,8 +30,12 @@ pub use attributes::{
     SNAPS_STROKE_CLOSED, SNAPS_STROKE_OPEN, SnapSlider,
 };
 pub use deck::{
-    CAPTURE_DECK_PHOTO_H, CAPTURE_DECK_RADIUS, CAPTURE_DECK_RECORD_H, CAPTURE_DECK_W,
-    DECK_HEADER_H, DeckMode,
+    CAPTURE_DECK_H, CAPTURE_DECK_PHOTO_H, CAPTURE_DECK_RADIUS, CAPTURE_DECK_RECORD_H,
+    CAPTURE_DECK_W, DECK_HEADER_H, DeckMode,
+};
+pub use deck_popovers::{
+    DELAY_MAX_SECS, DELAY_POPOVER_H, DELAY_POPOVER_W, DELAY_PRESETS, DelayPopoverState,
+    RECORD_POPOVER_H, RECORD_POPOVER_W,
 };
 pub use hit_test::{
     cursor_shape_for_toolbar_drag, cursor_shape_for_toolbar_hit, draw_tooltip, place_tooltip_rect,
@@ -114,6 +119,16 @@ pub enum ToolbarHit {
     DeckDragHandle,
     DeckPanel,
     DeckMode(DeckMode),
+    DeckCursorToggle,
+    DeckTimerToggle,
+    RecordSummaryFormat,
+    RecordSummaryFps,
+    DelayPopoverPanel,
+    DelayPreset(u8),
+    DelayStep(i8),
+    DelayCustomInput,
+    DelayRecapture,
+    RecordPopoverPanel,
     DragHandle,
     Tool(AnnotationTool),
     Undo,
@@ -137,7 +152,6 @@ pub enum ToolbarHit {
     RecordFps(u32),
     RecordSystemAudio,
     RecordMicAudio,
-    RecordCursor,
     RecordStart,
 }
 
@@ -163,10 +177,34 @@ pub struct ToolbarState {
     pub live_mode: bool,
     pub deck_mode: DeckMode,
     pub annotate_open: bool,
+    pub capture_show_cursor: bool,
+    pub delay: DelayPopoverState,
     pub record: RecordPopoverState,
+    pub record_countdown_remaining: Option<u8>,
 }
 
 impl ToolbarState {
+    /// Whether cursor capture is enabled for the active `CaptureDeck` mode.
+    pub fn active_cursor_enabled(&self) -> bool {
+        match self.deck_mode {
+            DeckMode::Photo => self.capture_show_cursor,
+            DeckMode::Record => self.record.show_cursor,
+        }
+    }
+
+    /// Whether the compact Delay Timer Popover should currently be rendered.
+    pub fn show_delay_popover(&self, mode: ToolbarMode) -> bool {
+        mode == ToolbarMode::Overlay && !self.live_mode && self.delay.open
+    }
+
+    /// Whether the compact Record Settings Popover should currently be rendered.
+    pub fn show_record_popover(&self, mode: ToolbarMode) -> bool {
+        mode == ToolbarMode::Overlay
+            && !self.live_mode
+            && self.deck_mode == DeckMode::Record
+            && self.record.open
+            && !self.delay.open
+    }
     /// Whether the unified `AnnotationPalette` card should be shown for `mode`.
     pub fn show_palette(&self, mode: ToolbarMode) -> bool {
         match mode {
@@ -221,6 +259,7 @@ impl ToolbarState {
             && self.annotate_open
             && self.font_picker_open
             && self.has_font_control()
+            && !self.delay.open
     }
 
     /// Whether the collapsible HSV color picker popover should currently be rendered.
@@ -231,6 +270,7 @@ impl ToolbarState {
             && self.color_picker_open
             && self.has_color_control()
             && !self.show_font_picker()
+            && !self.delay.open
     }
 
     /// Effective active color channel (forced to `Stroke` when tool has no fill channel).
@@ -425,8 +465,12 @@ pub struct ToolbarLayout {
     pub main_rect: (f32, f32, f32, f32),
     /// Attached attributes row rect `(x, y, w, h)` inside the unified `AnnotationPalette` card.
     pub attr_rect: Option<(f32, f32, f32, f32)>,
-    /// GNOME-style `CaptureDeck` card bounding rect `(x, y, w, h)` (`Overlay` mode only).
+    /// Single-row `CaptureDeck` card bounding rect `(x, y, w, h)` (`Overlay` mode only).
     pub deck_rect: Option<(f32, f32, f32, f32)>,
+    /// Compact Delay Timer Popover bounding rect `(x, y, w, h)` when open.
+    pub delay_popover_rect: Option<(f32, f32, f32, f32)>,
+    /// Compact Record Settings Popover bounding rect `(x, y, w, h)` when open.
+    pub record_popover_rect: Option<(f32, f32, f32, f32)>,
     pub picker_rect: Option<(f32, f32, f32, f32)>,
     pub font_picker_rect: Option<(f32, f32, f32, f32)>,
     mode: ToolbarMode,
@@ -434,7 +478,7 @@ pub struct ToolbarLayout {
     deck_mode: DeckMode,
     has_annotations: bool,
     record_audio_supported: bool,
-    deck_photo_sep_x: Option<f32>,
+    delay_secs: u8,
     main_seps: [f32; 2],
     attr_seps: Vec<f32>,
     sliders: Vec<SnapSlider>,

@@ -12,7 +12,7 @@ use crate::{
 
 use super::{
     ColorChannel, HitItem, TOOLBAR_TOOLS, TOOLS_ROW_H, ToolbarAction, ToolbarHit, ToolbarLayout,
-    ToolbarMode, ToolbarState, attributes, color_picker, deck, font_picker,
+    ToolbarMode, ToolbarState, attributes, color_picker, deck, deck_popovers, font_picker,
 };
 
 impl ToolbarLayout {
@@ -33,18 +33,9 @@ impl ToolbarLayout {
         let xf = Transform::from_scale(scale, scale);
         let px = (1.0 / scale.max(0.5)).max(0.8);
 
-        // 1. GNOME-style CaptureDeck (`Overlay` mode).
+        // 1. Single-row CaptureDeck (`Overlay` mode).
         if let Some(deck_rect) = self.deck_rect {
-            deck::draw_capture_deck(
-                pixmap,
-                deck_rect,
-                self.deck_photo_sep_x,
-                state,
-                hovered,
-                &self.items,
-                text,
-                scale,
-            );
+            deck::draw_capture_deck(pixmap, deck_rect, state, hovered, &self.items, text, scale);
         }
 
         // 2. Unified single-card AnnotationPalette (Tools row + optional 1px divider + Attributes).
@@ -91,7 +82,23 @@ impl ToolbarLayout {
             }
         }
 
-        // 3. Collapsible HSV color picker popover on top.
+        // 3. Compact Delay Timer / Record Settings popovers on top.
+        if let Some(dr) = self.delay_popover_rect {
+            deck_popovers::draw_delay_popover(pixmap, dr, state, hovered, &self.items, text, scale);
+        }
+        if let Some(rr) = self.record_popover_rect {
+            deck_popovers::draw_record_popover(
+                pixmap,
+                rr,
+                state,
+                hovered,
+                &self.items,
+                text,
+                scale,
+            );
+        }
+
+        // 4. Collapsible HSV color picker popover on top.
         if let (Some(pr), Some(sv), Some(hue)) = (self.picker_rect, self.sv_rect, self.hue_rect) {
             color_picker::draw_hsv_picker_popover(
                 pixmap,

@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 use tiny_skia::{BlendMode, Color, Paint, Pixmap, Rect, Transform};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
 
@@ -9,9 +10,10 @@ use crate::{
     geometry::{RectI, SelectionHandle},
     image_io::RgbaImage,
     protocol::CaptureDelivery,
+    record::RecordFormat,
 };
 
-use super::super::toolbar::DeckMode;
+use super::super::toolbar::{DeckMode, ToolbarHit};
 use super::{
     CaptureOverlay, MonitorImageCache, OverlayPointerOutcome, ToolbarDragController,
     blit_rgba_to_pixmap_1to1_or_scaled, handle_cursor_shape,
@@ -133,7 +135,7 @@ fn live_mode_scrim_clears_selection_hole_to_exact_zero_alpha() {
 }
 
 #[test]
-fn overlay_annotate_default_closed_toggle_shortcut_auto_open_and_independent_drags() {
+fn overlay_annotate_default_open_toggle_shortcut_and_independent_drags() {
     let mut ov = CaptureOverlay::new(
         1,
         CaptureDelivery::Interactive,
@@ -146,17 +148,13 @@ fn overlay_annotate_default_closed_toggle_shortcut_auto_open_and_independent_dra
         false,
     );
 
-    // 1. Default Overlay state: Photo mode, annotate_open = false, no active tool.
+    // 1. Default Overlay state: Photo mode, annotate_open = true (slim strip), no active tool.
     assert_eq!(ov.deck_mode, DeckMode::Photo);
-    assert!(!ov.annotate_open);
+    assert!(ov.annotate_open);
+    assert!(ov.photo_annotate_pref);
     assert_eq!(ov.editor.active_tool, None);
 
-    // 2. Clicking [批注] opens AnnotationPalette and selects default drawing tool (Rect).
-    assert_eq!(ov.toggle_annotate(), OverlayPointerOutcome::None);
-    assert!(ov.annotate_open);
-    assert_eq!(ov.editor.active_tool, Some(AnnotationTool::Rect));
-
-    // Draw an annotation and switch to Arrow.
+    // 2. Selecting Arrow activates drawing mode; toggling [批注] closes palette & preserves doc.
     ov.editor.doc.add(
         AnnotationStyle::default(),
         AnnotationKind::Rect {
@@ -169,18 +167,20 @@ fn overlay_annotate_default_closed_toggle_shortcut_auto_open_and_independent_dra
     assert!(!ov.select_tool(AnnotationTool::Arrow));
     assert_eq!(ov.editor.active_tool, Some(AnnotationTool::Arrow));
 
-    // 3. Clicking [批注] again closes AnnotationPalette, clears active_tool to None,
-    //    and preserves drawn annotations + remembers Arrow for next open.
     assert_eq!(ov.toggle_annotate(), OverlayPointerOutcome::None);
     assert!(!ov.annotate_open);
+    assert!(!ov.photo_annotate_pref);
     assert_eq!(ov.editor.active_tool, None);
     assert_eq!(ov.editor.doc.len(), 1);
 
+    // Clicking [批注] again reopens AnnotationPalette and restores Arrow.
     assert_eq!(ov.toggle_annotate(), OverlayPointerOutcome::None);
     assert!(ov.annotate_open);
+    assert!(ov.photo_annotate_pref);
     assert_eq!(ov.editor.active_tool, Some(AnnotationTool::Arrow));
 
-    // 4. Switching Photo -> Record closes annotate_open, popovers, and live_mode.
+    // 3. Switching Photo -> Record closes annotate_open, popovers, and live_mode;
+    //    returning to Photo restores photo_annotate_pref cleanly!
     ov.editor.color_picker_open = true;
     ov.live_mode = true;
     assert_eq!(
@@ -189,17 +189,29 @@ fn overlay_annotate_default_closed_toggle_shortcut_auto_open_and_independent_dra
     );
     assert_eq!(ov.deck_mode, DeckMode::Record);
     assert!(!ov.annotate_open);
+    assert!(!ov.record_popover.open);
     assert!(!ov.live_mode);
     assert!(!ov.editor.color_picker_open);
     assert_eq!(ov.editor.active_tool, None);
 
-    // 5. Pressing an annotation tool shortcut auto-switches back to Photo and opens palette!
+    assert_eq!(
+        ov.set_deck_mode(DeckMode::Photo),
+        OverlayPointerOutcome::None
+    );
+    assert_eq!(ov.deck_mode, DeckMode::Photo);
+    assert!(ov.annotate_open);
+
+    // 4. Pressing an annotation tool shortcut auto-switches back to Photo and opens palette.
+    assert_eq!(
+        ov.set_deck_mode(DeckMode::Record),
+        OverlayPointerOutcome::None
+    );
     assert!(!ov.select_tool(AnnotationTool::Ellipse));
     assert_eq!(ov.deck_mode, DeckMode::Photo);
     assert!(ov.annotate_open);
     assert_eq!(ov.editor.active_tool, Some(AnnotationTool::Ellipse));
 
-    // 6. Independent CaptureDeck vs AnnotationPalette drag controllers do not affect each other.
+    // 5. Independent CaptureDeck vs AnnotationPalette drag controllers do not affect each other.
     let t0 = Instant::now();
     assert!(!ov.deck_drag.on_grip_press_at((200.0, 440.0), t0));
     assert!(ov.deck_drag.on_motion((240.0, 460.0), |off| off));
@@ -223,6 +235,128 @@ fn overlay_annotate_default_closed_toggle_shortcut_auto_open_and_independent_dra
     );
     assert_eq!(ov.deck_offset(), (0.0, 0.0));
     assert_eq!(ov.toolbar_offset(), (-30.0, 15.0));
+}
+
+fn make_key_event(keysym: Keysym) -> KeyEvent {
+    KeyEvent {
+        raw_code: 0,
+        keysym,
+        utf8: None,
+        time: 0,
+    }
+}
+
+#[test]
+fn delay_custom_input_typing_clamping_backspace_and_shortcut_suppression() {
+    let mut ov = CaptureOverlay::new(
+        1,
+        CaptureDelivery::Interactive,
+        Vec::new(),
+        Vec::new(),
+        Some((0, RectI::new(100, 100, 500, 320))),
+        AnnotationStyle::default(),
+        Vec::new(),
+        &RecordConfig::default(),
+        false,
+    );
+    let mods = Modifiers::default();
+
+    // Open Delay Popover and focus custom numeric input.
+    assert_eq!(ov.toggle_delay_popover(), OverlayPointerOutcome::None);
+    assert!(ov.delay_popover.open);
+    ov.delay_popover.focus_input();
+    assert!(ov.delay_input_focused());
+
+    // Typing "7" live-applies delay_secs == 7 and consumes the key (suppresses tool shortcut '7').
+    assert!(ov.handle_delay_input_key(&make_key_event(Keysym::_7), &mods));
+    assert_eq!(ov.delay_popover.delay_secs, 7);
+    assert_eq!(ov.delay_popover.input_text, "7");
+    assert_eq!(ov.editor.active_tool, None);
+
+    // Backspace clears "7" -> delay_secs == 0.
+    assert!(ov.handle_delay_input_key(&make_key_event(Keysym::BackSpace), &mods));
+    assert_eq!(ov.delay_popover.delay_secs, 0);
+    assert_eq!(ov.delay_popover.input_text, "");
+
+    // Typing "25" live-clamps delay_secs to 15; Enter commits & normalizes input_text to "15".
+    assert!(ov.handle_delay_input_key(&make_key_event(Keysym::_2), &mods));
+    assert_eq!(ov.delay_popover.delay_secs, 2);
+    assert!(ov.handle_delay_input_key(&make_key_event(Keysym::_5), &mods));
+    assert_eq!(ov.delay_popover.delay_secs, 15);
+    assert_eq!(ov.delay_popover.input_text, "25");
+
+    // Non-digit single-key shortcut like 'r' is also swallowed while delay input is focused.
+    assert!(ov.handle_delay_input_key(&make_key_event(Keysym::r), &mods));
+    assert_eq!(ov.deck_mode, DeckMode::Photo);
+    assert_eq!(ov.editor.active_tool, None);
+
+    // Enter commits, clamps to 15, and releases focus.
+    assert!(ov.handle_delay_input_key(&make_key_event(Keysym::Return), &mods));
+    assert!(!ov.delay_input_focused());
+    assert_eq!(ov.delay_popover.delay_secs, 15);
+    assert_eq!(ov.delay_popover.input_text, "15");
+    assert!(ov.delay_popover.open);
+
+    // Escape while focused closes the popover cleanly.
+    ov.delay_popover.focus_input();
+    assert!(ov.handle_delay_input_key(&make_key_event(Keysym::Escape), &mods));
+    assert!(!ov.delay_input_focused());
+    assert!(!ov.delay_popover.open);
+}
+
+#[test]
+fn deck_wheel_quick_adjust_and_popover_mutual_exclusivity() {
+    let mut ov = CaptureOverlay::new(
+        1,
+        CaptureDelivery::Interactive,
+        Vec::new(),
+        Vec::new(),
+        Some((0, RectI::new(100, 100, 500, 320))),
+        AnnotationStyle::default(),
+        Vec::new(),
+        &RecordConfig::default(),
+        false,
+    );
+
+    // Wheel over Delay Timer accumulates fractional notches (0.5 + 0.5 -> +1) and clamps 0..=15.
+    assert!(ov.handle_deck_wheel(ToolbarHit::DeckTimerToggle, 0.5));
+    assert_eq!(ov.delay_popover.delay_secs, 0);
+    assert!(ov.handle_deck_wheel(ToolbarHit::DeckTimerToggle, 0.5));
+    assert_eq!(ov.delay_popover.delay_secs, 1);
+    assert!(ov.handle_deck_wheel(ToolbarHit::DeckTimerToggle, -1.0));
+    assert_eq!(ov.delay_popover.delay_secs, 0);
+    assert!(ov.handle_deck_wheel(ToolbarHit::DeckTimerToggle, -1.0));
+    assert_eq!(ov.delay_popover.delay_secs, 0);
+
+    // Switch to Record mode -> wheel wraps Format circularly & clamps FPS.
+    assert_eq!(
+        ov.set_deck_mode(DeckMode::Record),
+        OverlayPointerOutcome::None
+    );
+    ov.record_popover.select_format(RecordFormat::Webm);
+    assert!(ov.handle_deck_wheel(ToolbarHit::RecordSummaryFormat, 1.0));
+    assert_eq!(ov.record_popover.format, RecordFormat::Mp4);
+    assert!(ov.handle_deck_wheel(ToolbarHit::RecordSummaryFormat, -1.0));
+    assert_eq!(ov.record_popover.format, RecordFormat::Webm);
+
+    ov.record_popover.fps = 60;
+    assert!(ov.handle_deck_wheel(ToolbarHit::RecordSummaryFps, 1.0));
+    assert_eq!(ov.record_popover.fps, 60);
+    assert!(ov.handle_deck_wheel(ToolbarHit::RecordSummaryFps, -1.0));
+    assert_eq!(ov.record_popover.fps, 30);
+
+    // Popovers are strictly mutually exclusive.
+    assert_eq!(ov.toggle_record_popover(), OverlayPointerOutcome::None);
+    assert!(ov.record_popover.open);
+    assert!(!ov.delay_popover.open);
+
+    assert_eq!(ov.toggle_delay_popover(), OverlayPointerOutcome::None);
+    assert!(ov.delay_popover.open);
+    assert!(!ov.record_popover.open);
+
+    assert_eq!(ov.toggle_record_popover(), OverlayPointerOutcome::None);
+    assert!(ov.record_popover.open);
+    assert!(!ov.delay_popover.open);
 }
 
 fn make_checkerboard_rgba(w: u32, h: u32) -> RgbaImage {

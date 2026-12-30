@@ -15,7 +15,7 @@ use crate::{
 };
 
 use super::super::toolbar::{
-    DeckMode, RecordPopoverState, ToolbarLayout, ToolbarMode, ToolbarState,
+    DeckMode, DelayPopoverState, RecordPopoverState, ToolbarLayout, ToolbarMode, ToolbarState,
     cursor_shape_for_toolbar_drag, cursor_shape_for_toolbar_hit,
 };
 use super::{
@@ -129,6 +129,12 @@ impl CaptureOverlay {
     pub(super) fn reset_panel_drags(&mut self) {
         self.deck_drag.reset();
         self.toolbar_drag.reset();
+    }
+
+    /// Restore saved user drag offsets after Option-A delayed recapture.
+    pub fn restore_panel_offsets(&mut self, deck_offset: (f32, f32), toolbar_offset: (f32, f32)) {
+        self.deck_drag.offset = deck_offset;
+        self.toolbar_drag.offset = toolbar_offset;
     }
 
     /// Replace a monitor's captured image and invalidate all backing & cropped caches.
@@ -265,26 +271,35 @@ impl CaptureOverlay {
         if self.deck_mode == DeckMode::Record {
             self.deck_mode = DeckMode::Photo;
             self.record_popover.open = false;
+            self.record_countdown_remaining = None;
+            self.annotate_open = self.photo_annotate_pref;
             true
         } else {
             false
         }
     }
 
-    /// Switch `CaptureDeck` to `mode`, cleanly closing annotation/popovers/live-mode when entering
-    /// `DeckMode::Record`.
+    /// Switch `CaptureDeck` to `mode`, cleanly closing popovers/live-mode when entering
+    /// `DeckMode::Record` and restoring the user's annotation palette preference on return to `Photo`.
     pub fn set_deck_mode(&mut self, mode: DeckMode) -> OverlayPointerOutcome {
         if self.standalone || self.deck_mode == mode {
             return OverlayPointerOutcome::None;
         }
         match mode {
             DeckMode::Photo => {
+                let had_countdown = self.record_countdown_remaining.take().is_some();
                 self.deck_mode = DeckMode::Photo;
                 self.record_popover.open = false;
+                self.close_delay_popover();
+                self.annotate_open = self.photo_annotate_pref;
                 if let Some(idx) = self.selected_monitor_idx() {
                     self.mark_dirty(idx);
                 }
-                OverlayPointerOutcome::None
+                if had_countdown {
+                    OverlayPointerOutcome::CancelRecordCountdown
+                } else {
+                    OverlayPointerOutcome::None
+                }
             }
             DeckMode::Record => {
                 if let Some(t) = self.editor.active_tool
@@ -295,7 +310,8 @@ impl CaptureOverlay {
                 let was_live = self.live_mode;
                 self.live_mode = false;
                 self.deck_mode = DeckMode::Record;
-                self.record_popover.open = true;
+                self.record_popover.open = false;
+                self.close_delay_popover();
                 self.annotate_open = false;
                 self.editor.color_picker_open = false;
                 let _ = self.editor.cancel_eyedropper();
@@ -323,8 +339,10 @@ impl CaptureOverlay {
         if self.standalone || self.live_mode || self.deck_mode != DeckMode::Photo {
             return OverlayPointerOutcome::None;
         }
+        self.close_deck_popovers();
         if !self.annotate_open {
             self.annotate_open = true;
+            self.photo_annotate_pref = true;
             if self.editor.active_tool.is_none() {
                 let _ = self.editor.select_tool(self.last_annotate_tool, false);
             }
@@ -339,6 +357,7 @@ impl CaptureOverlay {
                 self.last_annotate_tool = t;
             }
             self.annotate_open = false;
+            self.photo_annotate_pref = false;
             self.editor.color_picker_open = false;
             let _ = self.editor.cancel_eyedropper();
             let was_font_open = self.editor.close_font_picker();
@@ -373,8 +392,10 @@ impl CaptureOverlay {
         }
         if !self.standalone {
             self.deck_mode = DeckMode::Photo;
-            self.record_popover.open = false;
+            self.close_deck_popovers();
+            self.record_countdown_remaining = None;
             self.annotate_open = true;
+            self.photo_annotate_pref = true;
         }
         if tool != AnnotationTool::Select {
             self.last_annotate_tool = tool;
@@ -433,10 +454,23 @@ impl CaptureOverlay {
             self.deck_mode
         };
         state.annotate_open = self.standalone || self.annotate_open;
+        state.capture_show_cursor = self.capture_show_cursor;
+        state.delay = if self.standalone {
+            DelayPopoverState::default()
+        } else {
+            let mut d = self.delay_popover.clone();
+            d.caret_visible = self.delay_caret_visible_now();
+            d
+        };
         state.record = if self.standalone {
             RecordPopoverState::default()
         } else {
             self.record_popover
+        };
+        state.record_countdown_remaining = if self.standalone {
+            None
+        } else {
+            self.record_countdown_remaining
         };
         state
     }

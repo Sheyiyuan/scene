@@ -11,8 +11,8 @@ use crate::{
 };
 
 use super::{
-    ColorChannel, DECK_HEADER_H, DeckMode, SliderKind, SnapSlider, ToolbarAction, ToolbarDrag,
-    ToolbarHit, ToolbarLayout, ToolbarMode,
+    ColorChannel, DECK_HEADER_H, DELAY_MAX_SECS, DeckMode, SliderKind, SnapSlider, ToolbarAction,
+    ToolbarDrag, ToolbarHit, ToolbarLayout, ToolbarMode,
 };
 
 impl ToolbarLayout {
@@ -83,6 +83,7 @@ impl ToolbarLayout {
                         | ToolbarHit::Undo
                         | ToolbarHit::Redo
                         | ToolbarHit::Action(ToolbarAction::ToggleAnnotate)
+                        | ToolbarHit::DeckTimerToggle
                 )
             {
                 continue;
@@ -100,6 +101,15 @@ impl ToolbarLayout {
                     item.hit,
                     ToolbarHit::RecordSystemAudio | ToolbarHit::RecordMicAudio
                 )
+            {
+                continue;
+            }
+            if (self.delay_secs == 0
+                && matches!(
+                    item.hit,
+                    ToolbarHit::DelayStep(-1) | ToolbarHit::DelayRecapture
+                ))
+                || (self.delay_secs >= DELAY_MAX_SECS && item.hit == ToolbarHit::DelayStep(1))
             {
                 continue;
             }
@@ -126,6 +136,8 @@ impl ToolbarLayout {
         let in_rect =
             |(x, y, w, h): (f32, f32, f32, f32)| px >= x && px <= x + w && py >= y && py <= y + h;
         self.deck_rect.is_some_and(in_rect)
+            || self.delay_popover_rect.is_some_and(in_rect)
+            || self.record_popover_rect.is_some_and(in_rect)
             || self.palette_rect.is_some_and(in_rect)
             || self.picker_rect.is_some_and(in_rect)
             || self.font_picker_rect.is_some_and(in_rect)
@@ -177,8 +189,11 @@ pub fn cursor_shape_for_toolbar_hit(hit: ToolbarHit, can_undo: bool, can_redo: b
         ToolbarHit::Undo if !can_undo => Shape::Default,
         ToolbarHit::Redo if !can_redo => Shape::Default,
         ToolbarHit::PickerSv => Shape::Crosshair,
-        ToolbarHit::FontSearchInput => Shape::Text,
-        ToolbarHit::DeckPanel | ToolbarHit::FontPickerPanel => Shape::Default,
+        ToolbarHit::FontSearchInput | ToolbarHit::DelayCustomInput => Shape::Text,
+        ToolbarHit::DeckPanel
+        | ToolbarHit::FontPickerPanel
+        | ToolbarHit::DelayPopoverPanel
+        | ToolbarHit::RecordPopoverPanel => Shape::Default,
         _ => Shape::Pointer,
     }
 }
@@ -200,12 +215,24 @@ pub fn tooltip_for_hit(
 ) -> Option<(String, Option<String>)> {
     match hit {
         ToolbarHit::DeckDragHandle => Some(("拖动面板".to_owned(), None)),
-        ToolbarHit::DeckPanel => None,
+        ToolbarHit::DeckPanel
+        | ToolbarHit::DelayPopoverPanel
+        | ToolbarHit::RecordPopoverPanel
+        | ToolbarHit::DelayCustomInput
+        | ToolbarHit::DelayPreset(_)
+        | ToolbarHit::DelayStep(_)
+        | ToolbarHit::DelayRecapture => None,
         ToolbarHit::DeckMode(DeckMode::Photo) => Some(("拍照".to_owned(), None)),
         ToolbarHit::DeckMode(DeckMode::Record) => Some((
             "录屏".to_owned(),
             keymap.display_shortcut(Action::RecordRegion),
         )),
+        ToolbarHit::DeckCursorToggle => Some(("含光标".to_owned(), None)),
+        ToolbarHit::DeckTimerToggle => Some(("倒计时（滚轮调节 0–15s）".to_owned(), None)),
+        ToolbarHit::RecordSummaryFormat => {
+            Some(("格式（滚轮循环切换 / 点击展开）".to_owned(), None))
+        }
+        ToolbarHit::RecordSummaryFps => Some(("帧率（滚轮调节 / 点击展开）".to_owned(), None)),
         ToolbarHit::DragHandle => Some(("拖动工具栏".to_owned(), None)),
         ToolbarHit::Tool(tool) => {
             let (label, action) = match tool {
@@ -285,7 +312,6 @@ pub fn tooltip_for_hit(
         | ToolbarHit::RecordFps(_) => None,
         ToolbarHit::RecordSystemAudio => Some(("系统音频".to_owned(), None)),
         ToolbarHit::RecordMicAudio => Some(("麦克风".to_owned(), None)),
-        ToolbarHit::RecordCursor => Some(("录制光标".to_owned(), None)),
         ToolbarHit::RecordStart => Some(("开始录制".to_owned(), None)),
         ToolbarHit::Slider(kind) => {
             let label = match kind {

@@ -21,7 +21,8 @@ use crate::annotate::{
 };
 
 use super::toolbar::{
-    ColorChannel, DeckMode, RecordPopoverState, SliderKind, ToolbarDrag, ToolbarState, rgb_to_hsv,
+    ColorChannel, DeckMode, DelayPopoverState, RecordPopoverState, SliderKind, ToolbarDrag,
+    ToolbarState, rgb_to_hsv,
 };
 
 pub use font_picker::{FontKeyOutcome, FontPickerState};
@@ -241,7 +242,10 @@ impl CanvasEditor {
             live_mode: false,
             deck_mode: DeckMode::Photo,
             annotate_open: true,
+            capture_show_cursor: false,
+            delay: DelayPopoverState::default(),
             record: RecordPopoverState::default(),
+            record_countdown_remaining: None,
         }
     }
 

@@ -45,7 +45,10 @@ pub(super) fn sample_state(tool: Option<AnnotationTool>, picker_open: bool) -> T
         live_mode: false,
         deck_mode: DeckMode::Photo,
         annotate_open: true,
+        capture_show_cursor: false,
+        delay: DelayPopoverState::default(),
         record: RecordPopoverState::default(),
+        record_countdown_remaining: None,
     }
 }
 
@@ -266,6 +269,13 @@ fn tooltip_covers_all_hits_and_clamps_within_bounds() {
         ToolbarHit::DeckDragHandle,
         ToolbarHit::DeckMode(DeckMode::Photo),
         ToolbarHit::DeckMode(DeckMode::Record),
+        ToolbarHit::DeckCursorToggle,
+        ToolbarHit::DeckTimerToggle,
+        ToolbarHit::RecordSummaryFormat,
+        ToolbarHit::RecordSummaryFps,
+        ToolbarHit::RecordSystemAudio,
+        ToolbarHit::RecordMicAudio,
+        ToolbarHit::RecordStart,
         ToolbarHit::DragHandle,
         ToolbarHit::Tool(AnnotationTool::Select),
         ToolbarHit::Tool(AnnotationTool::Rect),
@@ -314,11 +324,43 @@ fn tooltip_covers_all_hits_and_clamps_within_bounds() {
         let (label, _) = tooltip_for_hit(hit, ToolbarMode::Overlay, false, &km)
             .expect("every toolbar hit must have a tooltip");
         assert!(!label.is_empty());
-        assert!(
-            !label.contains('（') && !label.contains('('),
-            "tooltip must stay concise without parentheses: {label}"
-        );
     }
+    assert_eq!(
+        tooltip_for_hit(
+            ToolbarHit::DeckCursorToggle,
+            ToolbarMode::Overlay,
+            false,
+            &km
+        ),
+        Some(("含光标".to_owned(), None))
+    );
+    assert_eq!(
+        tooltip_for_hit(
+            ToolbarHit::DeckTimerToggle,
+            ToolbarMode::Overlay,
+            false,
+            &km
+        ),
+        Some(("倒计时（滚轮调节 0–15s）".to_owned(), None))
+    );
+    assert_eq!(
+        tooltip_for_hit(
+            ToolbarHit::RecordSummaryFormat,
+            ToolbarMode::Overlay,
+            false,
+            &km
+        ),
+        Some(("格式（滚轮循环切换 / 点击展开）".to_owned(), None))
+    );
+    assert_eq!(
+        tooltip_for_hit(
+            ToolbarHit::RecordSummaryFps,
+            ToolbarMode::Overlay,
+            false,
+            &km
+        ),
+        Some(("帧率（滚轮调节 / 点击展开）".to_owned(), None))
+    );
 
     assert_eq!(
         tooltip_for_hit(ToolbarHit::DragHandle, ToolbarMode::Overlay, false, &km),
@@ -451,7 +493,10 @@ fn stroke_and_fill_color_slots_render_independent_channel_colors_accurately() {
         live_mode: false,
         deck_mode: DeckMode::Photo,
         annotate_open: true,
+        capture_show_cursor: false,
+        delay: DelayPopoverState::default(),
         record: RecordPopoverState::default(),
+        record_countdown_remaining: None,
     };
     assert_eq!(state.active_channel_rgba(), [0xF5, 0xB8, 0x2E, 128]);
 

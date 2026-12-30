@@ -257,13 +257,22 @@ impl CanvasEditor {
             ToolbarHit::DeckDragHandle
             | ToolbarHit::DeckPanel
             | ToolbarHit::DeckMode(_)
+            | ToolbarHit::DeckCursorToggle
+            | ToolbarHit::DeckTimerToggle
+            | ToolbarHit::RecordSummaryFormat
+            | ToolbarHit::RecordSummaryFps
+            | ToolbarHit::DelayPopoverPanel
+            | ToolbarHit::DelayPreset(_)
+            | ToolbarHit::DelayStep(_)
+            | ToolbarHit::DelayCustomInput
+            | ToolbarHit::DelayRecapture
+            | ToolbarHit::RecordPopoverPanel
             | ToolbarHit::DragHandle
             | ToolbarHit::Action(_)
             | ToolbarHit::RecordFormat(_)
             | ToolbarHit::RecordFps(_)
             | ToolbarHit::RecordSystemAudio
             | ToolbarHit::RecordMicAudio
-            | ToolbarHit::RecordCursor
             | ToolbarHit::RecordStart => ToolbarHitOutcome::default(),
         }
     }

@@ -202,7 +202,8 @@ impl CaptureOverlay {
         }
     }
 
-    /// Scroll the open font picker popover when the pointer hovers over it.
+    /// Scroll the open font picker popover or quick-adjust `CaptureDeck` wheel controls
+    /// (Delay Timer `0–15s`, Record Format circular wrap, Record FPS clamped).
     pub fn on_pointer_axis(&mut self, monitor_idx: usize, pos: (f64, f64), steps: f32) -> bool {
         let OverlayPhase::Selected {
             monitor_idx: sel_mon,
@@ -211,23 +212,31 @@ impl CaptureOverlay {
         else {
             return false;
         };
-        if sel_mon != monitor_idx || !self.editor.is_font_picker_open() {
+        if sel_mon != monitor_idx {
             return false;
         }
         let layout = self.toolbar_layout(monitor_idx, rect);
-        let over_panel = layout.font_picker_rect.is_some_and(|(x, y, w, h)| {
-            let px = pos.0 as f32;
-            let py = pos.1 as f32;
-            px >= x && px <= x + w && py >= y && py <= y + h
-        });
-        if !over_panel {
-            return false;
+        if self.editor.is_font_picker_open() {
+            let over_panel = layout.font_picker_rect.is_some_and(|(x, y, w, h)| {
+                let px = pos.0 as f32;
+                let py = pos.1 as f32;
+                px >= x && px <= x + w && py >= y && py <= y + h
+            });
+            if over_panel {
+                if self.editor.scroll_font_picker(steps) {
+                    self.update_hover_state(monitor_idx, pos);
+                    self.mark_dirty(monitor_idx);
+                }
+                return true;
+            }
         }
-        if self.editor.scroll_font_picker(steps) {
+        if let Some(hit) = layout.hit_test(pos.0, pos.1)
+            && self.handle_deck_wheel(hit, steps)
+        {
             self.update_hover_state(monitor_idx, pos);
-            self.mark_dirty(monitor_idx);
+            return true;
         }
-        true
+        false
     }
 
     pub fn on_left_press(
@@ -282,14 +291,12 @@ impl CaptureOverlay {
             if let Some(hit) = hit {
                 self.deck_drag.clear_double_click_history();
                 self.toolbar_drag.clear_double_click_history();
+                if let Some(out) = self.handle_deck_hit(monitor_idx, pos, hit) {
+                    return out;
+                }
                 match hit {
-                    ToolbarHit::DeckPanel => return OverlayPointerOutcome::None,
-                    ToolbarHit::DeckMode(mode) => {
-                        let out = self.set_deck_mode(mode);
-                        self.update_hover_state(monitor_idx, pos);
-                        return out;
-                    }
                     ToolbarHit::Action(ToolbarAction::LiveToggle) => {
+                        self.close_deck_popovers();
                         return OverlayPointerOutcome::ToggleLiveMode;
                     }
                     ToolbarHit::Action(ToolbarAction::ToggleAnnotate) => {
@@ -298,6 +305,7 @@ impl CaptureOverlay {
                         return out;
                     }
                     ToolbarHit::Action(ToolbarAction::ClearAll) => {
+                        self.close_deck_popovers();
                         let had_ime =
                             self.editor.is_text_editing() || self.editor.is_font_picker_open();
                         let _ = self.editor.clear_all();
@@ -309,44 +317,8 @@ impl CaptureOverlay {
                             OverlayPointerOutcome::None
                         };
                     }
-                    ToolbarHit::RecordFormat(fmt) => {
-                        self.record_popover.select_format(fmt);
-                        self.update_hover_state(monitor_idx, pos);
-                        self.mark_dirty(monitor_idx);
-                        return OverlayPointerOutcome::None;
-                    }
-                    ToolbarHit::RecordFps(fps) => {
-                        self.record_popover.fps = fps;
-                        self.mark_dirty(monitor_idx);
-                        return OverlayPointerOutcome::None;
-                    }
-                    ToolbarHit::RecordSystemAudio => {
-                        if self.record_popover.format.supports_audio() {
-                            self.record_popover.system_audio = !self.record_popover.system_audio;
-                            self.mark_dirty(monitor_idx);
-                        }
-                        return OverlayPointerOutcome::None;
-                    }
-                    ToolbarHit::RecordMicAudio => {
-                        if self.record_popover.format.supports_audio() {
-                            self.record_popover.mic_audio = !self.record_popover.mic_audio;
-                            self.mark_dirty(monitor_idx);
-                        }
-                        return OverlayPointerOutcome::None;
-                    }
-                    ToolbarHit::RecordCursor => {
-                        self.record_popover.show_cursor = !self.record_popover.show_cursor;
-                        self.mark_dirty(monitor_idx);
-                        return OverlayPointerOutcome::None;
-                    }
-                    ToolbarHit::RecordStart => {
-                        let _ = self.editor.close_font_picker();
-                        let _ = self.editor.commit_text_session();
-                        return OverlayPointerOutcome::StartRecording(
-                            self.current_record_options(),
-                        );
-                    }
                     ToolbarHit::Action(act) => {
+                        self.close_deck_popovers();
                         let _ = self.editor.close_font_picker();
                         let _ = self.editor.commit_text_session();
                         let action = match act {
@@ -361,6 +333,7 @@ impl CaptureOverlay {
                         return OverlayPointerOutcome::TriggerAction(action);
                     }
                     ToolbarHit::Slider(_) | ToolbarHit::PickerSv | ToolbarHit::PickerHue => {
+                        self.close_deck_popovers();
                         if self.editor.begin_toolbar_drag(&layout, hit, pos) {
                             self.update_hover_state(monitor_idx, pos);
                             self.mark_dirty(monitor_idx);
@@ -368,6 +341,7 @@ impl CaptureOverlay {
                         return OverlayPointerOutcome::None;
                     }
                     other => {
+                        self.close_deck_popovers();
                         let out = self.editor.apply_toolbar_hit(other, text);
                         if let Some(t) = self.editor.active_tool
                             && t != AnnotationTool::Select
@@ -423,6 +397,11 @@ impl CaptureOverlay {
                 } else {
                     let _ = self.editor.cancel_eyedropper();
                 }
+                self.update_hover_state(monitor_idx, pos);
+                self.mark_dirty(monitor_idx);
+                return OverlayPointerOutcome::None;
+            }
+            if self.close_deck_popovers() {
                 self.update_hover_state(monitor_idx, pos);
                 self.mark_dirty(monitor_idx);
                 return OverlayPointerOutcome::None;
@@ -515,6 +494,15 @@ impl CaptureOverlay {
             {
                 self.last_click = None;
                 if self.is_record_mode() || matches!(self.delivery, CaptureDelivery::Record(_)) {
+                    if self.record_countdown_remaining.is_some() {
+                        return OverlayPointerOutcome::None;
+                    }
+                    let delay = self.delay_popover.delay_secs;
+                    if delay > 0 {
+                        self.record_countdown_remaining = Some(delay);
+                        self.mark_dirty(monitor_idx);
+                        return OverlayPointerOutcome::StartRecordCountdown(delay);
+                    }
                     return OverlayPointerOutcome::StartRecording(self.current_record_options());
                 }
                 return OverlayPointerOutcome::TriggerAction(Action::OverlayCopy);
@@ -553,7 +541,8 @@ impl CaptureOverlay {
         let clamped_y = iy.clamp(0, mon.logical_h as i32);
         self.hovered_toolbar = None;
         self.reset_panel_drags();
-        self.annotate_open = false;
+        self.close_deck_popovers();
+        self.annotate_open = self.photo_annotate_pref;
         let prev_style = self.editor.style.clone();
         let prev_recent = self.editor.recent_fonts.clone();
         self.editor = CanvasEditor::new_with_style_and_recent(true, None, prev_style, prev_recent);
@@ -637,13 +626,15 @@ impl CaptureOverlay {
                     if matches!(self.delivery, CaptureDelivery::Record(_)) {
                         self.deck_mode = DeckMode::Record;
                         self.annotate_open = false;
-                        self.record_popover.open = true;
+                        self.record_popover.open = false;
+                        self.close_delay_popover();
                         self.editor.color_picker_open = false;
                         let _ = self.editor.close_font_picker();
                         self.update_hover_state(monitor_idx, pos);
                         self.mark_all_dirty();
                         return OverlayPointerOutcome::None;
                     }
+                    self.annotate_open = self.photo_annotate_pref;
                     self.update_hover_state(monitor_idx, pos);
                     self.mark_all_dirty();
                     if self.delivery != CaptureDelivery::Interactive {
@@ -678,6 +669,14 @@ impl CaptureOverlay {
 
     pub fn on_right_press(&mut self) -> OverlayPointerOutcome {
         if self.live_mode {
+            return OverlayPointerOutcome::None;
+        }
+        if self.record_countdown_remaining.take().is_some() {
+            self.mark_all_dirty();
+            return OverlayPointerOutcome::CancelRecordCountdown;
+        }
+        if self.close_deck_popovers() {
+            self.mark_all_dirty();
             return OverlayPointerOutcome::None;
         }
         if !matches!(self.delivery, CaptureDelivery::Record(_)) && self.close_record_mode() {
@@ -715,12 +714,9 @@ impl CaptureOverlay {
             OverlayPhase::HoverSnap { .. } => {
                 OverlayPointerOutcome::TriggerAction(Action::OverlayCancel)
             }
-            OverlayPhase::Selected { .. }
-                if self.annotate_open || self.editor.active_tool.is_some() =>
-            {
-                // First right-click while annotating closes AnnotationPalette and returns to
-                // selection mode without discarding the user's crop or drawn annotations.
-                self.annotate_open = false;
+            OverlayPhase::Selected { .. } if self.editor.active_tool.is_some() => {
+                // First right-click while an annotation tool is active returns to selection mode
+                // without discarding the user's crop or drawn annotations.
                 self.editor.active_tool = None;
                 self.editor.selected_item = None;
                 self.editor.draft = None;
@@ -734,9 +730,12 @@ impl CaptureOverlay {
                     hovered_window: None,
                 };
                 self.hovered_toolbar = None;
-                self.annotate_open = false;
+                self.close_deck_popovers();
                 if !matches!(self.delivery, CaptureDelivery::Record(_)) {
                     self.deck_mode = DeckMode::Photo;
+                    self.annotate_open = self.photo_annotate_pref;
+                } else {
+                    self.annotate_open = false;
                 }
                 self.reset_panel_drags();
                 let prev_style = self.editor.style.clone();

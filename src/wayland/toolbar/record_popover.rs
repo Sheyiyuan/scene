@@ -1,8 +1,9 @@
-//! Pre-record settings state and Record-mode body rendering helpers for [`super::deck`].
+//! Pre-record settings state and shared segmented-control rendering helpers for `CaptureDeck`
+//! and its on-demand popovers.
 
 use std::path::PathBuf;
 
-use tiny_skia::{FillRule, Paint, Pixmap, Rect, Stroke, Transform};
+use tiny_skia::{FillRule, Paint, Pixmap, Stroke, Transform};
 
 use crate::{
     config::RecordConfig,
@@ -13,7 +14,7 @@ use crate::{
 
 use super::HitItem;
 
-/// Ordered format presets displayed in the Record mode of `CaptureDeck`.
+/// Ordered format presets displayed in Record mode and the Record Settings popover.
 pub const RECORD_FORMATS: [RecordFormat; 4] = [
     RecordFormat::Mp4,
     RecordFormat::Gif,
@@ -21,10 +22,10 @@ pub const RECORD_FORMATS: [RecordFormat; 4] = [
     RecordFormat::Webm,
 ];
 
-/// Ordered frame-rate presets displayed in the Record mode of `CaptureDeck`.
+/// Ordered frame-rate presets displayed in Record mode and the Record Settings popover.
 pub const RECORD_FPS_OPTIONS: [u32; 4] = [15, 24, 30, 60];
 
-/// Interactive pre-record configuration state rendered inline inside `CaptureDeck` in Record mode.
+/// Interactive pre-record configuration state for `CaptureDeck` and its Record Settings popover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordPopoverState {
     pub open: bool,
@@ -49,7 +50,7 @@ impl Default for RecordPopoverState {
 }
 
 impl RecordPopoverState {
-    /// Seed pre-record defaults from [`RecordConfig`] (initially closed).
+    /// Seed pre-record defaults from [`RecordConfig`] (popover initially closed).
     pub fn from_config(cfg: &RecordConfig) -> Self {
         let opts = RecordOptions::from_config(cfg);
         Self::from_options(&opts, false)
@@ -72,6 +73,46 @@ impl RecordPopoverState {
     pub fn select_format(&mut self, format: RecordFormat) {
         self.format = format;
         self.fps = format.default_fps();
+    }
+
+    /// Circularly cycle recording format through [`RECORD_FORMATS`] (`MP4 -> GIF -> WebP -> WebM -> MP4`
+    /// and reverse) and auto-adjust FPS to the new format's recommended default.
+    pub fn cycle_format(&mut self, delta: i32) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let len = RECORD_FORMATS.len() as i32;
+        let cur = RECORD_FORMATS
+            .iter()
+            .position(|&f| f == self.format)
+            .unwrap_or(0) as i32;
+        let next = (cur + delta).rem_euclid(len) as usize;
+        let next_fmt = RECORD_FORMATS[next];
+        if next_fmt == self.format {
+            return false;
+        }
+        self.select_format(next_fmt);
+        true
+    }
+
+    /// Step recording FPS through [`RECORD_FPS_OPTIONS`] (`15 <-> 24 <-> 30 <-> 60`), clamped at ends.
+    pub fn step_fps(&mut self, delta: i32) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let cur = RECORD_FPS_OPTIONS
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, f)| f.abs_diff(self.fps))
+            .map_or(0, |(i, _)| i) as i32;
+        let max_idx = (RECORD_FPS_OPTIONS.len() - 1) as i32;
+        let next = (cur + delta).clamp(0, max_idx) as usize;
+        let next_fps = RECORD_FPS_OPTIONS[next];
+        if next_fps == self.fps {
+            return false;
+        }
+        self.fps = next_fps;
+        true
     }
 
     /// Materialize [`RecordOptions`] from the current pre-record toggles.
@@ -133,59 +174,6 @@ pub(super) fn draw_segmented_track(
         ..Stroke::default()
     };
     pixmap.stroke_path(&path, &border, &st, xf, None);
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn draw_record_body_chrome(
-    pixmap: &mut Pixmap,
-    dx: f32,
-    dy: f32,
-    dw: f32,
-    pad_x: f32,
-    px: f32,
-    text: &mut TextEngine,
-    scale: f32,
-) {
-    let pal = theme::palette();
-    let xf = Transform::from_scale(scale, scale);
-    let inner_x = dx + pad_x;
-    let inner_w = dw - pad_x * 2.0;
-    let seg_x0 = inner_x + 38.0;
-    let seg_box_w = inner_w - 38.0;
-
-    text.draw_label_centered(
-        pixmap,
-        "格式",
-        inner_x,
-        dy + 47.0,
-        34.0,
-        26.0,
-        11.5,
-        false,
-        rgba_tuple(pal.text_secondary),
-        scale,
-    );
-    draw_segmented_track(pixmap, seg_x0, dy + 47.0, seg_box_w, 26.0, 7.0, scale);
-
-    text.draw_label_centered(
-        pixmap,
-        "帧率",
-        inner_x,
-        dy + 81.0,
-        34.0,
-        26.0,
-        11.5,
-        false,
-        rgba_tuple(pal.text_secondary),
-        scale,
-    );
-    draw_segmented_track(pixmap, seg_x0, dy + 81.0, seg_box_w, 26.0, 7.0, scale);
-
-    if let Some(div) = Rect::from_xywh(inner_x, dy + 115.0, inner_w, px) {
-        let mut p = Paint::default();
-        p.set_color_rgba8(pal.sep[0], pal.sep[1], pal.sep[2], pal.sep[3]);
-        pixmap.fill_rect(div, &p, xf, None);
-    }
 }
 
 pub(super) fn draw_segment_pill(
@@ -303,53 +291,6 @@ pub(super) fn draw_record_option_pill(
         10.5,
         false,
         fg,
-        scale,
-    );
-}
-
-pub(super) fn draw_record_start_cta(
-    pixmap: &mut Pixmap,
-    item: HitItem,
-    is_hovered: bool,
-    text: &mut TextEngine,
-    scale: f32,
-) {
-    let pal = theme::palette();
-    let xf = Transform::from_scale(scale, scale);
-    let fill_rgba = if is_hovered {
-        pal.record_coral_hover
-    } else {
-        pal.record_coral
-    };
-    if let Some(path) = theme::rounded_rect_path(item.x, item.y, item.w, item.h, 8.0) {
-        let mut fill = Paint {
-            anti_alias: true,
-            ..Paint::default()
-        };
-        fill.set_color_rgba8(fill_rgba[0], fill_rgba[1], fill_rgba[2], fill_rgba[3]);
-        pixmap.fill_path(&path, &fill, FillRule::Winding, xf, None);
-    }
-
-    let white = (255, 255, 255, 255);
-    theme::draw_icon(
-        pixmap,
-        IconKind::Record,
-        item.x + item.w * 0.5 - 32.0,
-        item.y + item.h * 0.5,
-        14.0,
-        white,
-        scale,
-    );
-    text.draw_label_centered(
-        pixmap,
-        "开始录制",
-        item.x + 14.0,
-        item.y,
-        item.w - 14.0,
-        item.h,
-        12.5,
-        false,
-        white,
         scale,
     );
 }

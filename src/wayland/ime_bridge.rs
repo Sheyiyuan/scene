@@ -406,6 +406,13 @@ impl DaemonState {
                     dirty = true;
                 }
             }
+            if ov.delay_input_focused() {
+                let vis = ov.delay_caret_visible_now();
+                if vis != ov.delay_last_caret_visible {
+                    ov.delay_last_caret_visible = vis;
+                    dirty = true;
+                }
+            }
             if dirty && let Some(idx) = ov.selected_monitor_idx() {
                 ov.mark_dirty(idx);
             }

@@ -2,6 +2,7 @@
 //! keeping Fcitx5 / Wayland IME candidate popups above the canvas)
 //! and standalone single-image annotation window (`scene annotate`).
 
+mod deck_control;
 mod pointer;
 mod render;
 mod state;
@@ -47,7 +48,7 @@ use crate::{
 use super::{
     DaemonState, ScaleTarget,
     editor::CanvasEditor,
-    toolbar::{DeckMode, RecordPopoverState, ToolbarHit},
+    toolbar::{DeckMode, DelayPopoverState, RecordPopoverState, ToolbarHit},
 };
 
 pub(crate) use state::ToolbarDragController;
@@ -417,11 +418,17 @@ pub struct CaptureOverlay {
     pub capturing_live_frame: bool,
     pub deck_mode: DeckMode,
     pub annotate_open: bool,
+    pub photo_annotate_pref: bool,
     last_annotate_tool: AnnotationTool,
+    pub delay_popover: DelayPopoverState,
+    delay_caret_epoch: Instant,
+    pub(crate) delay_last_caret_visible: bool,
     pub record_popover: RecordPopoverState,
+    pub record_countdown_remaining: Option<u8>,
     record_out_path: Option<PathBuf>,
     record_encoder: Option<String>,
     pub capture_show_cursor: bool,
+    pub(super) deck_scroll_accum: (Option<ToolbarHit>, f32),
     pub(super) deck_drag: ToolbarDragController,
     pub(super) toolbar_drag: ToolbarDragController,
     cached_crop: Option<(usize, RectI, RgbaImage)>,
@@ -446,6 +453,14 @@ pub enum OverlayPointerOutcome {
     SyncLiveInputRegion,
     /// User clicked `开始录制` in the Pre-Record Setup Popover.
     StartRecording(RecordOptions),
+    /// User toggled the shared Cursor button while in Photo mode -> live recapture with new cursor flag.
+    TogglePhotoCursor,
+    /// User triggered Option-A delayed recapture in Photo mode (`N` seconds).
+    ScheduleDelayRecapture(u8),
+    /// User started a `N`-second pre-record countdown in Record mode.
+    StartRecordCountdown(u8),
+    /// User cancelled an active pre-record countdown.
+    CancelRecordCountdown,
 }
 
 impl CaptureOverlay {
@@ -482,10 +497,7 @@ impl CaptureOverlay {
         let (deck_mode, record_popover, record_out_path, record_encoder) = match &delivery {
             CaptureDelivery::Record(opts) => (
                 DeckMode::Record,
-                RecordPopoverState::from_options(
-                    opts,
-                    matches!(phase, OverlayPhase::Selected { .. }),
-                ),
+                RecordPopoverState::from_options(opts, false),
                 opts.out_path.clone(),
                 opts.encoder
                     .clone()
@@ -520,12 +532,18 @@ impl CaptureOverlay {
             live_mode: false,
             capturing_live_frame: false,
             deck_mode,
-            annotate_open: false,
+            annotate_open: deck_mode == DeckMode::Photo,
+            photo_annotate_pref: true,
             last_annotate_tool: AnnotationTool::Rect,
+            delay_popover: DelayPopoverState::default(),
+            delay_caret_epoch: Instant::now(),
+            delay_last_caret_visible: true,
             record_popover,
+            record_countdown_remaining: None,
             record_out_path,
             record_encoder,
             capture_show_cursor,
+            deck_scroll_accum: (None, 0.0),
             deck_drag: ToolbarDragController::default(),
             toolbar_drag: ToolbarDragController::default(),
             cached_crop: None,
@@ -577,11 +595,17 @@ impl CaptureOverlay {
             capturing_live_frame: false,
             deck_mode: DeckMode::Photo,
             annotate_open: true,
+            photo_annotate_pref: true,
             last_annotate_tool: AnnotationTool::Arrow,
+            delay_popover: DelayPopoverState::default(),
+            delay_caret_epoch: Instant::now(),
+            delay_last_caret_visible: true,
             record_popover: RecordPopoverState::default(),
+            record_countdown_remaining: None,
             record_out_path: None,
             record_encoder: None,
             capture_show_cursor: false,
+            deck_scroll_accum: (None, 0.0),
             deck_drag: ToolbarDragController::default(),
             toolbar_drag: ToolbarDragController::default(),
             cached_crop: None,

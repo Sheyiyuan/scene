@@ -38,6 +38,17 @@ impl DaemonState {
             {
                 return;
             }
+            if self
+                .overlay
+                .as_ref()
+                .is_some_and(super::overlay::CaptureOverlay::delay_input_focused)
+            {
+                if let Some(ov) = &mut self.overlay {
+                    let _ = ov.handle_delay_input_key(event, &self.modifiers);
+                }
+                self.refresh_cursor_at_last_pointer();
+                return;
+            }
             let font_picker_open = self
                 .overlay
                 .as_ref()

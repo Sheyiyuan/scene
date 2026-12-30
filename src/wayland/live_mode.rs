@@ -14,7 +14,7 @@ use smithay_client_toolkit::{
 use wayland_client::Proxy;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ChangeCause;
 
-use crate::{geometry::MonitorRect, image_io::RgbaImage};
+use crate::{diagnostics, geometry::MonitorRect, image_io::RgbaImage};
 
 use super::{
     ActiveTextTarget, DaemonState, LiveFreezeAction,
@@ -118,11 +118,13 @@ impl DaemonState {
             ov.editor.active_tool = None;
             ov.editor.selected_item = None;
             ov.deck_mode = super::toolbar::DeckMode::Photo;
-            ov.record_popover.open = false;
+            ov.close_deck_popovers();
+            ov.record_countdown_remaining = None;
             ov.annotate_open = false;
             ov.live_mode = true;
             ov.hovered_toolbar = None;
         }
+        self.active_record_countdown = None;
         self.disable_ime();
         self.sync_overlay_live_input_regions();
         if let Some(ov) = &mut self.overlay {
@@ -291,10 +293,227 @@ impl DaemonState {
                 self.sync_overlay_live_input_regions();
             }
             OverlayPointerOutcome::StartRecording(options) => {
+                self.active_record_countdown = None;
                 if let Err(err) = self.start_recording_from_overlay(options) {
                     eprintln!("scene: {err}");
                 }
             }
+            OverlayPointerOutcome::TogglePhotoCursor => {
+                self.toggle_overlay_photo_cursor();
+            }
+            OverlayPointerOutcome::ScheduleDelayRecapture(secs) => {
+                self.schedule_delay_recapture(secs);
+            }
+            OverlayPointerOutcome::StartRecordCountdown(secs) => {
+                self.start_record_countdown(secs);
+            }
+            OverlayPointerOutcome::CancelRecordCountdown => {
+                self.cancel_record_countdown();
+            }
+        }
+    }
+
+    /// Toggle Photo-mode cursor inclusion live by briefly hiding the overlay, recapturing all
+    /// displays with the toggled `show_cursor` flag, and replacing monitor images while preserving
+    /// selection, annotations, and panel offsets.
+    pub(super) fn toggle_overlay_photo_cursor(&mut self) {
+        let Some((session_id, is_live, next_show_cursor)) = self.overlay.as_ref().and_then(|ov| {
+            (!ov.standalone && !ov.capturing_live_frame).then_some((
+                ov.session_id,
+                ov.live_mode,
+                !ov.capture_show_cursor,
+            ))
+        }) else {
+            return;
+        };
+
+        if is_live {
+            self.capture_show_cursor = next_show_cursor;
+            if let Some(ov) = &mut self.overlay {
+                ov.capture_show_cursor = next_show_cursor;
+                ov.mark_all_dirty();
+            }
+            self.sync_tray();
+            return;
+        }
+
+        if let Some(ov) = &mut self.overlay {
+            ov.capturing_live_frame = true;
+            ov.hovered_toolbar = None;
+            ov.force_draw_transparent_all(&self.qh);
+        }
+        let _ = self.conn.flush();
+
+        let _ = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_millis(65)),
+            move |_, _, state| {
+                state.finish_photo_cursor_recapture(session_id, next_show_cursor);
+                TimeoutAction::Drop
+            },
+        );
+    }
+
+    fn finish_photo_cursor_recapture(&mut self, expected_session_id: u64, next_show_cursor: bool) {
+        let still_waiting = self
+            .overlay
+            .as_ref()
+            .is_some_and(|ov| ov.session_id == expected_session_id && ov.capturing_live_frame);
+        if !still_waiting {
+            return;
+        }
+
+        let output_entries = self.collect_output_descriptors();
+        let output_descs: Vec<OutputDescriptor> = output_entries.iter().map(|(_, d)| *d).collect();
+        let monitor_rects: Vec<MonitorRect> = output_descs.iter().map(|d| d.rect).collect();
+
+        let captures = match self.session.capture_all_displays_with_cursor(
+            &monitor_rects,
+            false,
+            next_show_cursor,
+        ) {
+            Ok((caps, _)) => caps,
+            Err(err) => {
+                // Revert gracefully without closing the overlay (e.g. user cancelled portal auth).
+                eprintln!("scene: photo cursor toggle recapture failed: {err}");
+                if let Some(ov) = &mut self.overlay
+                    && ov.session_id == expected_session_id
+                {
+                    ov.capturing_live_frame = false;
+                    ov.mark_all_dirty();
+                }
+                self.refresh_cursor_at_last_pointer();
+                return;
+            }
+        };
+
+        let raw_displays: Vec<(DisplayInfo, RgbaImage)> = captures
+            .into_iter()
+            .map(|cap| {
+                let img = RgbaImage::from_raw_frame(&cap.frame);
+                (cap.display, img)
+            })
+            .collect();
+        let (slices, _) = prepare_display_slices(raw_displays, &output_descs);
+
+        if let Some(ov) = &mut self.overlay
+            && ov.session_id == expected_session_id
+        {
+            let mut updated = vec![false; ov.monitors.len()];
+            for (slice_idx, slice) in slices.into_iter().enumerate() {
+                let target_output = slice
+                    .output_index
+                    .and_then(|i| output_entries.get(i).map(|(o, _)| o));
+                let target_idx = target_output
+                    .and_then(|out| {
+                        ov.monitors
+                            .iter()
+                            .enumerate()
+                            .position(|(i, m)| !updated[i] && m.output.as_ref() == Some(out))
+                    })
+                    .or_else(|| {
+                        ov.monitors
+                            .iter()
+                            .enumerate()
+                            .position(|(i, m)| !updated[i] && m.display.rect == slice.display.rect)
+                    })
+                    .or_else(|| {
+                        (slice_idx < ov.monitors.len() && !updated[slice_idx]).then_some(slice_idx)
+                    });
+                if let Some(idx) = target_idx {
+                    ov.replace_monitor_image(idx, slice.image);
+                    updated[idx] = true;
+                }
+            }
+            ov.capture_show_cursor = next_show_cursor;
+            ov.capturing_live_frame = false;
+            ov.mark_all_dirty();
+            self.capture_show_cursor = next_show_cursor;
+            self.sync_tray();
+            self.refresh_cursor_at_last_pointer();
+        }
+    }
+
+    /// Start a 1-second-per-tick pre-record countdown on the active overlay's coral CTA.
+    pub(super) fn start_record_countdown(&mut self, delay_secs: u8) {
+        let Some(session_id) = self.overlay.as_ref().map(|ov| ov.session_id) else {
+            return;
+        };
+        if delay_secs == 0 {
+            if let Some(opts) = self
+                .overlay
+                .as_ref()
+                .map(super::overlay::CaptureOverlay::current_record_options)
+                && let Err(err) = self.start_recording_from_overlay(opts)
+            {
+                diagnostics::report_error("无法开始录屏", &err);
+            }
+            return;
+        }
+
+        let token = self.next_record_countdown_token;
+        self.next_record_countdown_token += 1;
+        self.active_record_countdown = Some((token, session_id));
+        if let Some(ov) = &mut self.overlay {
+            ov.record_countdown_remaining = Some(delay_secs);
+            ov.mark_all_dirty();
+        }
+
+        let _ = self.loop_handle.insert_source(
+            Timer::from_duration(Duration::from_secs(1)),
+            move |_, _, state| state.on_record_countdown_tick(token, session_id),
+        );
+    }
+
+    fn on_record_countdown_tick(&mut self, token: u64, session_id: u64) -> TimeoutAction {
+        if self.active_record_countdown != Some((token, session_id)) {
+            return TimeoutAction::Drop;
+        }
+        let next_rem = self.overlay.as_mut().and_then(|ov| {
+            if ov.session_id != session_id {
+                return None;
+            }
+            let rem = ov.record_countdown_remaining?;
+            if rem > 1 {
+                ov.record_countdown_remaining = Some(rem - 1);
+                ov.mark_all_dirty();
+                Some(rem - 1)
+            } else {
+                ov.record_countdown_remaining = None;
+                Some(0)
+            }
+        });
+        match next_rem {
+            Some(rem) if rem > 0 => {
+                self.redraw_dirty_surfaces();
+                let _ = self.conn.flush();
+                TimeoutAction::ToDuration(Duration::from_secs(1))
+            }
+            Some(_) => {
+                self.active_record_countdown = None;
+                if let Some(opts) = self
+                    .overlay
+                    .as_ref()
+                    .map(super::overlay::CaptureOverlay::current_record_options)
+                    && let Err(err) = self.start_recording_from_overlay(opts)
+                {
+                    diagnostics::report_error("无法开始录屏", &err);
+                }
+                TimeoutAction::Drop
+            }
+            None => {
+                self.active_record_countdown = None;
+                TimeoutAction::Drop
+            }
+        }
+    }
+
+    /// Cancel an active pre-record countdown cleanly without starting recording.
+    pub(super) fn cancel_record_countdown(&mut self) {
+        self.active_record_countdown = None;
+        if let Some(ov) = &mut self.overlay
+            && ov.record_countdown_remaining.take().is_some()
+        {
+            ov.mark_all_dirty();
         }
     }
 }

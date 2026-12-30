@@ -256,6 +256,10 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         overlay: None,
         next_overlay_session_id: 1,
         pending_close_overlay_on_pin: None,
+        pending_delay_recapture_token: None,
+        next_delay_recapture_token: 1,
+        active_record_countdown: None,
+        next_record_countdown_token: 1,
 
         pins: Vec::new(),
         next_pin_id: 1,
@@ -381,6 +385,10 @@ pub struct DaemonState {
     overlay: Option<CaptureOverlay>,
     next_overlay_session_id: u64,
     pending_close_overlay_on_pin: Option<u64>,
+    pending_delay_recapture_token: Option<u64>,
+    next_delay_recapture_token: u64,
+    active_record_countdown: Option<(u64, u64)>,
+    next_record_countdown_token: u64,
 
     pins: Vec<PinWindow>,
     next_pin_id: u64,
@@ -572,6 +580,7 @@ impl DaemonState {
             self.disable_ime();
         }
         self.pending_close_overlay_on_pin = None;
+        self.active_record_countdown = None;
         if let Some(mut ov) = self.overlay.take() {
             ov.destroy();
             let _ = self.conn.flush();
