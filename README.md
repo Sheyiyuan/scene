@@ -7,7 +7,8 @@
     <strong>面向 Wayland 的原生截图、滚动长截图、区域录屏、贴图与离线识字工作台</strong>
   </p>
   <p>
-    基于 Rust 与自绘 Wayland 栈构建，零 GTK / Qt / OpenCV 运行时依赖，为 KDE Plasma 6 与主流 wlroots 合成器提供克制、跟手、1:1 高清的日常体验。
+    基于 Rust 与自绘 Wayland 栈构建，零 GTK / Qt / OpenCV 运行时依赖。<br>
+    支持 KDE Plasma 6、Hyprland、Niri、Sway、COSMIC、<del>GNOME</del> 等主流 Wayland 桌面与合成器。
   </p>
 
   <p>

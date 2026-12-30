@@ -7,7 +7,8 @@
     <strong>Wayland-native screenshot, bidirectional scroll capture, region recording, pinning, and offline OCR/QR workbench</strong>
   </p>
   <p>
-    Built in Rust on a self-drawn Wayland stack — zero GTK, Qt, or OpenCV runtime dependencies, delivering crisp 1:1 HiDPI workflows for KDE Plasma 6 and wlroots compositors.
+    Built in Rust on a self-drawn Wayland stack — zero GTK, Qt, or OpenCV runtime dependencies.<br>
+    Supports KDE Plasma 6, Hyprland, Niri, Sway, COSMIC, <del>GNOME</del>, and other <code>wlr-layer-shell</code> Wayland compositors.
   </p>
 
   <p>
