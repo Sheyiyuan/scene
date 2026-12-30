@@ -653,5 +653,15 @@ fn overlay_deck_and_unified_palette_never_overlap_across_selection_positions() {
                 && palette.0 + palette.2 <= 1910.1
                 && palette.1 + palette.3 <= 1070.1
         );
+        if sel == RectI::new(0, 0, 1920, 1080) || sel == RectI::new(300, 0, 600, 360) {
+            assert!(
+                palette.1 <= 20.0,
+                "Fullscreen/top-edge overlay selection must anchor AnnotationPalette at top, got {palette:?} for {sel:?}"
+            );
+            assert!(
+                deck.1 > palette.1 + palette.3 + 100.0,
+                "CaptureDeck must remain separated at bottom, got deck={deck:?} palette={palette:?}"
+            );
+        }
     }
 }

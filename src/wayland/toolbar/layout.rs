@@ -160,6 +160,14 @@ impl ToolbarLayout {
 
     /// Compute default `(x, y)` anchor for `AnnotationPalette` in `Overlay` or `Standalone` mode,
     /// avoiding overlap with `deck_rect` whenever `deck_rect` is present.
+    /// Compute default `(x, y)` anchor for `AnnotationPalette` relative to `selection` and
+    /// optional `deck_rect`.
+    ///
+    /// When `avoid_inside_selection` is `true` (`ToolbarMode::Record`), we keep the palette
+    /// outside `selection` whenever space exists below the deck so the palette does not get
+    /// captured inside the recorded video region. For screenshot `Overlay` (and any fullscreen
+    /// selection where the deck is already inside), we keep Spectacle-style opposite-edge
+    /// separation: palette anchored at top, deck anchored at bottom.
     fn default_palette_anchor(
         selection: RectI,
         bounds_w: u32,
@@ -167,6 +175,7 @@ impl ToolbarLayout {
         pw: f32,
         ph: f32,
         deck_rect: Option<(f32, f32, f32, f32)>,
+        avoid_inside_selection: bool,
     ) -> (f32, f32) {
         let bw = bounds_w as f32;
         let bh = bounds_h as f32;
@@ -188,6 +197,8 @@ impl ToolbarLayout {
 
         let below_sel = selection.bottom() as f32 + EDGE_MARGIN;
         let above_sel = selection.y as f32 - EDGE_MARGIN - ph;
+        let inside_top = (selection.y as f32 + EDGE_MARGIN).max(EDGE_MARGIN);
+        let inside_bottom = (selection.bottom() as f32 - EDGE_MARGIN - ph).min(max_y);
 
         let base_y = if let Some((_, dy, _, dh)) = deck_rect {
             let deck_below_sel = dy >= selection.bottom() as f32 - 1.0;
@@ -196,12 +207,27 @@ impl ToolbarLayout {
             let above_deck = dy - PANEL_GAP - ph;
 
             let candidates = if deck_below_sel {
-                [above_sel, below_deck, above_deck]
+                if avoid_inside_selection {
+                    [above_sel, below_deck, inside_top, above_deck]
+                } else {
+                    [above_sel, inside_top, below_deck, above_deck]
+                }
             } else if deck_above_sel {
-                [below_sel, above_deck, below_deck]
+                if avoid_inside_selection {
+                    [below_sel, above_deck, inside_bottom, below_deck]
+                } else {
+                    [below_sel, inside_bottom, above_deck, below_deck]
+                }
             } else {
-                // Deck is inside a large/fullscreen selection: stack palette right above deck.
-                [above_deck, below_deck, EDGE_MARGIN]
+                // Deck sits inside a large/fullscreen selection: keep palette anchored at the
+                // opposite top/bottom edge instead of stacking right on top of the deck.
+                let deck_in_upper_half =
+                    dy + dh * 0.5 < selection.y as f32 + selection.h as f32 * 0.5;
+                if deck_in_upper_half {
+                    [below_sel, inside_bottom, below_deck, above_deck]
+                } else {
+                    [above_sel, inside_top, above_deck, below_deck]
+                }
             };
 
             candidates
@@ -299,8 +325,15 @@ impl ToolbarLayout {
             let (dw, dh) = state.deck_mode.deck_size();
             (base_dx + clamped.0, base_dy + clamped.1, dw, dh)
         });
-        let (base_x, base_y) =
-            Self::default_palette_anchor(selection, bounds_w, bounds_h, pw, ph, deck_rect);
+        let (base_x, base_y) = Self::default_palette_anchor(
+            selection,
+            bounds_w,
+            bounds_h,
+            pw,
+            ph,
+            deck_rect,
+            mode == ToolbarMode::Record,
+        );
         let bw = bounds_w as f32;
         let bh = bounds_h as f32;
         let clamped_x = (base_x + palette_offset.0)
@@ -346,8 +379,15 @@ impl ToolbarLayout {
         let (palette_rect, tools_row_rect, attr_row_rect, picker_origin, font_picker_origin) =
             if show_palette {
                 let (pw, ph) = Self::palette_size(mode, state);
-                let (base_px, base_py) =
-                    Self::default_palette_anchor(selection, bounds_w, bounds_h, pw, ph, deck_rect);
+                let (base_px, base_py) = Self::default_palette_anchor(
+                    selection,
+                    bounds_w,
+                    bounds_h,
+                    pw,
+                    ph,
+                    deck_rect,
+                    mode == ToolbarMode::Record,
+                );
                 let px = (base_px + palette_offset.0)
                     .clamp(EDGE_MARGIN, (bw - pw - EDGE_MARGIN).max(EDGE_MARGIN));
                 let py = (base_py + palette_offset.1)
@@ -489,9 +529,15 @@ impl ToolbarLayout {
         let bh = bounds_h as f32;
         let (pw, ph) = Self::palette_size(ToolbarMode::Record, state);
         let (base_x, base_y) = match record_rect {
-            Some(rect) => {
-                Self::default_palette_anchor(rect, bounds_w, bounds_h, pw, ph, Some(capsule_rect))
-            }
+            Some(rect) => Self::default_palette_anchor(
+                rect,
+                bounds_w,
+                bounds_h,
+                pw,
+                ph,
+                Some(capsule_rect),
+                true,
+            ),
             None => Self::default_record_hud_anchor(capsule_rect, bounds_w, bounds_h, pw, ph),
         };
         let px = (base_x + offset.0).clamp(EDGE_MARGIN, (bw - pw - EDGE_MARGIN).max(EDGE_MARGIN));
