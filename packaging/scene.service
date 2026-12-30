@@ -1,0 +1,14 @@
+[Unit]
+Description=Scene Wayland Screenshot, Pinning, and Recording Daemon
+Documentation=https://github.com/Sheyiyuan/scene
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=@BINDIR@/scene daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

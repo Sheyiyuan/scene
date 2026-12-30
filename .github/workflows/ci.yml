@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy, Tests & Guardrails
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpipewire-0.3-dev \
+            libxkbcommon-dev \
+            libclang-dev \
+            pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy (default features)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test (default features)
+        run: cargo test --all-targets
+
+      - name: Clippy (with OCR feature)
+        run: cargo clippy --all-targets --features ocr -- -D warnings
+
+      - name: Test (with OCR feature)
+        run: cargo test --all-targets --features ocr
+
+      - name: Verify production file line-count guardrail (< 800 lines)
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          LIMIT = 800
+          violations = []
+
+          for path in sorted(pathlib.Path("src").rglob("*.rs")):
+              if "tests" in path.parts or path.name == "tests.rs" or path.name.endswith("_tests.rs"):
+                  continue
+              lines = path.read_text(encoding="utf-8").splitlines()
+              prod_lines = 0
+              for line in lines:
+                  if re.match(r"^\s*#\[cfg\(test\)\]", line):
+                      break
+                  prod_lines += 1
+              if prod_lines >= LIMIT:
+                  violations.append((prod_lines, str(path)))
+
+          if violations:
+              print(f"Found production Rust files with >= {LIMIT} lines:", file=sys.stderr)
+              for count, filepath in violations:
+                  print(f"  {count:4d}  {filepath}", file=sys.stderr)
+              sys.exit(1)
+
+          print(f"OK: all production Rust files in src/ are under {LIMIT} lines.")
+          PY
+
+      - name: Validate installer script syntax
+        run: bash -n install.sh

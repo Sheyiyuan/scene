@@ -1,18 +1,34 @@
 [Desktop Entry]
 Type=Application
 Name=Scene
-GenericName=Screenshot & Screen Pinning
-GenericName[zh_CN]=截图与贴图工具
-Comment=Wayland-native screenshot, screen-pinning, and annotation tool
-Comment[zh_CN]=Wayland 原生截图、贴图与标注工具
+GenericName=Screenshot, Pinning & Screen Recording
+GenericName[zh_CN]=截图、贴图与录屏工具
+Comment=Wayland-native screenshot, scroll capture, screen recording, pinning, annotation, and offline OCR/QR tool
+Comment[zh_CN]=Wayland 原生截图、滚动长截图、录屏、贴图、标注与离线 OCR/二维码工具
 Exec=scene daemon
 Icon=com.sheyiyuan.scene
 Terminal=false
 Categories=Utility;Graphics;
 StartupNotify=false
-Actions=Capture;
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
+Actions=Capture;Scroll;Record;Ocr;
 
 [Desktop Action Capture]
 Name=Capture Region
 Name[zh_CN]=区域截图
 Exec=scene capture
+
+[Desktop Action Scroll]
+Name=Scroll Capture
+Name[zh_CN]=滚动长截图
+Exec=scene scroll
+
+[Desktop Action Record]
+Name=Record Region
+Name[zh_CN]=区域录屏
+Exec=scene record
+
+[Desktop Action Ocr]
+Name=Extract Text (OCR)
+Name[zh_CN]=离线提取文字 (OCR)
+Exec=scene ocr
