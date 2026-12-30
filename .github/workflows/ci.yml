@@ -79,5 +79,5 @@ jobs:
           print(f"OK: all production Rust files in src/ are under {LIMIT} lines.")
           PY
 
-      - name: Validate installer script syntax
-        run: bash -n install.sh
+      - name: Validate shell script syntax
+        run: bash -n install.sh packaging/package.sh

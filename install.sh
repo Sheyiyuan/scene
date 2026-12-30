@@ -53,7 +53,10 @@ Install modes (mutually exclusive):
 Build & service options:
   --ocr             Build with optional offline PaddleOCR support
                     (`cargo build --release --features ocr`).
-  --no-build        Install existing target/release/scene without running cargo.
+  --no-build        Install an existing pre-built binary (./scene or
+                    target/release/scene) without running cargo. When run from
+                    a pre-built release archive (no Cargo.toml), ./scene is
+                    detected and used automatically.
   --enable-service  Reload systemd --user and enable/start scene.service.
   --uninstall       Remove installed files (and disable scene.service if active).
   -h, --help        Show this help message and exit.
@@ -310,9 +313,24 @@ do_install() {
     [[ -f "${ICON_SRC}" ]] || die "missing icon asset: ${ICON_SRC}"
     [[ -f "${SERVICE_SRC}" ]] || die "missing systemd service template: ${SERVICE_SRC}"
 
-    local binary_src="${SCRIPT_DIR}/target/release/${BINARY_NAME}"
+    local bundled_bin="${SCRIPT_DIR}/${BINARY_NAME}"
+    local target_bin="${SCRIPT_DIR}/target/release/${BINARY_NAME}"
+    local binary_src=""
 
-    if [[ "${NO_BUILD}" -eq 0 ]]; then
+    if [[ -x "${bundled_bin}" && ( "${NO_BUILD}" -eq 1 || ! -f "${SCRIPT_DIR}/Cargo.toml" ) ]]; then
+        binary_src="${bundled_bin}"
+        printf 'Using pre-built binary: %s\n' "${binary_src}"
+        if [[ "${BUILD_OCR}" -eq 1 ]]; then
+            printf 'Note: using bundled pre-built binary (--ocr build flag ignored).\n'
+        fi
+    elif [[ "${NO_BUILD}" -eq 1 ]]; then
+        if [[ -x "${target_bin}" ]]; then
+            binary_src="${target_bin}"
+        else
+            die "pre-built binary not found or not executable: ${bundled_bin} or ${target_bin} (build first or omit --no-build)"
+        fi
+    else
+        [[ -f "${SCRIPT_DIR}/Cargo.toml" ]] || die "Cargo.toml not found in ${SCRIPT_DIR} and no pre-built ${BINARY_NAME} binary alongside install.sh"
         command -v cargo >/dev/null 2>&1 || die "cargo not found in PATH"
         local cargo_args=(build --release)
         if [[ "${BUILD_OCR}" -eq 1 ]]; then
@@ -322,8 +340,7 @@ do_install() {
             printf 'Building Scene (release)...\n'
         fi
         (cd "${SCRIPT_DIR}" && cargo "${cargo_args[@]}")
-    else
-        [[ -x "${binary_src}" ]] || die "pre-built binary not found or not executable: ${binary_src} (build first or omit --no-build)"
+        binary_src="${target_bin}"
     fi
 
     TMPDIR_WORK="$(mktemp -d)"
