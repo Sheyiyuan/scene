@@ -241,8 +241,13 @@ impl ScrollStitcher {
         }
 
         let Some(matched) = valid_down else {
-            // Distinguish stationary content with minor local flicker (dy == 0) from true lost sync.
-            if mad_at_zero <= 2.5 {
+            // Distinguish stationary content with local hover/cursor/animation changes (dy == 0)
+            // from true lost sync: when most rows in the dynamic zone did not move, the viewport
+            // is not scrolling out of sync.
+            let dyn_diffs = &row_diff[dynamic_top as usize..dynamic_bottom as usize];
+            let static_rows = dyn_diffs.iter().filter(|&&d| d < STICKY_ROW_DIFF).count();
+            let static_ratio = static_rows as f32 / (dyn_diffs.len().max(1) as f32);
+            if mad_at_zero <= 2.5 || static_ratio >= 0.55 {
                 return ScrollFrameStatus::NoMovement;
             }
             return ScrollFrameStatus::LostSync;

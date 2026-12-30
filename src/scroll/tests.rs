@@ -778,3 +778,33 @@ fn large_blank_gap_at_bottom_of_prev_with_large_step_matches_via_curr_top_fallba
     let mad = image_mean_abs_diff(&stitched, &viewport_slice(&doc, 0, 720));
     assert!(mad < 1.0, "expected fallback MAD < 1.0, got {mad}");
 }
+
+#[test]
+fn local_hover_or_pointer_exit_repaint_returns_no_movement_not_lost_sync() {
+    let width = 400;
+    let viewport_h = 360;
+    let doc = synthesize_textured_document(width, 900);
+    let f0 = viewport_slice(&doc, 0, viewport_h);
+    let mut f_hover = f0.clone();
+
+    // Mutate a localized 56px bottom band (simulating a hover highlight / tooltip disappearing
+    // when the cursor moves out of the selection toward the HUD) while >80% of rows stay static.
+    let stride = width as usize * 4;
+    for y in (viewport_h - 60) as usize..(viewport_h - 4) as usize {
+        for x in 10..(width as usize - 10) {
+            let off = y * stride + x * 4;
+            f_hover.pixels[off] = f_hover.pixels[off].saturating_add(48);
+            f_hover.pixels[off + 1] = f_hover.pixels[off + 1].saturating_add(48);
+            f_hover.pixels[off + 2] = f_hover.pixels[off + 2].saturating_add(48);
+        }
+    }
+
+    let mut stitcher = ScrollStitcher::new();
+    assert_eq!(stitcher.push_frame(f0), ScrollFrameStatus::Initial);
+    assert_eq!(
+        stitcher.push_frame(f_hover),
+        ScrollFrameStatus::NoMovement,
+        "localized repaint with mostly static rows must not trigger LostSync"
+    );
+    assert_eq!(stitcher.dimensions(), (width, viewport_h));
+}

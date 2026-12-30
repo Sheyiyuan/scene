@@ -22,6 +22,14 @@ const MAX_BACKLOG_FRAMES: usize = 6;
 /// Minimum interval between real-time HUD preview thumbnail regenerations.
 const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(180);
 
+/// Minimum consecutive lost-sync frames required before surfacing `ScrollHint::TooFast`,
+/// filtering transient single-frame repaints (e.g. pointer leaving selection or scroll bounce).
+const LOST_SYNC_DEBOUNCE_FRAMES: u32 = 3;
+
+/// Idle duration after which transient `TooFast` / `ScrolledUp` warnings automatically clear
+/// back to the normal stitched dimension readout once the viewport settles.
+const WARNING_AUTO_CLEAR_AFTER: Duration = Duration::from_millis(800);
+
 /// Default HUD preview thumbnail width in physical pixels.
 const PREVIEW_TARGET_W: u32 = 200;
 
@@ -203,6 +211,8 @@ fn run_scroll_loop(
     let mut last_preview_at = Instant::now();
     let mut preview_dirty = false;
     let mut has_preview = shared.status().preview.is_some();
+    let mut consecutive_lost_sync = 0u32;
+    let mut last_warning_at: Option<Instant> = None;
 
     'ingest: loop {
         if shared.cancel_requested.load(Ordering::Acquire) {
@@ -225,6 +235,21 @@ fn run_scroll_loop(
                 }
             }
             Err(StreamRecvError::Timeout) => {
+                if let Some(warn_at) = last_warning_at
+                    && warn_at.elapsed() >= WARNING_AUTO_CLEAR_AFTER
+                {
+                    let mut status = shared.status.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(status.hint, ScrollHint::TooFast | ScrollHint::ScrolledUp) {
+                        status.hint = if status.frames_stitched > 1 {
+                            ScrollHint::Scrolling
+                        } else {
+                            ScrollHint::Ready
+                        };
+                        status.lost_sync_active = false;
+                    }
+                    consecutive_lost_sync = 0;
+                    last_warning_at = None;
+                }
                 if preview_dirty && last_preview_at.elapsed() >= PREVIEW_MIN_INTERVAL {
                     let preview = stitcher.render_tail_preview(PREVIEW_TARGET_W, PREVIEW_MAX_H);
                     let mut status = shared.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -286,23 +311,50 @@ fn run_scroll_loop(
 
             match outcome {
                 ScrollFrameStatus::Initial => {
+                    consecutive_lost_sync = 0;
+                    last_warning_at = None;
                     status.hint = ScrollHint::Ready;
                     status.lost_sync_active = false;
                 }
                 ScrollFrameStatus::Appended { .. } => {
+                    consecutive_lost_sync = 0;
+                    last_warning_at = None;
                     status.hint = ScrollHint::Scrolling;
                     status.lost_sync_active = false;
                 }
-                ScrollFrameStatus::NoMovement => {}
+                ScrollFrameStatus::NoMovement => {
+                    consecutive_lost_sync = 0;
+                    if let Some(warn_at) = last_warning_at
+                        && warn_at.elapsed() >= WARNING_AUTO_CLEAR_AFTER
+                    {
+                        if matches!(status.hint, ScrollHint::TooFast | ScrollHint::ScrolledUp) {
+                            status.hint = if status.frames_stitched > 1 {
+                                ScrollHint::Scrolling
+                            } else {
+                                ScrollHint::Ready
+                            };
+                            status.lost_sync_active = false;
+                        }
+                        last_warning_at = None;
+                    }
+                }
                 ScrollFrameStatus::ScrolledUp => {
+                    consecutive_lost_sync = 0;
+                    last_warning_at = Some(Instant::now());
                     status.hint = ScrollHint::ScrolledUp;
                     status.lost_sync_active = false;
                 }
                 ScrollFrameStatus::LostSync => {
-                    status.hint = ScrollHint::TooFast;
-                    status.lost_sync_active = true;
+                    consecutive_lost_sync = consecutive_lost_sync.saturating_add(1);
+                    if consecutive_lost_sync >= LOST_SYNC_DEBOUNCE_FRAMES {
+                        last_warning_at = Some(Instant::now());
+                        status.hint = ScrollHint::TooFast;
+                        status.lost_sync_active = true;
+                    }
                 }
                 ScrollFrameStatus::MaxHeightReached => {
+                    consecutive_lost_sync = 0;
+                    last_warning_at = None;
                     status.hint = ScrollHint::MaxHeightReached;
                     status.lost_sync_active = false;
                 }
