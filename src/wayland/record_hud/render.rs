@@ -15,7 +15,7 @@ use crate::{
     geometry::{RectI, physical_size},
     record::RecordFormat,
     text::TextEngine,
-    theme::{self, ACCENT_LIME, IconKind, ON_ACCENT, STATUS_RED, TEXT_PRIMARY, TEXT_SECONDARY},
+    theme::{self, CONTROL_RADIUS, IconKind, PANEL_RADIUS, rgba_tuple, rgba_with_alpha},
     tray::format_elapsed_mm_ss,
     wayland::{
         DaemonState,
@@ -25,15 +25,6 @@ use crate::{
 };
 
 use super::{RecordHud, RecordHudHit, RecordHudLayout, format_badge_label, tooltip_for_hud_hit};
-
-/// Recording coral red accent (`#f43f5e`).
-pub const RECORD_CORAL: (u8, u8, u8, u8) = (244, 63, 94, 255);
-/// Hovered recording coral pill (`#fb5a76`).
-const RECORD_CORAL_HOVER: (u8, u8, u8, u8) = (251, 90, 118, 255);
-/// Paused amber accent (`#f59e0b`).
-pub const RECORD_AMBER: (u8, u8, u8, u8) = (245, 158, 11, 255);
-/// Finalizing accent (Scene lime `#c8f526`).
-pub const RECORD_FINALIZING: (u8, u8, u8, u8) = ACCENT_LIME;
 
 /// Visual state passed into [`RecordHudLayout::draw`] / [`RecordHudLayout::draw_chrome`].
 #[derive(Debug, Clone, Copy)]
@@ -146,25 +137,26 @@ impl RecordHudLayout {
         text: &mut TextEngine,
         scale: f32,
     ) {
+        let pal = theme::palette();
         let xf = Transform::from_scale(scale, scale);
 
         // 1. Outer-only 2px border strictly outside `record_rect` (non-AA to prevent edge bleed).
         let border_color = if self.finalizing || chrome.snapshot_flash {
-            RECORD_FINALIZING
+            pal.selection_stroke
         } else if chrome.paused {
-            RECORD_AMBER
+            pal.record_amber
         } else {
-            RECORD_CORAL
+            pal.record_coral
         };
         let mut border_paint = Paint {
             anti_alias: false,
             ..Paint::default()
         };
         border_paint.set_color_rgba8(
-            border_color.0,
-            border_color.1,
-            border_color.2,
-            border_color.3,
+            border_color[0],
+            border_color[1],
+            border_color[2],
+            border_color[3],
         );
         for strip in self.border_strips.into_iter().flatten() {
             if let Some(r) = Rect::from_xywh(strip.0, strip.1, strip.2, strip.3) {
@@ -172,9 +164,9 @@ impl RecordHudLayout {
             }
         }
 
-        // 2. SkyPath Apple Modern Dark floating control capsule.
+        // 2. Flat-minimal floating control capsule.
         let (cx, cy, cw, ch) = self.capsule_rect;
-        theme::draw_capsule(pixmap, cx, cy, cw, ch, ch * 0.5, true, scale);
+        theme::draw_capsule(pixmap, cx, cy, cw, ch, PANEL_RADIUS, true, scale);
 
         // 3. Left drag grip handle.
         if let Some((gx, gy, gw, gh)) = self.item_rect(RecordHudHit::DragHandle) {
@@ -187,13 +179,18 @@ impl RecordHudLayout {
                     anti_alias: true,
                     ..Paint::default()
                 };
-                p.set_color_rgba8(255, 255, 255, 24);
+                p.set_color_rgba8(
+                    pal.surface_hover[0],
+                    pal.surface_hover[1],
+                    pal.surface_hover[2],
+                    pal.surface_hover[3],
+                );
                 pixmap.fill_path(&bg, &p, FillRule::Winding, xf, None);
             }
             let fg = if is_hov {
-                TEXT_PRIMARY
+                rgba_tuple(pal.text_primary)
             } else {
-                (TEXT_SECONDARY.0, TEXT_SECONDARY.1, TEXT_SECONDARY.2, 175)
+                rgba_tuple(pal.text_muted)
             };
             theme::draw_icon(
                 pixmap,
@@ -206,17 +203,17 @@ impl RecordHudLayout {
             );
         }
 
-        // 4. Pulsing coral status dot (or steady amber when paused / steady lime when finalizing).
+        // 4. Pulsing coral status dot (or steady amber when paused / crisp accent when finalizing).
         let (dx, dy) = self.dot_center;
         let dot_rgba = if self.finalizing {
-            RECORD_FINALIZING
+            rgba_tuple(pal.accent)
         } else if chrome.paused {
-            RECORD_AMBER
+            rgba_tuple(pal.record_amber)
         } else {
             let step = chrome.pulse_phase % 8;
             let level = if step <= 4 { step } else { 8 - step };
             let alpha = 120u8.saturating_add(level.saturating_mul(33));
-            (RECORD_CORAL.0, RECORD_CORAL.1, RECORD_CORAL.2, alpha)
+            rgba_with_alpha(pal.record_coral, alpha)
         };
         if !self.finalizing
             && !chrome.paused
@@ -227,9 +224,9 @@ impl RecordHudLayout {
                 ..Paint::default()
             };
             hp.set_color_rgba8(
-                RECORD_CORAL.0,
-                RECORD_CORAL.1,
-                RECORD_CORAL.2,
+                pal.record_coral[0],
+                pal.record_coral[1],
+                pal.record_coral[2],
                 dot_rgba.3 / 4,
             );
             pixmap.fill_path(&halo, &hp, FillRule::Winding, xf, None);
@@ -255,25 +252,35 @@ impl RecordHudLayout {
             th,
             12.0,
             true,
-            TEXT_PRIMARY,
+            rgba_tuple(pal.text_primary),
             scale,
         );
 
-        // 6. Compact format pill (`MP4` / `GIF` / `WebP` / `WebM`).
+        // 6. Compact format badge (`MP4` / `GIF` / `WebP` / `WebM`).
         let (fx, fy, fw, fh) = self.format_rect;
-        if let Some(pill) = theme::rounded_rect_path(fx, fy, fw, fh, fh * 0.5) {
+        if let Some(pill) = theme::rounded_rect_path(fx, fy, fw, fh, CONTROL_RADIUS.min(fh * 0.5)) {
             let mut fill = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
-            fill.set_color_rgba8(255, 255, 255, 20);
+            fill.set_color_rgba8(
+                pal.badge_bg[0],
+                pal.badge_bg[1],
+                pal.badge_bg[2],
+                pal.badge_bg[3],
+            );
             pixmap.fill_path(&pill, &fill, FillRule::Winding, xf, None);
 
             let mut border = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
-            border.set_color_rgba8(255, 255, 255, 36);
+            border.set_color_rgba8(
+                pal.border_subtle[0],
+                pal.border_subtle[1],
+                pal.border_subtle[2],
+                pal.border_subtle[3],
+            );
             let st = Stroke {
                 width: (1.0 / scale.max(0.5)).max(0.75),
                 ..Stroke::default()
@@ -289,14 +296,14 @@ impl RecordHudLayout {
             fh,
             9.5,
             true,
-            TEXT_SECONDARY,
+            rgba_tuple(pal.badge_text),
             scale,
         );
 
         // 7. Subtle vertical dividers.
         let sep_w = (1.0 / scale.max(0.5)).max(0.8);
         let mut sep_paint = Paint::default();
-        sep_paint.set_color_rgba8(255, 255, 255, 34);
+        sep_paint.set_color_rgba8(pal.sep[0], pal.sep[1], pal.sep[2], pal.sep[3]);
         let sep_count = if self.finalizing { 1 } else { 2 };
         for &sx in &self.seps[..sep_count] {
             if let Some(r) = Rect::from_xywh(sx - sep_w * 0.5, cy + 9.0, sep_w, ch - 18.0) {
@@ -316,7 +323,7 @@ impl RecordHudLayout {
                 ah,
                 11.5,
                 false,
-                RECORD_FINALIZING,
+                rgba_tuple(pal.text_primary),
                 scale,
             );
             return;
@@ -337,9 +344,9 @@ impl RecordHudLayout {
                 scale,
             );
             let fg = if chrome.annotating {
-                ON_ACCENT
+                rgba_tuple(pal.on_accent)
             } else {
-                TEXT_PRIMARY
+                rgba_tuple(pal.text_primary)
             };
             theme::draw_icon(
                 pixmap,
@@ -350,7 +357,7 @@ impl RecordHudLayout {
                 fg,
                 scale,
             );
-            // Subtle lime indicator dot when annotations remain visible on screen in pass-through mode.
+            // Subtle accent dot when annotations remain visible on screen in pass-through mode.
             if !chrome.annotating && chrome.has_annotations {
                 let bx = ax + aw - 4.5;
                 let by = ay + 4.5;
@@ -359,7 +366,12 @@ impl RecordHudLayout {
                         anti_alias: true,
                         ..Paint::default()
                     };
-                    rp.set_color_rgba8(24, 24, 28, 240);
+                    rp.set_color_rgba8(
+                        pal.surface_bg[0],
+                        pal.surface_bg[1],
+                        pal.surface_bg[2],
+                        240,
+                    );
                     pixmap.fill_path(&ring, &rp, FillRule::Winding, xf, None);
                 }
                 if let Some(dot) = PathBuilder::from_circle(bx, by, 2.4) {
@@ -367,7 +379,7 @@ impl RecordHudLayout {
                         anti_alias: true,
                         ..Paint::default()
                     };
-                    dp.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 255);
+                    dp.set_color_rgba8(pal.accent[0], pal.accent[1], pal.accent[2], pal.accent[3]);
                     pixmap.fill_path(&dot, &dp, FillRule::Winding, xf, None);
                 }
             }
@@ -388,9 +400,9 @@ impl RecordHudLayout {
                 scale,
             );
             let fg = if chrome.snapshot_flash {
-                ON_ACCENT
+                rgba_tuple(pal.on_accent)
             } else {
-                TEXT_PRIMARY
+                rgba_tuple(pal.text_primary)
             };
             theme::draw_icon(
                 pixmap,
@@ -408,9 +420,9 @@ impl RecordHudLayout {
             let is_hov = chrome.hovered == Some(RecordHudHit::PauseToggle);
             theme::draw_pill_button(pixmap, px, py, pw, ph, is_hov, false, false, scale);
             let (icon, fg) = if chrome.paused {
-                (IconKind::Play, RECORD_AMBER)
+                (IconKind::Play, rgba_tuple(pal.record_amber))
             } else {
-                (IconKind::Pause, TEXT_PRIMARY)
+                (IconKind::Pause, rgba_tuple(pal.text_primary))
             };
             theme::draw_icon(pixmap, icon, px + pw * 0.5, py + ph * 0.5, 13.0, fg, scale);
         }
@@ -419,23 +431,30 @@ impl RecordHudLayout {
         if let Some((sx, sy, sw, sh)) = self.item_rect(RecordHudHit::Stop) {
             let is_hov = chrome.hovered == Some(RecordHudHit::Stop);
             let fill_rgba = if is_hov {
-                RECORD_CORAL_HOVER
+                pal.record_coral_hover
             } else {
-                RECORD_CORAL
+                pal.record_coral
             };
-            if let Some(path) = theme::rounded_rect_path(sx, sy, sw, sh, sh * 0.5) {
+            if let Some(path) =
+                theme::rounded_rect_path(sx, sy, sw, sh, CONTROL_RADIUS.min(sh * 0.5))
+            {
                 let mut p = Paint {
                     anti_alias: true,
                     ..Paint::default()
                 };
-                p.set_color_rgba8(fill_rgba.0, fill_rgba.1, fill_rgba.2, fill_rgba.3);
+                p.set_color_rgba8(fill_rgba[0], fill_rgba[1], fill_rgba[2], fill_rgba[3]);
                 pixmap.fill_path(&path, &p, FillRule::Winding, xf, None);
 
                 let mut b = Paint {
                     anti_alias: true,
                     ..Paint::default()
                 };
-                b.set_color_rgba8(255, 255, 255, if is_hov { 64 } else { 42 });
+                b.set_color_rgba8(
+                    pal.border_subtle[0],
+                    pal.border_subtle[1],
+                    pal.border_subtle[2],
+                    pal.border_subtle[3],
+                );
                 let st = Stroke {
                     width: (1.0 / scale.max(0.5)).max(0.75),
                     ..Stroke::default()
@@ -466,14 +485,14 @@ impl RecordHudLayout {
             );
         }
 
-        // Cancel (`×`) button.
+        // Cancel (`×`) button (neutral until hovered).
         if let Some((kx, ky, kw, kh)) = self.item_rect(RecordHudHit::Cancel) {
             let is_hov = chrome.hovered == Some(RecordHudHit::Cancel);
             theme::draw_pill_button(pixmap, kx, ky, kw, kh, is_hov, false, true, scale);
             let fg = if is_hov {
-                (255, 255, 255, 255)
+                rgba_tuple(pal.danger_hover_fg)
             } else {
-                STATUS_RED
+                rgba_tuple(pal.text_secondary)
             };
             theme::draw_icon(
                 pixmap,

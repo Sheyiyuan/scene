@@ -7,7 +7,7 @@ use crate::{
     image_io::RgbaImage,
     ime::CaretRectLogical,
     text::TextEngine,
-    theme::{self, ACCENT_LIME},
+    theme,
 };
 
 use super::{CanvasEditor, TextEditSession};
@@ -96,20 +96,22 @@ impl TextEditSession {
         let box_h = (total_h + pad_y * 2.0) * zoom;
         let xf = Transform::from_scale(scale, scale);
 
-        // 1. Translucent dark backing box + crisp lime focus outline.
+        let pal = theme::palette();
+
+        // 1. Translucent surface backing box + crisp accent focus outline.
         if let Some(bg_path) = theme::rounded_rect_path(box_x, box_y, box_w, box_h, 6.0 * zoom) {
             let mut bg = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
-            bg.set_color_rgba8(18, 20, 24, 210);
+            bg.set_color_rgba8(pal.surface_bg[0], pal.surface_bg[1], pal.surface_bg[2], 215);
             pixmap.fill_path(&bg_path, &bg, FillRule::Winding, xf, None);
 
             let mut border = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
-            border.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 235);
+            border.set_color_rgba8(pal.accent[0], pal.accent[1], pal.accent[2], 235);
             let st = Stroke {
                 width: 1.5,
                 ..Stroke::default()
@@ -148,7 +150,12 @@ impl TextEditSession {
                         line_height * zoom,
                     ) {
                         let mut hl_paint = Paint::default();
-                        hl_paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 62);
+                        hl_paint.set_color_rgba8(
+                            pal.surface_active[0],
+                            pal.surface_active[1],
+                            pal.surface_active[2],
+                            pal.surface_active[3].max(56),
+                        );
                         pixmap.fill_rect(hl, &hl_paint, xf, None);
                     }
                 }
@@ -210,7 +217,12 @@ impl TextEditSession {
                             anti_alias: true,
                             ..Paint::default()
                         };
-                        ul_paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 255);
+                        ul_paint.set_color_rgba8(
+                            pal.accent[0],
+                            pal.accent[1],
+                            pal.accent[2],
+                            pal.accent[3],
+                        );
                         let st = Stroke {
                             width: (2.0 * zoom).clamp(1.2, 3.0),
                             line_cap: LineCap::Round,
@@ -237,7 +249,7 @@ impl TextEditSession {
             )
         {
             let mut cp = Paint::default();
-            cp.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 255);
+            cp.set_color_rgba8(pal.accent[0], pal.accent[1], pal.accent[2], pal.accent[3]);
             pixmap.fill_rect(caret_r, &cp, xf, None);
         }
 

@@ -207,7 +207,9 @@ fn live_mode_suppresses_attr_dims_tools_and_keeps_actions_interactive() {
             .is_none()
     );
 
-    // Render Live Mode toolbar and confirm LiveToggle pill renders Scene lime highlight.
+    // Render Live Mode toolbar and confirm LiveToggle pill renders restrained primary accent fill.
+    let _theme_guard = crate::theme::TEST_THEME_LOCK.read().unwrap();
+    let expected = crate::theme::palette().accent;
     let (mx, my, mw, mh) = layout.primary_rect();
     let mut pix = Pixmap::new((mx + mw + 32.0) as u32, (my + mh + 32.0) as u32).unwrap();
     let mut text = TextEngine::new();
@@ -221,9 +223,10 @@ fn live_mode_suppresses_attr_dims_tools_and_keeps_actions_interactive() {
             (lr.1 + lr.3 * 0.5).round() as u32,
         )
         .unwrap();
-    assert!(
-        px.green() > 210 && px.red() > 170 && px.blue() < 80,
-        "LiveToggle in live_mode must render Scene lime pill, got {px:?}"
+    assert_eq!(
+        [px.red(), px.green(), px.blue(), px.alpha()],
+        expected,
+        "LiveToggle in live_mode must render palette accent fill, got {px:?}"
     );
 }
 
@@ -360,7 +363,9 @@ fn record_popover_layout_hit_test_format_fps_audio_disabling_and_exclusivity() {
         assert!(!label.contains('(') && !label.contains(')') && !label.contains('（'));
     }
 
-    // Render popover cleanly into a pixmap.
+    // Render popover cleanly into a pixmap and confirm hovered RecordStart CTA uses accent_hover.
+    let _theme_guard = crate::theme::TEST_THEME_LOCK.read().unwrap();
+    let expected = crate::theme::palette().accent_hover;
     let mut pix = Pixmap::new(1920, 1080).unwrap();
     let mut text = TextEngine::new();
     layout.draw(
@@ -377,8 +382,9 @@ fn record_popover_layout_hit_test_format_fps_audio_disabling_and_exclusivity() {
             (start_r.1 + start_r.3 * 0.5).round() as u32,
         )
         .unwrap();
-    assert!(
-        px.green() > 210 && px.red() > 170 && px.blue() < 80,
-        "RecordStart CTA must render Scene lime fill, got {px:?}"
+    assert_eq!(
+        [px.red(), px.green(), px.blue(), px.alpha()],
+        expected,
+        "RecordStart CTA must render palette accent_hover fill, got {px:?}"
     );
 }

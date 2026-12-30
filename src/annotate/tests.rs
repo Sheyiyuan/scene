@@ -470,17 +470,19 @@ fn filled_shapes_hit_interior_and_loupe_resize_handle_hits() {
 }
 
 #[test]
-fn default_style_is_scene_lime_with_linked_fill_and_persists_cleanly() {
+fn default_style_is_vivid_red_with_linked_fill_and_persists_cleanly() {
     let mut s = AnnotationStyle::default();
-    assert_eq!(s.color, COLOR_LIME);
+    assert_eq!(s.color, DEFAULT_COLOR);
+    assert_eq!(DEFAULT_COLOR, [239, 68, 68, 255]);
+    assert!(PICKER_PRESETS.contains(&COLOR_LIME));
     assert_eq!(
         s.fill_color,
-        [COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 0]
+        [DEFAULT_COLOR[0], DEFAULT_COLOR[1], DEFAULT_COLOR[2], 0]
     );
     assert!(s.link_fill_color);
     assert_eq!(
         s.effective_fill_color(),
-        [COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 0]
+        [DEFAULT_COLOR[0], DEFAULT_COLOR[1], DEFAULT_COLOR[2], 0]
     );
 
     // While linked, updating stroke RGB synchronizes fill RGB without touching fill alpha.

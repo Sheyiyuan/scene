@@ -11,7 +11,7 @@ use crate::{
     annotate::PreviewViewport,
     geometry::{RectI, normalize_rect, physical_size, place_magnifier},
     text::TextEngine,
-    theme::{self, ACCENT_LIME, MAGNIFIER_CARD_H, MAGNIFIER_CARD_W, TEXT_PRIMARY},
+    theme::{self, MAGNIFIER_CARD_H, MAGNIFIER_CARD_W, PANEL_RADIUS, rgba_tuple},
 };
 
 use super::super::DaemonState;
@@ -298,6 +298,7 @@ impl CaptureOverlay {
                 }
             }
 
+            let pal = theme::palette();
             if is_hover_snap {
                 if let Some(r) = Rect::from_xywh(rx, ry, rw, rh) {
                     let xf = Transform::from_scale(scale_f, scale_f);
@@ -305,20 +306,30 @@ impl CaptureOverlay {
                         anti_alias: true,
                         ..Paint::default()
                     };
-                    tint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 26);
+                    tint.set_color_rgba8(
+                        pal.selection_stroke[0],
+                        pal.selection_stroke[1],
+                        pal.selection_stroke[2],
+                        18,
+                    );
                     pixmap.fill_rect(r, &tint, xf, None);
 
                     let path = PathBuilder::from_rect(r);
-                    let mut glow = Paint {
+                    let mut outer = Paint {
                         anti_alias: true,
                         ..Paint::default()
                     };
-                    glow.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 56);
-                    let glow_st = Stroke {
-                        width: 4.5,
+                    outer.set_color_rgba8(
+                        pal.selection_outer[0],
+                        pal.selection_outer[1],
+                        pal.selection_outer[2],
+                        pal.selection_outer[3],
+                    );
+                    let outer_st = Stroke {
+                        width: 3.5,
                         ..Stroke::default()
                     };
-                    pixmap.stroke_path(&path, &glow, &glow_st, xf, None);
+                    pixmap.stroke_path(&path, &outer, &outer_st, xf, None);
                 }
                 theme::draw_dashed_rounded_rect(
                     pixmap,
@@ -327,8 +338,8 @@ impl CaptureOverlay {
                     rw,
                     rh,
                     4.0,
-                    ACCENT_LIME,
-                    2.0,
+                    rgba_tuple(pal.selection_stroke),
+                    1.75,
                     7.0,
                     4.5,
                     scale_f,
@@ -336,12 +347,42 @@ impl CaptureOverlay {
             } else if live_mode {
                 theme::draw_selection_border_only(pixmap, rx, ry, rw, rh, scale_f);
             } else if standalone {
+                if let Some(outer) =
+                    theme::rounded_rect_path(rx - 0.75, ry - 0.75, rw + 1.5, rh + 1.5, 8.75)
+                {
+                    let mut op = Paint {
+                        anti_alias: true,
+                        ..Paint::default()
+                    };
+                    op.set_color_rgba8(
+                        pal.selection_outer[0],
+                        pal.selection_outer[1],
+                        pal.selection_outer[2],
+                        pal.selection_outer[3],
+                    );
+                    let ost = Stroke {
+                        width: 1.5,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(
+                        &outer,
+                        &op,
+                        &ost,
+                        Transform::from_scale(scale_f, scale_f),
+                        None,
+                    );
+                }
                 if let Some(border) = theme::rounded_rect_path(rx, ry, rw, rh, 8.0) {
                     let mut bp = Paint {
                         anti_alias: true,
                         ..Paint::default()
                     };
-                    bp.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 210);
+                    bp.set_color_rgba8(
+                        pal.selection_stroke[0],
+                        pal.selection_stroke[1],
+                        pal.selection_stroke[2],
+                        230,
+                    );
                     let st = Stroke {
                         width: 1.5,
                         ..Stroke::default()
@@ -381,7 +422,16 @@ impl CaptureOverlay {
             } else {
                 (ry + 8.0).min((mon.logical_h as f32 - pill_h - 6.0).max(6.0))
             };
-            theme::draw_capsule(pixmap, pill_x, pill_y, pill_w, pill_h, 12.0, true, scale_f);
+            theme::draw_capsule(
+                pixmap,
+                pill_x,
+                pill_y,
+                pill_w,
+                pill_h,
+                PANEL_RADIUS,
+                true,
+                scale_f,
+            );
             text.draw_label_centered(
                 pixmap,
                 &dim_label,
@@ -391,7 +441,7 @@ impl CaptureOverlay {
                 pill_h,
                 11.5,
                 true,
-                TEXT_PRIMARY,
+                rgba_tuple(pal.text_primary),
                 scale_f,
             );
         }

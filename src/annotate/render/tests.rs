@@ -1,7 +1,8 @@
 use super::primitives::contrast_text_color;
 use super::*;
 use crate::annotate::{
-    AnnotationStyle, COLOR_AMBER, COLOR_CYAN, COLOR_RED, LoupeShape, StrokePreset,
+    AnnotationStyle, COLOR_AMBER, COLOR_CYAN, COLOR_IVORY, COLOR_LIME, COLOR_RED, LoupeShape,
+    StrokePreset,
 };
 
 fn make_checker_image(w: u32, h: u32) -> RgbaImage {

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use tiny_skia::{Color, Pixmap};
 
 use crate::{
-    annotate::{AnnotationKind, AnnotationStyle, AnnotationTool, COLOR_LIME, COLOR_RED},
+    annotate::{AnnotationKind, AnnotationStyle, AnnotationTool, COLOR_RED},
     geometry::{RectI, physical_size},
     record::RecordFormat,
     text::TextEngine,
@@ -339,27 +339,22 @@ fn clipped_annotations_never_bleed_outside_record_rect_and_toggle_selection_hand
         1.0,
     );
 
-    let count_lime = |p: &Pixmap| -> usize {
+    let count_selection_white = |p: &Pixmap| -> usize {
         p.data()
             .as_chunks::<4>()
             .0
             .iter()
-            .filter(|px| {
-                px[3] > 180
-                    && (i16::from(px[0]) - i16::from(COLOR_LIME[0])).abs() < 40
-                    && (i16::from(px[1]) - i16::from(COLOR_LIME[1])).abs() < 40
-                    && px[2] < 100
-            })
+            .filter(|px| px[3] > 200 && px[0] > 230 && px[1] > 230 && px[2] > 230)
             .count()
     };
     assert_eq!(
-        count_lime(&pass_pix),
+        count_selection_white(&pass_pix),
         0,
         "pass-through render must hide selection handles"
     );
     assert!(
-        count_lime(&ann_pix) > 20,
-        "annotation render must show lime selection chrome when item is selected"
+        count_selection_white(&ann_pix) > 20,
+        "annotation render must show crisp white selection chrome when item is selected"
     );
 }
 

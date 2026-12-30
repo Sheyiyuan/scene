@@ -13,12 +13,12 @@ mod tests;
 use tiny_skia::{FillRule, LineCap, PathBuilder, Pixmap, Rect, Stroke, StrokeDash, Transform};
 
 use crate::annotate::{
-    Annotation, AnnotationDoc, AnnotationKind, COLOR_IVORY, COLOR_LIME, LOUPE_SRC_MAX_HALF,
-    LOUPE_SRC_MIN_HALF, annotation_bounding_box, loupe_resize_handle_pos, loupe_view_radii,
-    normalize_rect,
+    Annotation, AnnotationDoc, AnnotationKind, LOUPE_SRC_MAX_HALF, LOUPE_SRC_MIN_HALF,
+    annotation_bounding_box, loupe_resize_handle_pos, loupe_view_radii, normalize_rect,
 };
 use crate::image_io::RgbaImage;
 use crate::text::TextEngine;
+use crate::theme;
 
 use effects::{LoupeSpec, draw_loupe, draw_mosaic, loupe_corner_radius_log, loupe_shape_path};
 use pixel::{aa_paint, premul_pixmap_to_straight_rgba, straight_rgba_to_premul_pixmap};
@@ -301,9 +301,17 @@ fn render_selection_overlay(
     item: &Annotation,
     text: &mut TextEngine,
 ) {
+    let pal = theme::palette();
     let s = xf.stroke_scale.max(0.05);
-    let lime_paint = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 240]);
+    let outer_paint = aa_paint(pal.selection_outer);
+    let stroke_paint = aa_paint(pal.selection_stroke);
     let dash = StrokeDash::new(vec![(5.5 * s).max(2.0), (3.5 * s).max(1.5)], 0.0);
+    let outer_dashed = Stroke {
+        width: (2.4 * s).max(1.8),
+        line_cap: LineCap::Round,
+        dash: dash.clone(),
+        ..Stroke::default()
+    };
     let dashed = Stroke {
         width: (1.4 * s).max(1.0),
         line_cap: LineCap::Round,
@@ -327,8 +335,20 @@ fn render_selection_overlay(
         let (vpx, vpy) = xf.to_phys(view_cx, view_cy);
         let v_pad = 6.5 * s;
         let corner_p = loupe_corner_radius_log(vx, vy) * s + v_pad * 0.5;
-        let subtle_paint = aa_paint([COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 165]);
+        let subtle_outer = aa_paint(pal.selection_outer);
+        let subtle_paint = aa_paint([
+            pal.selection_stroke[0],
+            pal.selection_stroke[1],
+            pal.selection_stroke[2],
+            210,
+        ]);
         let subtle_dash = StrokeDash::new(vec![(5.5 * s).max(2.0), (4.0 * s).max(1.5)], 0.0);
+        let subtle_outer_stroke = Stroke {
+            width: (2.1 * s).max(1.6),
+            line_cap: LineCap::Round,
+            dash: subtle_dash.clone(),
+            ..Stroke::default()
+        };
         let subtle_stroke = Stroke {
             width: (1.1 * s).max(0.9),
             line_cap: LineCap::Round,
@@ -340,6 +360,13 @@ fn render_selection_overlay(
         {
             pixmap.stroke_path(
                 &outline,
+                &subtle_outer,
+                &subtle_outer_stroke,
+                Transform::identity(),
+                None,
+            );
+            pixmap.stroke_path(
+                &outline,
                 &subtle_paint,
                 &subtle_stroke,
                 Transform::identity(),
@@ -347,7 +374,7 @@ fn render_selection_overlay(
             );
         }
 
-        // Prominent lime-rimmed white resize handle at the bottom-right rim.
+        // Crisp white resize handle outlined in dark charcoal at the bottom-right rim.
         let (rh_lx, rh_ly) = loupe_resize_handle_pos(view_cx, view_cy, vx, vy, shape);
         let (rh_px, rh_py) = xf.to_phys(rh_lx, rh_ly);
         if let Some(sh) = PathBuilder::from_circle(rh_px, rh_py + 1.0 * s, 6.2 * s) {
@@ -388,7 +415,14 @@ fn render_selection_overlay(
     let h = ph + pad * 2.0;
     if let Some(rect) = Rect::from_xywh(x0, y0, w.max(1.0), h.max(1.0)) {
         let path = PathBuilder::from_rect(rect);
-        pixmap.stroke_path(&path, &lime_paint, &dashed, Transform::identity(), None);
+        pixmap.stroke_path(
+            &path,
+            &outer_paint,
+            &outer_dashed,
+            Transform::identity(),
+            None,
+        );
+        pixmap.stroke_path(&path, &stroke_paint, &dashed, Transform::identity(), None);
     }
 
     for (cx, cy) in [(x0, y0), (x0 + w, y0), (x0, y0 + h), (x0 + w, y0 + h)] {
@@ -397,12 +431,13 @@ fn render_selection_overlay(
 }
 
 fn draw_handle_dot(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, s: f32) {
+    let pal = theme::palette();
     if let Some(dot) = PathBuilder::from_circle(cx, cy, r.max(2.0)) {
-        let fill = aa_paint(COLOR_IVORY);
+        let fill = aa_paint(pal.handle_fill);
         pixmap.fill_path(&dot, &fill, FillRule::Winding, Transform::identity(), None);
-        let stroke_paint = aa_paint(COLOR_LIME);
+        let stroke_paint = aa_paint(pal.handle_stroke);
         let st = Stroke {
-            width: (1.3 * s).max(1.0),
+            width: (1.25 * s).max(1.0),
             ..Stroke::default()
         };
         pixmap.stroke_path(&dot, &stroke_paint, &st, Transform::identity(), None);

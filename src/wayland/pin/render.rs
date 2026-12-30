@@ -10,10 +10,7 @@ use crate::{
     geometry::{PinTransform, physical_size},
     image_io::RgbaImage,
     text::TextEngine,
-    theme::{
-        self, ACCENT_LIME, CAPSULE_BG_ACTIVE, CAPSULE_BORDER, CAPSULE_BORDER_ACTIVE, STATUS_YELLOW,
-        TEXT_PRIMARY,
-    },
+    theme::{self, PANEL_RADIUS, rgba_tuple, rgba_with_alpha},
     wayland::{DaemonState, editor::CanvasEditor, toolbar::draw_tooltip},
 };
 
@@ -161,8 +158,13 @@ pub(super) fn render_pin_to_pixmap(
 
     pixmap.fill(Color::TRANSPARENT);
 
+    let pal = theme::palette();
     let eff_alpha = effective_pin_alpha(transform);
-    let corner_r = if transform.collapsed { 12.0 } else { 6.0 };
+    let corner_r = if transform.collapsed {
+        PANEL_RADIUS
+    } else {
+        6.0
+    };
 
     // 1. Soft elevation shadow behind the card (skipped if nearly invisible).
     if eff_alpha > 0.25 {
@@ -184,10 +186,10 @@ pub(super) fn render_pin_to_pixmap(
                 ..Paint::default()
             };
             bg.set_color_rgba8(
-                CAPSULE_BG_ACTIVE.0,
-                CAPSULE_BG_ACTIVE.1,
-                CAPSULE_BG_ACTIVE.2,
-                (235.0 * eff_alpha).round() as u8,
+                pal.surface_bg[0],
+                pal.surface_bg[1],
+                pal.surface_bg[2],
+                (f32::from(pal.surface_bg[3]) * eff_alpha).round() as u8,
             );
             pixmap.fill_path(&bg_path, &bg, FillRule::Winding, xf, None);
         }
@@ -219,9 +221,9 @@ pub(super) fn render_pin_to_pixmap(
                     ..Paint::default()
                 };
                 ring_paint.set_color_rgba8(
-                    CAPSULE_BG_ACTIVE.0,
-                    CAPSULE_BG_ACTIVE.1,
-                    CAPSULE_BG_ACTIVE.2,
+                    pal.surface_bg[0],
+                    pal.surface_bg[1],
+                    pal.surface_bg[2],
                     dot_alpha,
                 );
                 pixmap.fill_path(&ring, &ring_paint, FillRule::Winding, xf, None);
@@ -231,7 +233,7 @@ pub(super) fn render_pin_to_pixmap(
                     anti_alias: true,
                     ..Paint::default()
                 };
-                dot_paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, dot_alpha);
+                dot_paint.set_color_rgba8(pal.accent[0], pal.accent[1], pal.accent[2], dot_alpha);
                 pixmap.fill_path(&dot, &dot_paint, FillRule::Winding, xf, None);
             }
         }
@@ -266,7 +268,7 @@ pub(super) fn render_pin_to_pixmap(
         }
     }
 
-    // 3. Border: lime glow in annotating mode, yellow dashed in Ghost mode, else crisp hairline.
+    // 3. Border: crisp double-stroke in annotating mode, amber dashed in Ghost mode, else hairline.
     if transform.ghost {
         theme::draw_dashed_rounded_rect(
             pixmap,
@@ -275,13 +277,42 @@ pub(super) fn render_pin_to_pixmap(
             (cw as f32 - 1.5).max(1.0),
             (ch as f32 - 1.5).max(1.0),
             corner_r,
-            (STATUS_YELLOW.0, STATUS_YELLOW.1, STATUS_YELLOW.2, 224),
+            rgba_with_alpha(pal.record_amber, 224),
             1.75,
             6.0,
             4.0,
             scale_f,
         );
     } else if annotating {
+        if let Some(outer_path) = theme::rounded_rect_path(
+            pad - 0.25,
+            pad - 0.25,
+            (cw as f32 + 0.5).max(1.0),
+            (ch as f32 + 0.5).max(1.0),
+            corner_r + 0.75,
+        ) {
+            let mut outer = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
+            outer.set_color_rgba8(
+                pal.selection_outer[0],
+                pal.selection_outer[1],
+                pal.selection_outer[2],
+                pal.selection_outer[3],
+            );
+            let outer_st = Stroke {
+                width: 1.5,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(
+                &outer_path,
+                &outer,
+                &outer_st,
+                Transform::from_scale(scale_f, scale_f),
+                None,
+            );
+        }
         if let Some(border_path) = theme::rounded_rect_path(
             pad + 0.75,
             pad + 0.75,
@@ -293,9 +324,14 @@ pub(super) fn render_pin_to_pixmap(
                 anti_alias: true,
                 ..Paint::default()
             };
-            paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 235);
+            paint.set_color_rgba8(
+                pal.selection_stroke[0],
+                pal.selection_stroke[1],
+                pal.selection_stroke[2],
+                pal.selection_stroke[3],
+            );
             let stroke = Stroke {
-                width: 1.6,
+                width: 1.5,
                 ..Stroke::default()
             };
             pixmap.stroke_path(
@@ -318,15 +354,15 @@ pub(super) fn render_pin_to_pixmap(
             ..Paint::default()
         };
         let bc = if hovered {
-            CAPSULE_BORDER_ACTIVE
+            pal.border_strong
         } else {
-            CAPSULE_BORDER
+            pal.border_subtle
         };
         paint.set_color_rgba8(
-            bc.0,
-            bc.1,
-            bc.2,
-            ((f32::from(bc.3) * eff_alpha).round() as u8).max(24),
+            bc[0],
+            bc[1],
+            bc[2],
+            ((f32::from(bc[3]) * eff_alpha).round() as u8).max(24),
         );
         let stroke = Stroke {
             width: (1.0 / scale_f).max(0.75),
@@ -375,7 +411,7 @@ pub(super) fn render_pin_to_pixmap(
             let bx = pad + cw as f32 - bw - 6.0;
             let by = pad + 5.0;
             if bx > pad + 28.0 {
-                theme::draw_capsule(pixmap, bx, by, bw, bh, 10.0, false, scale_f);
+                theme::draw_capsule(pixmap, bx, by, bw, bh, PANEL_RADIUS, false, scale_f);
                 text.draw_label_centered(
                     pixmap,
                     &badge,
@@ -385,7 +421,7 @@ pub(super) fn render_pin_to_pixmap(
                     bh,
                     10.5,
                     true,
-                    TEXT_PRIMARY,
+                    rgba_tuple(pal.text_primary),
                     scale_f,
                 );
             }

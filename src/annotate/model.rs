@@ -9,7 +9,9 @@ pub const MAX_UNDO_STEPS: usize = 64;
 /// Maximum number of recently used font families persisted in `style.json`.
 pub const MAX_RECENT_FONTS: usize = 6;
 
-/// Scene red (`#ff453a`), default annotation ink color.
+/// Default annotation ink color (vivid red `#ef4444`).
+pub const DEFAULT_COLOR: [u8; 4] = [239, 68, 68, 255];
+/// Legacy Scene red (`#ff453a`).
 pub const COLOR_RED: [u8; 4] = [255, 69, 58, 255];
 /// Warm amber (`#f5b82e`).
 pub const COLOR_AMBER: [u8; 4] = [245, 184, 46, 255];
@@ -21,11 +23,17 @@ pub const COLOR_CYAN: [u8; 4] = [56, 189, 248, 255];
 pub const COLOR_IVORY: [u8; 4] = [244, 243, 236, 255];
 
 /// Curated 5-color annotation palette.
-pub const PALETTE: [[u8; 4]; 5] = [COLOR_RED, COLOR_AMBER, COLOR_LIME, COLOR_CYAN, COLOR_IVORY];
+pub const PALETTE: [[u8; 4]; 5] = [
+    DEFAULT_COLOR,
+    COLOR_AMBER,
+    COLOR_LIME,
+    COLOR_CYAN,
+    COLOR_IVORY,
+];
 
 /// Extended 9-color quick preset swatches for the HSV color picker popover.
 pub const PICKER_PRESETS: [[u8; 4]; 9] = [
-    COLOR_RED,
+    DEFAULT_COLOR,
     [255, 149, 0, 255], // Orange
     COLOR_AMBER,
     COLOR_LIME,
@@ -36,10 +44,11 @@ pub const PICKER_PRESETS: [[u8; 4]; 9] = [
     [24, 26, 32, 255], // Deep charcoal
 ];
 
-/// Default interior fill color for shapes (Scene lime RGB, alpha = 0 means no fill).
-pub const DEFAULT_FILL_COLOR: [u8; 4] = [COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2], 0];
-/// Default unlinked interior fill RGB (Scene lime `#c8f526`).
-pub const DEFAULT_UNLINKED_FILL_RGB: [u8; 3] = [COLOR_LIME[0], COLOR_LIME[1], COLOR_LIME[2]];
+/// Default interior fill color for shapes (vivid red `#ef4444`, alpha = 0 means no fill).
+pub const DEFAULT_FILL_COLOR: [u8; 4] = [DEFAULT_COLOR[0], DEFAULT_COLOR[1], DEFAULT_COLOR[2], 0];
+/// Default unlinked interior fill RGB (vivid red `#ef4444`).
+pub const DEFAULT_UNLINKED_FILL_RGB: [u8; 3] =
+    [DEFAULT_COLOR[0], DEFAULT_COLOR[1], DEFAULT_COLOR[2]];
 
 /// Minimum allowed sampled source half-width / half-height for [`AnnotationKind::Loupe`] (logical px).
 pub const LOUPE_SRC_MIN_HALF: f32 = 6.0;

@@ -7,7 +7,7 @@ use crate::{
     action::{Action, Keymap},
     annotate::{AnnotationTool, LoupeShape},
     text::TextEngine,
-    theme::{self, ACCENT_LIME},
+    theme::{self, CONTROL_RADIUS, rgba_tuple},
 };
 
 use super::{
@@ -325,7 +325,7 @@ pub fn place_tooltip_rect(
     (x, y)
 }
 
-/// Render a SkyPath Apple Modern Dark + Scene fluorescent-lime tooltip bubble anchored to `anchor`.
+/// Render a flat-minimal tooltip bubble anchored to `anchor` using the active [`theme::UiPalette`].
 #[allow(clippy::too_many_arguments)]
 pub fn draw_tooltip(
     pixmap: &mut Pixmap,
@@ -337,6 +337,7 @@ pub fn draw_tooltip(
     text: &mut TextEngine,
     scale: f32,
 ) {
+    let pal = theme::palette();
     let label_font = 11.5_f32;
     let sc_font = 10.0_f32;
     let pad_x = 9.0_f32;
@@ -358,9 +359,10 @@ pub fn draw_tooltip(
 
     let (tx, ty) = place_tooltip_rect(anchor, tip_w, tip_h, bounds_w, bounds_h);
     let xf = Transform::from_scale(scale, scale);
-    let r = 8.0_f32;
+    let r = CONTROL_RADIUS;
+    let sh_scale = f32::from(pal.shadow_color[3]) / 128.0;
 
-    for (spread, dy, alpha) in [(5.0_f32, 2.5_f32, 26u8), (2.2_f32, 1.2_f32, 46u8)] {
+    for (spread, dy, base_alpha) in [(5.0_f32, 2.5_f32, 26u8), (2.2_f32, 1.2_f32, 46u8)] {
         if let Some(sh) = theme::rounded_rect_path(
             tx - spread,
             ty - spread + dy,
@@ -372,7 +374,13 @@ pub fn draw_tooltip(
                 anti_alias: true,
                 ..Paint::default()
             };
-            p.set_color_rgba8(0, 0, 0, alpha);
+            let a = (f32::from(base_alpha) * sh_scale).round().clamp(1.0, 255.0) as u8;
+            p.set_color_rgba8(
+                pal.shadow_color[0],
+                pal.shadow_color[1],
+                pal.shadow_color[2],
+                a,
+            );
             pixmap.fill_path(&sh, &p, FillRule::Winding, xf, None);
         }
     }
@@ -382,7 +390,12 @@ pub fn draw_tooltip(
             anti_alias: true,
             ..Paint::default()
         };
-        fill.set_color_rgba8(18, 20, 24, 245);
+        fill.set_color_rgba8(
+            pal.tooltip_bg[0],
+            pal.tooltip_bg[1],
+            pal.tooltip_bg[2],
+            pal.tooltip_bg[3],
+        );
         pixmap.fill_path(&bg, &fill, FillRule::Winding, xf, None);
 
         let px = 1.0 / scale.max(0.5);
@@ -390,7 +403,12 @@ pub fn draw_tooltip(
             anti_alias: true,
             ..Paint::default()
         };
-        border.set_color_rgba8(255, 255, 255, 46);
+        border.set_color_rgba8(
+            pal.border_strong[0],
+            pal.border_strong[1],
+            pal.border_strong[2],
+            pal.border_strong[3],
+        );
         let st = Stroke {
             width: px.max(0.85),
             ..Stroke::default()
@@ -406,26 +424,36 @@ pub fn draw_tooltip(
         lw + 4.0,
         label_font,
         false,
-        (244, 243, 236, 255),
+        rgba_tuple(pal.text_primary),
         scale,
     );
 
     if let (Some(sc), Some(bw)) = (shortcut, sc_badge_w) {
         let bx = tx + pad_x + lw + gap_sc;
         let by = ty + (tip_h - sc_h) * 0.5;
-        if let Some(badge) = theme::rounded_rect_path(bx, by, bw, sc_h, 4.5) {
+        if let Some(badge) = theme::rounded_rect_path(bx, by, bw, sc_h, 4.0) {
             let mut fill = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
-            fill.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 36);
+            fill.set_color_rgba8(
+                pal.badge_bg[0],
+                pal.badge_bg[1],
+                pal.badge_bg[2],
+                pal.badge_bg[3],
+            );
             pixmap.fill_path(&badge, &fill, FillRule::Winding, xf, None);
 
             let mut border = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
-            border.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 108);
+            border.set_color_rgba8(
+                pal.border_subtle[0],
+                pal.border_subtle[1],
+                pal.border_subtle[2],
+                pal.border_subtle[3],
+            );
             let st = Stroke {
                 width: (1.0 / scale.max(0.5)).max(0.75),
                 ..Stroke::default()
@@ -441,7 +469,7 @@ pub fn draw_tooltip(
             sc_h,
             sc_font,
             true,
-            ACCENT_LIME,
+            rgba_tuple(pal.badge_text),
             scale,
         );
     }

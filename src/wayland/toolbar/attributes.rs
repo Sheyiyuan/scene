@@ -5,7 +5,7 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use crate::{
     annotate::{AnnotationTool, LOUPE_ZOOM_MAX, LOUPE_ZOOM_MIN, LoupeShape},
     text::TextEngine,
-    theme::{self, ACCENT_LIME, TEXT_PRIMARY, TEXT_SECONDARY},
+    theme::{self, rgba_tuple},
 };
 
 use super::{
@@ -404,6 +404,7 @@ pub(super) fn draw_snap_slider(
     text: &mut TextEngine,
     scale: f32,
 ) {
+    let pal = theme::palette();
     let xf = Transform::from_scale(scale, scale);
 
     // 1. Left short CJK label.
@@ -416,11 +417,11 @@ pub(super) fn draw_snap_slider(
         20.0,
         10.5,
         false,
-        TEXT_SECONDARY,
+        rgba_tuple(pal.text_secondary),
         scale,
     );
 
-    // 2. Grooved dark track.
+    // 2. Grooved track.
     let track_h = 4.0_f32;
     let track_y = slider.center_y - track_h * 0.5;
     if let Some(bg) =
@@ -430,11 +431,16 @@ pub(super) fn draw_snap_slider(
             anti_alias: true,
             ..Paint::default()
         };
-        p.set_color_rgba8(255, 255, 255, 32);
+        p.set_color_rgba8(
+            pal.slider_track[0],
+            pal.slider_track[1],
+            pal.slider_track[2],
+            pal.slider_track[3],
+        );
         pixmap.fill_path(&bg, &p, FillRule::Winding, xf, None);
     }
 
-    // 3. Scene lime filled progress track.
+    // 3. Filled progress track.
     let thumb_x = slider.x_from_value(value);
     let fill_w = (thumb_x - slider.track_x).clamp(0.0, slider.track_w);
     if fill_w > 0.5
@@ -444,7 +450,12 @@ pub(super) fn draw_snap_slider(
             anti_alias: true,
             ..Paint::default()
         };
-        p.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 230);
+        p.set_color_rgba8(
+            pal.slider_fill[0],
+            pal.slider_fill[1],
+            pal.slider_fill[2],
+            pal.slider_fill[3],
+        );
         pixmap.fill_path(&fg, &p, FillRule::Winding, xf, None);
     }
 
@@ -462,23 +473,29 @@ pub(super) fn draw_snap_slider(
                 anti_alias: true,
                 ..Paint::default()
             };
-            if active_tick {
-                p.set_color_rgba8(20, 22, 26, 175);
+            let tc = if active_tick {
+                pal.slider_tick_active
             } else {
-                p.set_color_rgba8(255, 255, 255, 92);
-            }
+                pal.slider_tick_inactive
+            };
+            p.set_color_rgba8(tc[0], tc[1], tc[2], tc[3]);
             pixmap.fill_path(&dot, &p, FillRule::Winding, xf, None);
         }
     }
 
-    // 5. White-core Scene-lime-rimmed thumb handle.
+    // 5. Crisp circular thumb handle.
     let thumb_r = if hovered { 6.2 } else { 5.4 };
     if let Some(sh) = PathBuilder::from_circle(thumb_x, slider.center_y + 0.8, thumb_r + 1.0) {
         let mut p = Paint {
             anti_alias: true,
             ..Paint::default()
         };
-        p.set_color_rgba8(0, 0, 0, 90);
+        p.set_color_rgba8(
+            pal.shadow_color[0],
+            pal.shadow_color[1],
+            pal.shadow_color[2],
+            (pal.shadow_color[3] / 2).max(28),
+        );
         pixmap.fill_path(&sh, &p, FillRule::Winding, xf, None);
     }
     if let Some(knob) = PathBuilder::from_circle(thumb_x, slider.center_y, thumb_r) {
@@ -486,16 +503,26 @@ pub(super) fn draw_snap_slider(
             anti_alias: true,
             ..Paint::default()
         };
-        fill.set_color_rgba8(248, 248, 245, 255);
+        fill.set_color_rgba8(
+            pal.handle_fill[0],
+            pal.handle_fill[1],
+            pal.handle_fill[2],
+            pal.handle_fill[3],
+        );
         pixmap.fill_path(&knob, &fill, FillRule::Winding, xf, None);
 
         let mut rim = Paint {
             anti_alias: true,
             ..Paint::default()
         };
-        rim.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 255);
+        rim.set_color_rgba8(
+            pal.handle_stroke[0],
+            pal.handle_stroke[1],
+            pal.handle_stroke[2],
+            pal.handle_stroke[3],
+        );
         let st = Stroke {
-            width: 1.6,
+            width: 1.4,
             ..Stroke::default()
         };
         pixmap.stroke_path(&knob, &rim, &st, xf, None);
@@ -512,7 +539,7 @@ pub(super) fn draw_snap_slider(
         20.0,
         10.5,
         true,
-        TEXT_PRIMARY,
+        rgba_tuple(pal.text_primary),
         scale,
     );
 }

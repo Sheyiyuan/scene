@@ -39,7 +39,7 @@ pub(super) fn sample_state(tool: Option<AnnotationTool>, picker_open: bool) -> T
         font_scroll_offset: 0,
         font_caret_visible: true,
         eyedropper_active: false,
-        picker_hsv: rgb_to_hsv(200, 245, 38),
+        picker_hsv: rgb_to_hsv(239, 68, 68),
         live_mode: false,
         record: RecordPopoverState::default(),
     }
@@ -373,11 +373,11 @@ fn tooltip_covers_all_hits_and_clamps_within_bounds() {
 
 #[test]
 fn stroke_and_fill_color_slots_render_independent_channel_colors_accurately() {
-    // Stroke stays Scene lime (#c8f526), Fill is explicitly Amber (#f5b82e, 50% alpha).
+    // Stroke stays vivid red (#ef4444), Fill is explicitly Amber (#f5b82e, 50% alpha).
     let mut style = AnnotationStyle::default();
     style.set_fill_rgb(0xF5, 0xB8, 0x2E);
     style.set_fill_alpha(128);
-    assert_eq!(&style.color[..3], &[200, 245, 38]);
+    assert_eq!(&style.color[..3], &[239, 68, 68]);
     assert_eq!(&style.effective_fill_color()[..3], &[0xF5, 0xB8, 0x2E]);
     assert!(!style.link_fill_color);
 
@@ -408,7 +408,7 @@ fn stroke_and_fill_color_slots_render_independent_channel_colors_accurately() {
     let mut text = TextEngine::new();
     layout.draw(&mut pix, &state, None, &mut text, 1.0);
 
-    // Inspect actual pixel on Stroke slot's ring (offset +7px from center): must be Scene lime!
+    // Inspect actual pixel on Stroke slot's ring (offset +7px from center): must be vivid red!
     let sr = layout
         .item_rect(ToolbarHit::ColorSlot(ColorChannel::Stroke))
         .unwrap();
@@ -416,8 +416,8 @@ fn stroke_and_fill_color_slots_render_independent_channel_colors_accurately() {
     let sy = (sr.1 + sr.3 * 0.5).round() as u32;
     let s_px = pix.pixel(sx, sy).unwrap();
     assert!(
-        s_px.green() > 210 && s_px.red() > 170 && s_px.blue() < 80,
-        "Stroke slot ring must remain Scene lime, got {s_px:?}"
+        s_px.red() > 210 && s_px.green() < 95 && s_px.blue() < 95,
+        "Stroke slot ring must remain vivid red (#ef4444), got {s_px:?}"
     );
 
     // Inspect actual pixel at Fill slot's center: must be Amber (#F5B82E)!

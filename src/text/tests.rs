@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use tiny_skia::Pixmap;
 
 use crate::config::FontConfig;
-use crate::theme::TEXT_PRIMARY;
+use crate::theme::{UiPalette, rgba_tuple};
 
 use super::fonts::{filter_font_family_list, sort_font_families};
 use super::{TextEngine, render_text_pin_card};
@@ -15,6 +15,7 @@ fn measure_and_draw_labels_work_at_fractional_scale() {
     assert!(w > 10.0);
     assert!(h >= 13.0);
 
+    let text_primary = rgba_tuple(UiPalette::dark().text_primary);
     let mut pixmap = Pixmap::new(320, 100).unwrap();
     let (dw, dh) = engine.draw_label(
         &mut pixmap,
@@ -24,7 +25,7 @@ fn measure_and_draw_labels_work_at_fractional_scale() {
         240.0,
         13.0,
         false,
-        TEXT_PRIMARY,
+        text_primary,
         1.25,
     );
     assert!(dw > 0.0 && dh > 0.0);
@@ -38,7 +39,7 @@ fn measure_and_draw_labels_work_at_fractional_scale() {
         28.0,
         12.0,
         true,
-        TEXT_PRIMARY,
+        text_primary,
         1.5,
     );
     assert!(pixmap.data().iter().any(|&b| b != 0));
@@ -102,6 +103,7 @@ fn embedded_misans_subsets_load_and_system_families_are_deduplicated_and_sorted(
     assert_eq!(fams, resorted.as_slice());
 
     // draw_label_with_family and annotation text helpers render cleanly.
+    let text_primary = rgba_tuple(UiPalette::dark().text_primary);
     let mut pixmap = Pixmap::new(300, 120).unwrap();
     let (w1, h1) = engine.draw_label_with_family(
         &mut pixmap,
@@ -111,7 +113,7 @@ fn embedded_misans_subsets_load_and_system_families_are_deduplicated_and_sorted(
         260.0,
         14.0,
         Some("MiSans"),
-        TEXT_PRIMARY,
+        text_primary,
         1.0,
     );
     assert!(w1 > 0.0 && h1 > 0.0);
@@ -126,7 +128,7 @@ fn embedded_misans_subsets_load_and_system_families_are_deduplicated_and_sorted(
         0.0,
         18.0,
         None,
-        TEXT_PRIMARY,
+        text_primary,
         1.25,
     );
     assert!(dw > 0.0 && dh > 0.0);

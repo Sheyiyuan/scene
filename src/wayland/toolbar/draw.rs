@@ -6,14 +6,13 @@ use crate::{
     annotate::LoupeShape,
     ime::CaretRectLogical,
     text::TextEngine,
-    theme::{self, ACCENT_LIME, IconKind, ON_ACCENT, STATUS_RED, TEXT_PRIMARY, TEXT_SECONDARY},
+    theme::{self, CONTROL_RADIUS, IconKind, PANEL_RADIUS, rgba_tuple},
 };
 
 use super::{
     ColorChannel, HitItem, TOOLBAR_TOOLS, ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode,
     ToolbarState, attributes, color_picker, font_picker, record_popover,
 };
-use crate::wayland::record_hud::RECORD_CORAL;
 
 impl ToolbarLayout {
     /// Render main capsule, attribute capsule (color slots, font selector, sliders, shape pills),
@@ -29,13 +28,14 @@ impl ToolbarLayout {
         text: &mut TextEngine,
         scale: f32,
     ) -> Option<CaretRectLogical> {
+        let pal = theme::palette();
         let (mx, my, mw, mh) = self.main_rect;
-        theme::draw_capsule(pixmap, mx, my, mw, mh, mh * 0.5, true, scale);
+        theme::draw_capsule(pixmap, mx, my, mw, mh, PANEL_RADIUS, true, scale);
 
         let xf = Transform::from_scale(scale, scale);
         let sep_w = (1.0 / scale).max(0.8);
         let mut sep_paint = Paint::default();
-        sep_paint.set_color_rgba8(255, 255, 255, 34);
+        sep_paint.set_color_rgba8(pal.sep[0], pal.sep[1], pal.sep[2], pal.sep[3]);
         for sx in self.main_seps {
             if let Some(r) = Rect::from_xywh(sx - sep_w * 0.5, my + 9.0, sep_w, mh - 18.0) {
                 pixmap.fill_rect(r, &sep_paint, xf, None);
@@ -43,7 +43,7 @@ impl ToolbarLayout {
         }
 
         if let Some((ax, ay, aw, ah)) = self.attr_rect {
-            theme::draw_capsule(pixmap, ax, ay, aw, ah, ah * 0.5, true, scale);
+            theme::draw_capsule(pixmap, ax, ay, aw, ah, PANEL_RADIUS, true, scale);
             for &sx in &self.attr_seps {
                 if let Some(r) = Rect::from_xywh(sx - sep_w * 0.5, ay + 8.0, sep_w, ah - 16.0) {
                     pixmap.fill_rect(r, &sep_paint, xf, None);
@@ -158,6 +158,7 @@ fn draw_main_item(
     text: &mut TextEngine,
     scale: f32,
 ) {
+    let pal = theme::palette();
     let xf = Transform::from_scale(scale, scale);
     match item.hit {
         ToolbarHit::DragHandle => {
@@ -176,13 +177,18 @@ fn draw_main_item(
                     anti_alias: true,
                     ..Paint::default()
                 };
-                p.set_color_rgba8(255, 255, 255, 24);
+                p.set_color_rgba8(
+                    pal.surface_hover[0],
+                    pal.surface_hover[1],
+                    pal.surface_hover[2],
+                    pal.surface_hover[3],
+                );
                 pixmap.fill_path(&bg, &p, FillRule::Winding, xf, None);
             }
             let fg = if is_hovered {
-                TEXT_PRIMARY
+                rgba_tuple(pal.text_primary)
             } else {
-                (TEXT_SECONDARY.0, TEXT_SECONDARY.1, TEXT_SECONDARY.2, 165)
+                rgba_tuple(pal.text_muted)
             };
             theme::draw_icon(pixmap, IconKind::GripVertical, cx, cy, 13.5, fg, scale);
         }
@@ -198,7 +204,7 @@ fn draw_main_item(
                     item.x + item.w * 0.5,
                     item.y + item.h * 0.5,
                     item.w * 0.54,
-                    (232, 238, 246, 96),
+                    rgba_tuple(pal.icon_disabled),
                     scale,
                 );
             } else {
@@ -216,7 +222,7 @@ fn draw_main_item(
                     item.x + item.w * 0.5,
                     item.y + item.h * 0.5,
                     item.w * 0.54,
-                    (232, 238, 246, 96),
+                    rgba_tuple(pal.icon_disabled),
                     scale,
                 );
             } else {
@@ -241,7 +247,7 @@ fn draw_main_item(
                     item.x + item.w * 0.5,
                     item.y + item.h * 0.5,
                     item.w * 0.54,
-                    (232, 238, 246, 96),
+                    rgba_tuple(pal.icon_disabled),
                     scale,
                 );
             } else {
@@ -275,6 +281,7 @@ fn draw_record_action_button(
     is_hovered: bool,
     scale: f32,
 ) {
+    let pal = theme::palette();
     let xf = Transform::from_scale(scale, scale);
     if state.live_mode {
         theme::draw_icon(
@@ -283,22 +290,22 @@ fn draw_record_action_button(
             item.x + item.w * 0.5,
             item.y + item.h * 0.5,
             13.0,
-            (232, 238, 246, 96),
+            rgba_tuple(pal.icon_disabled),
             scale,
         );
     } else if state.record.open {
-        let r = item.h * 0.5;
+        let r = CONTROL_RADIUS.min(item.h * 0.5);
         if let Some(path) = theme::rounded_rect_path(item.x, item.y, item.w, item.h, r) {
             let mut fill = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
-            fill.set_color_rgba8(
-                RECORD_CORAL.0,
-                RECORD_CORAL.1,
-                RECORD_CORAL.2,
-                if is_hovered { 255 } else { 232 },
-            );
+            let c = if is_hovered {
+                pal.record_coral_hover
+            } else {
+                pal.record_coral
+            };
+            fill.set_color_rgba8(c[0], c[1], c[2], c[3]);
             pixmap.fill_path(&path, &fill, FillRule::Winding, xf, None);
         }
         theme::draw_icon(
@@ -315,9 +322,9 @@ fn draw_record_action_button(
             pixmap, item.x, item.y, item.w, item.h, is_hovered, false, false, scale,
         );
         let fg = if is_hovered {
-            RECORD_CORAL
+            rgba_tuple(pal.record_coral)
         } else {
-            TEXT_PRIMARY
+            rgba_tuple(pal.text_primary)
         };
         theme::draw_icon(
             pixmap,
@@ -342,6 +349,7 @@ fn draw_standard_action_button(
     text: &mut TextEngine,
     scale: f32,
 ) {
+    let pal = theme::palette();
     let primary = act == ToolbarAction::Copy
         || (act == ToolbarAction::LiveToggle && state.live_mode)
         || (act == ToolbarAction::Done && mode == ToolbarMode::Record);
@@ -353,9 +361,9 @@ fn draw_standard_action_button(
         ToolbarAction::Record => unreachable!(),
         ToolbarAction::LiveToggle => {
             let (icon, fg) = if state.live_mode {
-                (IconKind::Pause, ON_ACCENT)
+                (IconKind::Pause, rgba_tuple(pal.on_accent))
             } else {
-                (IconKind::Play, TEXT_PRIMARY)
+                (IconKind::Play, rgba_tuple(pal.text_primary))
             };
             theme::draw_icon(
                 pixmap,
@@ -374,7 +382,7 @@ fn draw_standard_action_button(
                 item.x + 14.0,
                 item.y + item.h * 0.5,
                 12.5,
-                TEXT_PRIMARY,
+                rgba_tuple(pal.text_primary),
                 scale,
             );
             text.draw_label_centered(
@@ -386,7 +394,7 @@ fn draw_standard_action_button(
                 item.h,
                 11.5,
                 false,
-                TEXT_PRIMARY,
+                rgba_tuple(pal.text_primary),
                 scale,
             );
         }
@@ -397,7 +405,7 @@ fn draw_standard_action_button(
                 item.x + 14.0,
                 item.y + item.h * 0.5,
                 12.5,
-                TEXT_PRIMARY,
+                rgba_tuple(pal.text_primary),
                 scale,
             );
             text.draw_label_centered(
@@ -409,7 +417,7 @@ fn draw_standard_action_button(
                 item.h,
                 11.5,
                 false,
-                TEXT_PRIMARY,
+                rgba_tuple(pal.text_primary),
                 scale,
             );
         }
@@ -420,7 +428,7 @@ fn draw_standard_action_button(
                 item.x + 15.0,
                 item.y + item.h * 0.5,
                 13.0,
-                ON_ACCENT,
+                rgba_tuple(pal.on_accent),
                 scale,
             );
             text.draw_label_centered(
@@ -432,15 +440,15 @@ fn draw_standard_action_button(
                 item.h,
                 11.5,
                 false,
-                ON_ACCENT,
+                rgba_tuple(pal.on_accent),
                 scale,
             );
         }
         ToolbarAction::Cancel => {
             let color = if is_hovered {
-                (255, 255, 255, 255)
+                rgba_tuple(pal.danger_hover_fg)
             } else {
-                STATUS_RED
+                rgba_tuple(pal.text_secondary)
             };
             theme::draw_icon(
                 pixmap,
@@ -459,7 +467,7 @@ fn draw_standard_action_button(
                 item.x + item.w * 0.5,
                 item.y + item.h * 0.5,
                 13.0,
-                TEXT_PRIMARY,
+                rgba_tuple(pal.text_primary),
                 scale,
             );
         }
@@ -471,7 +479,7 @@ fn draw_standard_action_button(
                     item.x + 15.0,
                     item.y + item.h * 0.5,
                     13.0,
-                    ON_ACCENT,
+                    rgba_tuple(pal.on_accent),
                     scale,
                 );
                 text.draw_label_centered(
@@ -483,7 +491,7 @@ fn draw_standard_action_button(
                     item.h,
                     11.5,
                     false,
-                    ON_ACCENT,
+                    rgba_tuple(pal.on_accent),
                     scale,
                 );
             } else {
@@ -496,7 +504,7 @@ fn draw_standard_action_button(
                     item.h,
                     11.5,
                     false,
-                    TEXT_PRIMARY,
+                    rgba_tuple(pal.text_primary),
                     scale,
                 );
             }
@@ -512,6 +520,7 @@ fn draw_attr_item(
     text: &mut TextEngine,
     scale: f32,
 ) {
+    let pal = theme::palette();
     let xf = Transform::from_scale(scale, scale);
     match item.hit {
         ToolbarHit::ColorSlot(channel) => {
@@ -549,14 +558,19 @@ fn draw_attr_item(
                     anti_alias: true,
                     ..Paint::default()
                 };
-                if linked {
-                    p.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 40);
+                let c = if linked {
+                    pal.surface_active
                 } else {
-                    p.set_color_rgba8(255, 255, 255, 28);
-                }
+                    pal.surface_hover
+                };
+                p.set_color_rgba8(c[0], c[1], c[2], c[3]);
                 pixmap.fill_path(&bg, &p, FillRule::Winding, xf, None);
             }
-            let fg = if linked { ACCENT_LIME } else { TEXT_SECONDARY };
+            let fg = if linked {
+                rgba_tuple(pal.text_primary)
+            } else {
+                rgba_tuple(pal.text_secondary)
+            };
             theme::draw_icon(pixmap, icon, cx, cy, 12.0, fg, scale);
         }
         ToolbarHit::Eyedropper => {
@@ -570,14 +584,19 @@ fn draw_attr_item(
                     anti_alias: true,
                     ..Paint::default()
                 };
-                if active {
-                    p.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 255);
+                let c = if active {
+                    pal.accent
                 } else {
-                    p.set_color_rgba8(255, 255, 255, 32);
-                }
+                    pal.surface_hover
+                };
+                p.set_color_rgba8(c[0], c[1], c[2], c[3]);
                 pixmap.fill_path(&bg, &p, FillRule::Winding, xf, None);
             }
-            let fg = if active { ON_ACCENT } else { TEXT_PRIMARY };
+            let fg = if active {
+                rgba_tuple(pal.on_accent)
+            } else {
+                rgba_tuple(pal.text_primary)
+            };
             theme::draw_icon(pixmap, IconKind::Eyedropper, cx, cy, 13.0, fg, scale);
         }
         ToolbarHit::FontButton => {
@@ -603,7 +622,11 @@ fn draw_attr_item(
                 LoupeShape::Ellipse => "椭圆",
                 LoupeShape::RoundedRect => "矩形",
             };
-            let fg = if selected { ON_ACCENT } else { TEXT_PRIMARY };
+            let fg = if selected {
+                rgba_tuple(pal.on_accent)
+            } else {
+                rgba_tuple(pal.text_primary)
+            };
             text.draw_label_centered(
                 pixmap, label, item.x, item.y, item.w, item.h, 10.5, false, fg, scale,
             );
@@ -613,7 +636,11 @@ fn draw_attr_item(
             draw_compact_pill(
                 pixmap, item.x, item.y, item.w, item.h, selected, is_hovered, scale,
             );
-            let fg = if selected { ON_ACCENT } else { TEXT_SECONDARY };
+            let fg = if selected {
+                rgba_tuple(pal.on_accent)
+            } else {
+                rgba_tuple(pal.text_secondary)
+            };
             text.draw_label_centered(
                 pixmap,
                 "倍率标",
@@ -642,21 +669,22 @@ pub(super) fn draw_compact_pill(
     hovered: bool,
     scale: f32,
 ) {
+    let pal = theme::palette();
     let xf = Transform::from_scale(scale, scale);
-    let r = h * 0.5;
+    let r = CONTROL_RADIUS.min(h * 0.5);
     let fill = if selected {
-        ACCENT_LIME
+        pal.accent
     } else if hovered {
-        (255, 255, 255, 38)
+        pal.surface_hover
     } else {
-        (255, 255, 255, 16)
+        pal.surface_inner
     };
     if let Some(path) = theme::rounded_rect_path(x, y, w, h, r) {
         let mut paint = Paint {
             anti_alias: true,
             ..Paint::default()
         };
-        paint.set_color_rgba8(fill.0, fill.1, fill.2, fill.3);
+        paint.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
         pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
     }
 }

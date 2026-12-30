@@ -1,5 +1,4 @@
-//! Vector UI primitives for SkyPath Apple Modern Dark floating capsules, buttons,
-//! selection chrome, badges, and color swatches.
+//! Flat-minimal vector UI primitives driven dynamically by [`super::palette`].
 
 use tiny_skia::{
     FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, StrokeDash,
@@ -7,8 +6,7 @@ use tiny_skia::{
 };
 
 use super::{
-    ACCENT_LIME, CAPSULE_BG, CAPSULE_BG_ACTIVE, CAPSULE_BORDER, CAPSULE_BORDER_ACTIVE,
-    CAPSULE_SPECULAR_TOP, IconKind, TEXT_PRIMARY, aa_paint, safe_scale,
+    CONTROL_RADIUS, IconKind, aa_paint, aa_paint4, palette, rgba_tuple, rgba_with_alpha, safe_scale,
 };
 
 /// Build a rounded-rectangle vector [`Path`] in logical coordinates.
@@ -51,15 +49,18 @@ pub fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path>
     pb.finish()
 }
 
-/// Draw a multi-layer soft ambient + key drop shadow underneath a rounded rectangle.
+/// Draw a multi-layer soft ambient + key drop shadow underneath a rounded rectangle,
+/// tinted and scaled by the active palette's `shadow_color`.
 pub fn draw_soft_shadow(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, scale: f32) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
     let s = safe_scale(scale);
     let xf = Transform::from_scale(s, s);
+    let sh = palette().shadow_color;
+    let alpha_scale = f32::from(sh[3]) / 128.0;
 
-    // 7 concentric soft layers approximating macOS Spotlight elevation shadow.
+    // 7 concentric soft layers approximating subtle ambient elevation shadow.
     const LAYERS: [(f32, f32, u8); 7] = [
         (14.0, 6.0, 7),
         (11.0, 4.8, 10),
@@ -74,7 +75,10 @@ pub fn draw_soft_shadow(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: 
         anti_alias: true,
         ..Paint::default()
     };
-    for (spread, dy, alpha) in LAYERS {
+    for (spread, dy, base_alpha) in LAYERS {
+        let a = (f32::from(base_alpha) * alpha_scale)
+            .round()
+            .clamp(1.0, 255.0) as u8;
         if let Some(path) = rounded_rect_path(
             x - spread,
             y - spread + dy,
@@ -82,14 +86,14 @@ pub fn draw_soft_shadow(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: 
             h + 2.0 * spread,
             r + spread * 0.55,
         ) {
-            paint.set_color_rgba8(0, 0, 0, alpha);
+            paint.set_color_rgba8(sh[0], sh[1], sh[2], a);
             pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
         }
     }
 }
 
-/// Draw a SkyPath Apple Modern Dark floating capsule / card:
-/// soft outer drop shadow + translucent dark fill + 1px hairline border + top 1px specular rim.
+/// Draw a flat-minimal floating surface panel / capsule using the active [`super::UiPalette`]:
+/// soft outer drop shadow + surface fill + subtle top highlight + 1px hairline border.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_capsule(
     pixmap: &mut Pixmap,
@@ -104,6 +108,7 @@ pub fn draw_capsule(
     if w <= 0.0 || h <= 0.0 {
         return;
     }
+    let pal = palette();
     let s = safe_scale(scale);
     let xf = Transform::from_scale(s, s);
     let eff_r = radius.clamp(0.0, (w * 0.5).min(h * 0.5));
@@ -111,18 +116,19 @@ pub fn draw_capsule(
     // 1. Soft ambient drop shadow.
     draw_soft_shadow(pixmap, x, y, w, h, eff_r, s);
 
-    // 2. Dark translucent capsule surface.
+    // 2. Translucent surface fill.
     let Some(fill_path) = rounded_rect_path(x, y, w, h, eff_r) else {
         return;
     };
-    let bg = if active {
-        CAPSULE_BG_ACTIVE
-    } else {
-        CAPSULE_BG
-    };
-    pixmap.fill_path(&fill_path, &aa_paint(bg), FillRule::Winding, xf, None);
+    pixmap.fill_path(
+        &fill_path,
+        &aa_paint4(pal.surface_bg),
+        FillRule::Winding,
+        xf,
+        None,
+    );
 
-    // 3. Top 1px specular glass highlight rim (inset inside the top edge).
+    // 3. Top 1px specular highlight rim (inset inside the top edge).
     let px = 1.0 / s;
     let spec_y = y + (1.25 * px).max(0.85);
     let spec_inset_x = eff_r.max(4.0).min(w * 0.45);
@@ -136,13 +142,7 @@ pub fn draw_capsule(
                 line_cap: LineCap::Round,
                 ..Stroke::default()
             };
-            pixmap.stroke_path(
-                &spec_path,
-                &aa_paint(CAPSULE_SPECULAR_TOP),
-                &stroke,
-                xf,
-                None,
-            );
+            pixmap.stroke_path(&spec_path, &aa_paint4(pal.specular_top), &stroke, xf, None);
         }
     }
 
@@ -156,19 +156,24 @@ pub fn draw_capsule(
         (eff_r - inset).max(0.0),
     ) {
         let border_color = if active {
-            CAPSULE_BORDER_ACTIVE
+            pal.border_strong
         } else {
-            CAPSULE_BORDER
+            pal.border_subtle
         };
         let stroke = Stroke {
             width: px.max(0.75),
             ..Stroke::default()
         };
-        pixmap.stroke_path(&border_path, &aa_paint(border_color), &stroke, xf, None);
+        pixmap.stroke_path(&border_path, &aa_paint4(border_color), &stroke, xf, None);
     }
 }
 
-/// Draw a pill-shaped action button matching SkyPath's `primary-btn` / `danger-btn` / `ghost-btn`.
+/// Draw a flat-minimal action button (`primary` / `danger` / neutral ghost).
+///
+/// - `primary`: restrained solid `accent` (`accent_hover` on hover) for primary confirm actions.
+/// - `danger`: stays neutral (`surface_inner` / `border_subtle`) until hovered, then switches
+///   to semantic `danger_hover_bg` + `status_red` border.
+/// - neutral: `surface_inner` at rest, `surface_hover` + `border_strong` on hover.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_pill_button(
     pixmap: &mut Pixmap,
@@ -184,54 +189,31 @@ pub fn draw_pill_button(
     if w <= 0.0 || h <= 0.0 {
         return;
     }
+    let pal = palette();
     let s = safe_scale(scale);
     let xf = Transform::from_scale(s, s);
-    let r = (h * 0.5).min(w * 0.5);
+    let r = CONTROL_RADIUS.min(h * 0.5).min(w * 0.5);
 
-    let (fill, border, glow) = if primary {
+    let (fill, border) = if primary {
         if hovered {
-            (
-                (216, 252, 74, 255),
-                (255, 255, 255, 64),
-                Some((ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 66)),
-            )
+            (pal.accent_hover, pal.border_strong)
         } else {
-            (
-                ACCENT_LIME,
-                (255, 255, 255, 42),
-                Some((ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 44)),
-            )
+            (pal.accent, pal.border_subtle)
         }
     } else if danger {
         if hovered {
-            (
-                (255, 69, 58, 72),
-                (255, 69, 58, 145),
-                Some((255, 69, 58, 34)),
-            )
+            (pal.danger_hover_bg, pal.status_red)
         } else {
-            ((255, 69, 58, 36), (255, 69, 58, 92), None)
+            (pal.surface_inner, pal.border_subtle)
         }
     } else if hovered {
-        ((255, 255, 255, 38), (255, 255, 255, 56), None)
+        (pal.surface_hover, pal.border_strong)
     } else {
-        ((255, 255, 255, 19), (255, 255, 255, 28), None)
+        (pal.surface_inner, pal.border_subtle)
     };
 
-    if let Some(glow_rgba) = glow
-        && let Some(glow_path) = rounded_rect_path(x - 1.5, y - 1.0, w + 3.0, h + 3.0, r + 1.5)
-    {
-        pixmap.fill_path(
-            &glow_path,
-            &aa_paint(glow_rgba),
-            FillRule::Winding,
-            xf,
-            None,
-        );
-    }
-
     if let Some(path) = rounded_rect_path(x, y, w, h, r) {
-        pixmap.fill_path(&path, &aa_paint(fill), FillRule::Winding, xf, None);
+        pixmap.fill_path(&path, &aa_paint4(fill), FillRule::Winding, xf, None);
     }
 
     let px = 1.0 / s;
@@ -247,11 +229,11 @@ pub fn draw_pill_button(
             width: px.max(0.75),
             ..Stroke::default()
         };
-        pixmap.stroke_path(&border_path, &aa_paint(border), &stroke, xf, None);
+        pixmap.stroke_path(&border_path, &aa_paint4(border), &stroke, xf, None);
     }
 }
 
-/// Draw SkyPath's signature top-left circular close badge (`×` with subtle red bloom on hover).
+/// Draw the top-left circular close badge on hovered pins (neutral at rest, semantic red on hover).
 pub fn draw_close_badge(
     pixmap: &mut Pixmap,
     cx: f32,
@@ -263,24 +245,15 @@ pub fn draw_close_badge(
     if radius <= 0.5 {
         return;
     }
+    let pal = palette();
     let s = safe_scale(scale);
     let xf = Transform::from_scale(s, s);
 
     if hovered {
-        // Multi-ring soft red bloom halo.
-        if let Some(outer) = PathBuilder::from_circle(cx, cy, radius + 3.5) {
+        if let Some(outer) = PathBuilder::from_circle(cx, cy, radius + 2.5) {
             pixmap.fill_path(
                 &outer,
-                &aa_paint((255, 69, 58, 38)),
-                FillRule::Winding,
-                xf,
-                None,
-            );
-        }
-        if let Some(mid) = PathBuilder::from_circle(cx, cy, radius + 1.6) {
-            pixmap.fill_path(
-                &mid,
-                &aa_paint((255, 69, 58, 86)),
+                &aa_paint(rgba_with_alpha(pal.status_red, 44)),
                 FillRule::Winding,
                 xf,
                 None,
@@ -289,18 +262,20 @@ pub fn draw_close_badge(
         if let Some(core) = PathBuilder::from_circle(cx, cy, radius) {
             pixmap.fill_path(
                 &core,
-                &aa_paint((255, 69, 58, 238)),
+                &aa_paint4(pal.danger_hover_bg),
                 FillRule::Winding,
                 xf,
                 None,
             );
         }
     } else {
-        // Subtle ambient red-tinted dark badge.
-        if let Some(bloom) = PathBuilder::from_circle(cx, cy, radius + 1.5) {
+        if let Some(sh) = PathBuilder::from_circle(cx, cy + 0.8, radius + 1.0) {
             pixmap.fill_path(
-                &bloom,
-                &aa_paint((255, 69, 58, 34)),
+                &sh,
+                &aa_paint(rgba_with_alpha(
+                    pal.shadow_color,
+                    (pal.shadow_color[3] / 2).max(18),
+                )),
                 FillRule::Winding,
                 xf,
                 None,
@@ -309,7 +284,7 @@ pub fn draw_close_badge(
         if let Some(core) = PathBuilder::from_circle(cx, cy, radius) {
             pixmap.fill_path(
                 &core,
-                &aa_paint((34, 24, 26, 224)),
+                &aa_paint4(pal.surface_bg),
                 FillRule::Winding,
                 xf,
                 None,
@@ -318,14 +293,14 @@ pub fn draw_close_badge(
                 width: (1.0 / s).max(0.75),
                 ..Stroke::default()
             };
-            pixmap.stroke_path(&core, &aa_paint((255, 69, 58, 128)), &stroke, xf, None);
+            pixmap.stroke_path(&core, &aa_paint4(pal.border_strong), &stroke, xf, None);
         }
     }
 
     let glyph_color = if hovered {
-        (255, 255, 255, 255)
+        rgba_tuple(pal.danger_hover_fg)
     } else {
-        (255, 210, 208, 232)
+        rgba_tuple(pal.text_secondary)
     };
     draw_icon(
         pixmap,
@@ -372,7 +347,9 @@ pub fn draw_dashed_rounded_rect(
     pixmap.stroke_path(&path, &aa_paint(color), &stroke, xf, None);
 }
 
-/// Draw only the crisp `#c8f526` 1.5px selection outline + subtle dark contrast halo (no handles).
+/// Draw crisp double-stroke selection border without handles:
+/// `1px` dark outer contrast stroke (`selection_outer`) + `1.5px` crisp white inner stroke
+/// (`selection_stroke`) so selection edges stay legible over any light or dark wallpaper.
 ///
 /// Used in Live Playback Mode where selection resizing is paused while underlying apps stay live.
 pub fn draw_selection_border_only(
@@ -386,37 +363,45 @@ pub fn draw_selection_border_only(
     if sel_w <= 0.0 || sel_h <= 0.0 {
         return;
     }
+    let pal = palette();
     let s = safe_scale(scale);
     let xf = Transform::from_scale(s, s);
 
-    // Crisp outer subtle dark contrast halo (1px) so lime outline stays legible on bright backgrounds.
-    if let Some(outer_rect) = Rect::from_xywh(sel_x - 0.5, sel_y - 0.5, sel_w + 1.0, sel_h + 1.0) {
+    // 1. Dark outer contrast stroke (1px visible ring strictly outside the 1.5px white stroke).
+    if let Some(outer_rect) = Rect::from_xywh(sel_x - 1.0, sel_y - 1.0, sel_w + 2.0, sel_h + 2.0) {
         let outer_path = PathBuilder::from_rect(outer_rect);
-        let shadow_stroke = Stroke {
-            width: 2.5,
+        let outer_stroke = Stroke {
+            width: 1.5,
             ..Stroke::default()
         };
         pixmap.stroke_path(
             &outer_path,
-            &aa_paint((0, 0, 0, 96)),
-            &shadow_stroke,
+            &aa_paint4(pal.selection_outer),
+            &outer_stroke,
             xf,
             None,
         );
     }
 
-    // Main #c8f526 1.5px selection border.
+    // 2. Crisp white 1.5px inner selection stroke.
     if let Some(rect) = Rect::from_xywh(sel_x, sel_y, sel_w, sel_h) {
         let border_path = PathBuilder::from_rect(rect);
         let stroke = Stroke {
             width: 1.5,
             ..Stroke::default()
         };
-        pixmap.stroke_path(&border_path, &aa_paint(ACCENT_LIME), &stroke, xf, None);
+        pixmap.stroke_path(
+            &border_path,
+            &aa_paint4(pal.selection_stroke),
+            &stroke,
+            xf,
+            None,
+        );
     }
 }
 
-/// Draw selection chrome: crisp `#c8f526` 1.5px outline + 8 white-core lime-ring resize handles.
+/// Draw selection chrome: double-stroke `1px` dark outer + `1.5px` white inner outline,
+/// plus 8 crisp white circular corner/edge handles outlined in dark charcoal.
 pub fn draw_selection_chrome(
     pixmap: &mut Pixmap,
     sel_x: f32,
@@ -429,6 +414,7 @@ pub fn draw_selection_chrome(
         return;
     }
     draw_selection_border_only(pixmap, sel_x, sel_y, sel_w, sel_h, scale);
+    let pal = palette();
     let s = safe_scale(scale);
     let xf = Transform::from_scale(s, s);
 
@@ -451,20 +437,20 @@ pub fn draw_selection_chrome(
 
     let handle_r = 4.0_f32;
     let ring_stroke = Stroke {
-        width: 1.5,
+        width: 1.25,
         ..Stroke::default()
     };
-    let white_paint = aa_paint((255, 255, 255, 255));
-    let lime_paint = aa_paint(ACCENT_LIME);
-    let shadow_paint = aa_paint((0, 0, 0, 76));
+    let fill_paint = aa_paint4(pal.handle_fill);
+    let stroke_paint = aa_paint4(pal.handle_stroke);
+    let shadow_paint = aa_paint((0, 0, 0, 72));
 
     for (hx, hy) in handles {
         if let Some(sh) = PathBuilder::from_circle(hx, hy + 0.8, handle_r + 1.0) {
             pixmap.fill_path(&sh, &shadow_paint, FillRule::Winding, xf, None);
         }
         if let Some(circle) = PathBuilder::from_circle(hx, hy, handle_r) {
-            pixmap.fill_path(&circle, &white_paint, FillRule::Winding, xf, None);
-            pixmap.stroke_path(&circle, &lime_paint, &ring_stroke, xf, None);
+            pixmap.fill_path(&circle, &fill_paint, FillRule::Winding, xf, None);
+            pixmap.stroke_path(&circle, &stroke_paint, &ring_stroke, xf, None);
         }
     }
 }
@@ -482,11 +468,12 @@ pub fn draw_icon(
     crate::icons::draw_lucide_icon(pixmap, kind, cx, cy, size, color, scale);
 }
 
-/// Draw a square rounded annotation toolbar button inside an Apple Modern Dark capsule.
+/// Draw a flat-minimal square annotation toolbar button (`r = 6px`).
 ///
-/// - Active: soft Scene lime fill `rgba(200, 245, 38, 0.22)` + crisp lime hairline + lime icon.
-/// - Hovered: soft translucent white micro-glow.
-/// - Disabled: muted low-opacity icon without hover highlight.
+/// - Active: `surface_active` fill + `border_strong` hairline + `text_primary` icon.
+/// - Hovered: `surface_hover` fill + `border_subtle` hairline + `text_primary` icon.
+/// - Normal: transparent background + `icon_default` icon.
+/// - Disabled: muted `icon_disabled` icon without hover highlight.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_tool_button(
     pixmap: &mut Pixmap,
@@ -502,34 +489,34 @@ pub fn draw_tool_button(
     if size <= 1.0 {
         return;
     }
+    let pal = palette();
     let s = safe_scale(scale);
     let xf = Transform::from_scale(s, s);
-    let radius = (size * 0.26).clamp(4.0, 9.0);
+    let radius = CONTROL_RADIUS.min(size * 0.5);
     let px = 1.0 / s;
 
     let (fill, border, icon_color) = if disabled {
-        (None, None, (248, 250, 252, 76))
+        (None, None, rgba_tuple(pal.icon_disabled))
     } else if active {
-        let fill_alpha = if hovered { 72 } else { 56 };
         (
-            Some((ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, fill_alpha)),
-            Some((ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 178)),
-            ACCENT_LIME,
+            Some(pal.surface_active),
+            Some(pal.border_strong),
+            rgba_tuple(pal.text_primary),
         )
     } else if hovered {
         (
-            Some((255, 255, 255, 28)),
-            Some((255, 255, 255, 44)),
-            TEXT_PRIMARY,
+            Some(pal.surface_hover),
+            Some(pal.border_subtle),
+            rgba_tuple(pal.text_primary),
         )
     } else {
-        (None, None, (232, 238, 246, 235))
+        (None, None, rgba_tuple(pal.icon_default))
     };
 
     if let Some(fill_rgba) = fill
         && let Some(path) = rounded_rect_path(x, y, size, size, radius)
     {
-        pixmap.fill_path(&path, &aa_paint(fill_rgba), FillRule::Winding, xf, None);
+        pixmap.fill_path(&path, &aa_paint4(fill_rgba), FillRule::Winding, xf, None);
     }
 
     if let Some(border_rgba) = border {
@@ -545,7 +532,7 @@ pub fn draw_tool_button(
                 width: px.max(0.85),
                 ..Stroke::default()
             };
-            pixmap.stroke_path(&border_path, &aa_paint(border_rgba), &stroke, xf, None);
+            pixmap.stroke_path(&border_path, &aa_paint4(border_rgba), &stroke, xf, None);
         }
     }
 
@@ -560,9 +547,9 @@ pub fn draw_tool_button(
     );
 }
 
-/// Draw a circular color swatch dot for the annotation attribute capsule.
+/// Draw a circular color swatch dot for the annotation attribute capsule and color picker.
 ///
-/// Selected swatches render a crisp ivory-white outer ring; hovered swatches show a subtle halo.
+/// Selected swatches render a crisp `accent` outer ring; hovered swatches show `border_strong`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_color_swatch(
     pixmap: &mut Pixmap,
@@ -577,6 +564,7 @@ pub fn draw_color_swatch(
     if radius <= 0.5 {
         return;
     }
+    let pal = palette();
     let s = safe_scale(scale);
     let xf = Transform::from_scale(s, s);
     let px = 1.0 / s;
@@ -587,41 +575,23 @@ pub fn draw_color_swatch(
                 width: 1.5_f32.max(px),
                 ..Stroke::default()
             };
-            pixmap.stroke_path(
-                &ring,
-                &aa_paint((248, 250, 252, 245)),
-                &ring_stroke,
-                xf,
-                None,
-            );
+            pixmap.stroke_path(&ring, &aa_paint4(pal.accent), &ring_stroke, xf, None);
         }
     } else if hovered && let Some(halo) = PathBuilder::from_circle(cx, cy, radius + 1.8) {
         let halo_stroke = Stroke {
             width: 1.1_f32.max(px),
             ..Stroke::default()
         };
-        pixmap.stroke_path(
-            &halo,
-            &aa_paint((255, 255, 255, 112)),
-            &halo_stroke,
-            xf,
-            None,
-        );
+        pixmap.stroke_path(&halo, &aa_paint4(pal.border_strong), &halo_stroke, xf, None);
     }
 
     if let Some(dot) = PathBuilder::from_circle(cx, cy, radius) {
-        pixmap.fill_path(
-            &dot,
-            &aa_paint((color[0], color[1], color[2], color[3])),
-            FillRule::Winding,
-            xf,
-            None,
-        );
-        // Subtle inner rim keeps dark swatches legible against dark capsule backgrounds.
+        pixmap.fill_path(&dot, &aa_paint4(color), FillRule::Winding, xf, None);
+        // Subtle border keeps light swatches legible on Light surfaces and dark swatches on Dark.
         let rim_stroke = Stroke {
             width: px.max(0.75),
             ..Stroke::default()
         };
-        pixmap.stroke_path(&dot, &aa_paint((255, 255, 255, 64)), &rim_stroke, xf, None);
+        pixmap.stroke_path(&dot, &aa_paint4(pal.border_strong), &rim_stroke, xf, None);
     }
 }

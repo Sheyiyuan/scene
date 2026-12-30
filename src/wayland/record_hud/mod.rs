@@ -52,9 +52,7 @@ pub use layout::{
     BORDER_THICKNESS, RecordHudLayout, compute_outer_border_strips, format_badge_label,
     tooltip_for_hud_hit,
 };
-pub use render::{
-    RECORD_AMBER, RECORD_CORAL, RECORD_FINALIZING, RecordHudChromeState, draw_clipped_annotations,
-};
+pub use render::{RecordHudChromeState, draw_clipped_annotations};
 
 /// Duration of the subtle lime highlight feedback after taking a recording snapshot.
 pub const SNAPSHOT_FLASH_DURATION: Duration = Duration::from_millis(320);

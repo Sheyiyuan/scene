@@ -158,8 +158,13 @@ fn arc_edge_cases_and_invalid_inputs_behave_per_spec() {
 #[test]
 fn render_contact_sheet_on_dark_background() {
     use crate::text::TextEngine;
-    use crate::theme::{ACCENT_LIME, TEXT_PRIMARY, TEXT_SECONDARY, rounded_rect_path};
+    use crate::theme::{UiPalette, rgba_tuple, rounded_rect_path};
     use tiny_skia::FillRule;
+
+    let pal = UiPalette::dark();
+    let text_primary = rgba_tuple(pal.text_primary);
+    let text_secondary = rgba_tuple(pal.text_secondary);
+    let accent_coral = rgba_tuple(pal.record_coral);
 
     let cols = 6_usize;
     let rows = IconKind::ALL.len().div_ceil(cols);
@@ -177,13 +182,13 @@ fn render_contact_sheet_on_dark_background() {
     let mut text = TextEngine::new();
     text.draw_label(
         &mut pixmap,
-        "Scene — Official Lucide SVG Icons (18px & 36px · White & #C8F526)",
+        "Scene — Official Lucide SVG Icons (18px & 36px · White & Coral)",
         gap,
         16.0,
         width as f32 - gap * 2.0,
         15.0,
         true,
-        TEXT_PRIMARY,
+        text_primary,
         1.0,
     );
 
@@ -236,34 +241,42 @@ fn render_contact_sheet_on_dark_background() {
             18.0,
             11.5,
             true,
-            TEXT_SECONDARY,
+            text_secondary,
             1.0,
         );
 
         let icon_y = y + 64.0;
-        // 18px white, 18px lime, 36px white, 36px lime
-        draw_lucide_icon(&mut pixmap, kind, x + 26.0, icon_y, 18.0, TEXT_PRIMARY, 1.0);
-        draw_lucide_icon(&mut pixmap, kind, x + 56.0, icon_y, 18.0, ACCENT_LIME, 1.0);
+        // 18px white, 18px coral, 36px white, 36px coral
+        draw_lucide_icon(&mut pixmap, kind, x + 26.0, icon_y, 18.0, text_primary, 1.0);
+        draw_lucide_icon(&mut pixmap, kind, x + 56.0, icon_y, 18.0, accent_coral, 1.0);
         draw_lucide_icon(
             &mut pixmap,
             kind,
             x + 102.0,
             icon_y,
             36.0,
-            TEXT_PRIMARY,
+            text_primary,
             1.0,
         );
-        draw_lucide_icon(&mut pixmap, kind, x + 154.0, icon_y, 36.0, ACCENT_LIME, 1.0);
+        draw_lucide_icon(
+            &mut pixmap,
+            kind,
+            x + 154.0,
+            icon_y,
+            36.0,
+            accent_coral,
+            1.0,
+        );
     }
 
-    // Verify lime pixels are present across the rendered contact sheet.
+    // Verify coral pixels are present across the rendered contact sheet.
     assert!(
         pixmap
             .data()
             .as_chunks::<4>()
             .0
             .iter()
-            .any(|px| px[0] >= 180 && px[1] >= 220 && px[2] <= 60)
+            .any(|px| px[0] >= 200 && px[1] <= 90 && px[2] >= 70)
     );
 
     if let Some(out_path) = std::env::var_os("SCENE_ICON_PREVIEW_PATH") {

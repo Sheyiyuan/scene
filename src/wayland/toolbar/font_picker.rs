@@ -5,7 +5,7 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 use crate::{
     ime::CaretRectLogical,
     text::TextEngine,
-    theme::{self, ACCENT_LIME, IconKind, TEXT_PRIMARY, TEXT_SECONDARY},
+    theme::{self, CONTROL_RADIUS, IconKind, PANEL_RADIUS, rgba_tuple},
 };
 
 use super::{FONT_VISIBLE_ROWS, HitItem, ToolbarHit, ToolbarState};
@@ -149,28 +149,29 @@ pub(super) fn draw_font_selector_pill(
     text: &mut TextEngine,
     scale: f32,
 ) {
+    let pal = theme::palette();
     let xf = Transform::from_scale(scale, scale);
-    let r = h * 0.5;
+    let r = CONTROL_RADIUS.min(h * 0.5);
     let (fill, border, fg, chevron_fg) = if open {
         (
-            (ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 46),
-            (ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 188),
-            ACCENT_LIME,
-            ACCENT_LIME,
+            pal.surface_active,
+            pal.border_strong,
+            rgba_tuple(pal.text_primary),
+            rgba_tuple(pal.text_primary),
         )
     } else if hovered {
         (
-            (255, 255, 255, 36),
-            (255, 255, 255, 58),
-            TEXT_PRIMARY,
-            TEXT_PRIMARY,
+            pal.surface_hover,
+            pal.border_strong,
+            rgba_tuple(pal.text_primary),
+            rgba_tuple(pal.text_primary),
         )
     } else {
         (
-            (255, 255, 255, 18),
-            (255, 255, 255, 32),
-            TEXT_PRIMARY,
-            TEXT_SECONDARY,
+            pal.surface_inner,
+            pal.border_subtle,
+            rgba_tuple(pal.text_primary),
+            rgba_tuple(pal.text_secondary),
         )
     };
 
@@ -179,7 +180,7 @@ pub(super) fn draw_font_selector_pill(
             anti_alias: true,
             ..Paint::default()
         };
-        paint.set_color_rgba8(fill.0, fill.1, fill.2, fill.3);
+        paint.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
         pixmap.fill_path(&path, &paint, FillRule::Winding, xf, None);
 
         let px = 1.0 / scale.max(0.5);
@@ -187,7 +188,7 @@ pub(super) fn draw_font_selector_pill(
             anti_alias: true,
             ..Paint::default()
         };
-        bpaint.set_color_rgba8(border.0, border.1, border.2, border.3);
+        bpaint.set_color_rgba8(border[0], border[1], border[2], border[3]);
         let st = Stroke {
             width: px.max(0.85),
             ..Stroke::default()
@@ -233,12 +234,13 @@ pub(super) fn draw_font_picker_popover(
     text: &mut TextEngine,
     scale: f32,
 ) -> CaretRectLogical {
+    let pal = theme::palette();
     let (fx, fy, fw, fh) = panel_rect;
     let (_, sy, _, sh) = search_rect;
     let xf = Transform::from_scale(scale, scale);
 
-    // 1. SkyPath Apple Modern Dark floating popover card.
-    theme::draw_capsule(pixmap, fx, fy, fw, fh, 12.0, true, scale);
+    // 1. Flat-minimal floating popover card.
+    theme::draw_capsule(pixmap, fx, fy, fw, fh, PANEL_RADIUS, true, scale);
 
     // 2. Inset search input row with magnifying glass icon, live query + preedit, caret, and clear `×`.
     let caret_surf_x = draw_font_search_box(pixmap, search_rect, state, hovered, text, scale);
@@ -252,7 +254,7 @@ pub(super) fn draw_font_picker_popover(
         (1.0 / scale.max(0.5)).max(0.75),
     ) {
         let mut p = Paint::default();
-        p.set_color_rgba8(255, 255, 255, 24);
+        p.set_color_rgba8(pal.sep[0], pal.sep[1], pal.sep[2], pal.sep[3]);
         pixmap.fill_rect(div, &p, xf, None);
     }
 
@@ -275,15 +277,21 @@ fn draw_font_search_box(
     text: &mut TextEngine,
     scale: f32,
 ) -> f32 {
+    let pal = theme::palette();
     let (sx, sy, sw, sh) = search_rect;
     let xf = Transform::from_scale(scale, scale);
 
-    if let Some(bg) = theme::rounded_rect_path(sx, sy, sw, sh, 7.0) {
+    if let Some(bg) = theme::rounded_rect_path(sx, sy, sw, sh, CONTROL_RADIUS) {
         let mut fill = Paint {
             anti_alias: true,
             ..Paint::default()
         };
-        fill.set_color_rgba8(14, 16, 20, 228);
+        fill.set_color_rgba8(
+            pal.input_bg[0],
+            pal.input_bg[1],
+            pal.input_bg[2],
+            pal.input_bg[3],
+        );
         pixmap.fill_path(&bg, &fill, FillRule::Winding, xf, None);
 
         let px = 1.0 / scale.max(0.5);
@@ -291,7 +299,12 @@ fn draw_font_search_box(
             anti_alias: true,
             ..Paint::default()
         };
-        border.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 138);
+        border.set_color_rgba8(
+            pal.border_strong[0],
+            pal.border_strong[1],
+            pal.border_strong[2],
+            pal.border_strong[3],
+        );
         let st = Stroke {
             width: px.max(0.95),
             ..Stroke::default()
@@ -305,7 +318,7 @@ fn draw_font_search_box(
         sx + 13.0,
         sy + sh * 0.5,
         12.5,
-        TEXT_SECONDARY,
+        rgba_tuple(pal.text_secondary),
         scale,
     );
 
@@ -326,7 +339,7 @@ fn draw_font_search_box(
             text_max_w,
             search_font,
             false,
-            (TEXT_SECONDARY.0, TEXT_SECONDARY.1, TEXT_SECONDARY.2, 155),
+            rgba_tuple(pal.text_muted),
             scale,
         );
         text_x
@@ -376,7 +389,12 @@ fn draw_font_search_box(
                 && let Some(hl) = Rect::from_xywh(rx, text_y, rw, search_line_h)
             {
                 let mut hl_paint = Paint::default();
-                hl_paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 62);
+                hl_paint.set_color_rgba8(
+                    pal.surface_active[0],
+                    pal.surface_active[1],
+                    pal.surface_active[2],
+                    pal.surface_active[3].max(52),
+                );
                 pixmap.fill_rect(hl, &hl_paint, xf, None);
             }
         }
@@ -389,11 +407,11 @@ fn draw_font_search_box(
             text_max_w,
             search_font,
             false,
-            TEXT_PRIMARY,
+            rgba_tuple(pal.text_primary),
             scale,
         );
 
-        // Crisp lime underline beneath active Fcitx5 preedit string.
+        // Crisp accent underline beneath active Fcitx5 preedit string.
         if let Some((pre_w, seg_w)) = composed
             .preedit_range
             .and_then(|r| measure_visible_span(text, full, slice_start, r, search_font))
@@ -410,7 +428,12 @@ fn draw_font_search_box(
                         anti_alias: true,
                         ..Paint::default()
                     };
-                    ul_paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 255);
+                    ul_paint.set_color_rgba8(
+                        pal.accent[0],
+                        pal.accent[1],
+                        pal.accent[2],
+                        pal.accent[3],
+                    );
                     let st = Stroke {
                         width: 1.6,
                         ..Stroke::default()
@@ -429,7 +452,7 @@ fn draw_font_search_box(
         && let Some(cr) = Rect::from_xywh(caret_surf_x, sy + 6.0, 1.6, sh - 12.0)
     {
         let mut cp = Paint::default();
-        cp.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 255);
+        cp.set_color_rgba8(pal.accent[0], pal.accent[1], pal.accent[2], pal.accent[3]);
         pixmap.fill_rect(cr, &cp, xf, None);
     }
 
@@ -443,13 +466,18 @@ fn draw_font_search_box(
                 anti_alias: true,
                 ..Paint::default()
             };
-            p.set_color_rgba8(255, 255, 255, 34);
+            p.set_color_rgba8(
+                pal.surface_hover[0],
+                pal.surface_hover[1],
+                pal.surface_hover[2],
+                pal.surface_hover[3],
+            );
             pixmap.fill_path(&bg, &p, FillRule::Winding, xf, None);
         }
         let fg = if clear_hov {
-            TEXT_PRIMARY
+            rgba_tuple(pal.text_primary)
         } else {
-            TEXT_SECONDARY
+            rgba_tuple(pal.text_secondary)
         };
         theme::draw_icon(
             pixmap,
@@ -502,6 +530,7 @@ fn draw_font_list(
     text: &mut TextEngine,
     scale: f32,
 ) {
+    let pal = theme::palette();
     let (lx, ly, lw, lh) = list_rect;
     let xf = Transform::from_scale(scale, scale);
     let total = state.font_entries.len();
@@ -516,7 +545,7 @@ fn draw_font_list(
             lh,
             12.0,
             false,
-            TEXT_SECONDARY,
+            rgba_tuple(pal.text_secondary),
             scale,
         );
         return;
@@ -543,17 +572,19 @@ fn draw_font_list(
         let is_hovered = hovered == Some(ToolbarHit::FontListItem(entry_idx));
 
         if (is_highlighted || is_hovered)
-            && let Some(hl) = theme::rounded_rect_path(lx, ry + 1.0, row_w, FONT_ROW_H - 2.0, 6.0)
+            && let Some(hl) =
+                theme::rounded_rect_path(lx, ry + 1.0, row_w, FONT_ROW_H - 2.0, CONTROL_RADIUS)
         {
             let mut fill = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
-            if is_highlighted {
-                fill.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 34);
+            let bg = if is_highlighted {
+                pal.surface_active
             } else {
-                fill.set_color_rgba8(255, 255, 255, 24);
-            }
+                pal.surface_hover
+            };
+            fill.set_color_rgba8(bg[0], bg[1], bg[2], bg[3]);
             pixmap.fill_path(&hl, &fill, FillRule::Winding, xf, None);
 
             if is_highlighted {
@@ -561,7 +592,12 @@ fn draw_font_list(
                     anti_alias: true,
                     ..Paint::default()
                 };
-                border.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 128);
+                border.set_color_rgba8(
+                    pal.border_strong[0],
+                    pal.border_strong[1],
+                    pal.border_strong[2],
+                    pal.border_strong[3],
+                );
                 let st = Stroke {
                     width: (1.0 / scale.max(0.5)).max(0.85),
                     ..Stroke::default()
@@ -577,7 +613,7 @@ fn draw_font_list(
                 lx + 11.0,
                 ry + FONT_ROW_H * 0.5,
                 12.0,
-                ACCENT_LIME,
+                rgba_tuple(pal.accent),
                 scale,
             );
         }
@@ -596,7 +632,7 @@ fn draw_font_list(
                 FONT_ROW_H,
                 9.5,
                 false,
-                TEXT_SECONDARY,
+                rgba_tuple(pal.text_secondary),
                 scale,
             );
         } else if entry.family.is_none()
@@ -615,7 +651,7 @@ fn draw_font_list(
                 tag_w + 2.0,
                 9.5,
                 false,
-                (TEXT_SECONDARY.0, TEXT_SECONDARY.1, TEXT_SECONDARY.2, 190),
+                rgba_tuple(pal.text_secondary),
                 scale,
             );
         }
@@ -623,9 +659,9 @@ fn draw_font_list(
         let label_x = lx + 23.0;
         let label_max_w = (row_w - 23.0 - right_tag_w - 6.0).max(40.0);
         let fg = if is_selected {
-            ACCENT_LIME
+            rgba_tuple(pal.accent)
         } else {
-            TEXT_PRIMARY
+            rgba_tuple(pal.text_primary)
         };
         let row_font = 12.0_f32;
         let row_y_text = ry + (FONT_ROW_H - row_font * 1.35) * 0.5;
@@ -679,7 +715,12 @@ fn draw_font_list(
                 anti_alias: true,
                 ..Paint::default()
             };
-            tp.set_color_rgba8(255, 255, 255, 20);
+            tp.set_color_rgba8(
+                pal.surface_inner[0],
+                pal.surface_inner[1],
+                pal.surface_inner[2],
+                pal.surface_inner[3],
+            );
             pixmap.fill_path(&track_p, &tp, FillRule::Winding, xf, None);
         }
         if let Some(thumb_p) = theme::rounded_rect_path(track_x, thumb_y, 3.0, thumb_h, 1.5) {
@@ -687,7 +728,12 @@ fn draw_font_list(
                 anti_alias: true,
                 ..Paint::default()
             };
-            thp.set_color_rgba8(255, 255, 255, 96);
+            thp.set_color_rgba8(
+                pal.scrollbar_thumb[0],
+                pal.scrollbar_thumb[1],
+                pal.scrollbar_thumb[2],
+                pal.scrollbar_thumb[3],
+            );
             pixmap.fill_path(&thumb_p, &thp, FillRule::Winding, xf, None);
         }
     }

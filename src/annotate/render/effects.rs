@@ -3,7 +3,7 @@
 use tiny_skia::{FillRule, LineCap, Path, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
 
 use crate::annotate::{
-    COLOR_IVORY, COLOR_LIME, LOUPE_SRC_MAX_HALF, LOUPE_SRC_MIN_HALF, LOUPE_VIEW_MAX_HALF,
+    COLOR_IVORY, DEFAULT_COLOR, LOUPE_SRC_MAX_HALF, LOUPE_SRC_MIN_HALF, LOUPE_VIEW_MAX_HALF,
     LOUPE_ZOOM_MAX, LOUPE_ZOOM_MIN, LoupeShape, is_loupe_callout, normalize_rect,
 };
 use crate::image_io::RgbaImage;
@@ -311,7 +311,7 @@ pub(super) fn draw_loupe(
     let accent = if accent_color[3] > 0 {
         accent_color
     } else {
-        COLOR_LIME
+        DEFAULT_COLOR
     };
 
     // Live drag-creation draft mode: keep the underlying original text/pixels 100% unobstructed,

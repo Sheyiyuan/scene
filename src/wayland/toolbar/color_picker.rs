@@ -5,7 +5,7 @@ use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use crate::{
     annotate::PICKER_PRESETS,
     text::TextEngine,
-    theme::{self, ACCENT_LIME, TEXT_PRIMARY},
+    theme::{self, PANEL_RADIUS, rgba_tuple},
 };
 
 use super::{ColorChannel, HitItem, ToolbarHit, ToolbarState, hsv_to_rgb};
@@ -89,10 +89,10 @@ pub(super) fn draw_color_slot_badge(
     hovered: bool,
     scale: f32,
 ) {
+    let pal = theme::palette();
     let xf = Transform::from_scale(scale, scale);
 
     // Outer focus ring when this color channel is active or hovered.
-    // Use crisp white for active focus so it never visually collides with Scene lime swatches.
     if (active || hovered)
         && let Some(ring) = PathBuilder::from_circle(cx, cy, radius + 2.6)
     {
@@ -100,11 +100,12 @@ pub(super) fn draw_color_slot_badge(
             anti_alias: true,
             ..Paint::default()
         };
-        if active {
-            p.set_color_rgba8(255, 255, 255, 245);
+        let c = if active {
+            pal.accent
         } else {
-            p.set_color_rgba8(255, 255, 255, 130);
-        }
+            pal.border_strong
+        };
+        p.set_color_rgba8(c[0], c[1], c[2], c[3]);
         let st = Stroke {
             width: if active { 1.7 } else { 1.1 },
             ..Stroke::default()
@@ -116,7 +117,7 @@ pub(super) fn draw_color_slot_badge(
     fill_checker_circle(pixmap, cx, cy, radius, scale);
 
     if hollow_ring {
-        // Stroke channel: vivid colored ring + dark inner hole (opacity is controlled by 边透 slider).
+        // Stroke channel: vivid colored ring + surface-tinted inner hole (opacity via 边透 slider).
         if let Some(ring) = PathBuilder::from_circle(cx, cy, radius - 2.0) {
             let mut p = Paint {
                 anti_alias: true,
@@ -134,7 +135,7 @@ pub(super) fn draw_color_slot_badge(
                 anti_alias: true,
                 ..Paint::default()
             };
-            p.set_color_rgba8(20, 22, 26, 238);
+            p.set_color_rgba8(pal.surface_bg[0], pal.surface_bg[1], pal.surface_bg[2], 244);
             pixmap.fill_path(&hole, &p, FillRule::Winding, xf, None);
         }
     } else {
@@ -155,7 +156,12 @@ pub(super) fn draw_color_slot_badge(
             anti_alias: true,
             ..Paint::default()
         };
-        p.set_color_rgba8(255, 255, 255, 76);
+        p.set_color_rgba8(
+            pal.border_strong[0],
+            pal.border_strong[1],
+            pal.border_strong[2],
+            pal.border_strong[3],
+        );
         let st = Stroke {
             width: 0.9,
             ..Stroke::default()
@@ -176,8 +182,9 @@ pub(super) fn draw_hsv_picker_popover(
     text: &mut TextEngine,
     scale: f32,
 ) {
+    let pal = theme::palette();
     let (px, py, pw, ph) = picker_rect;
-    theme::draw_capsule(pixmap, px, py, pw, ph, 12.0, true, scale);
+    theme::draw_capsule(pixmap, px, py, pw, ph, PANEL_RADIUS, true, scale);
 
     let (hue, sat, val) = state.picker_hsv;
     let xf = Transform::from_scale(scale, scale);
@@ -191,7 +198,12 @@ pub(super) fn draw_hsv_picker_popover(
             anti_alias: true,
             ..Paint::default()
         };
-        p.set_color_rgba8(255, 255, 255, 42);
+        p.set_color_rgba8(
+            pal.border_subtle[0],
+            pal.border_subtle[1],
+            pal.border_subtle[2],
+            pal.border_subtle[3],
+        );
         let st = Stroke {
             width: 0.9,
             ..Stroke::default()
@@ -301,7 +313,12 @@ pub(super) fn draw_hsv_picker_popover(
             anti_alias: true,
             ..Paint::default()
         };
-        p.set_color_rgba8(255, 255, 255, 62);
+        p.set_color_rgba8(
+            pal.border_strong[0],
+            pal.border_strong[1],
+            pal.border_strong[2],
+            pal.border_strong[3],
+        );
         let st = Stroke {
             width: 0.9,
             ..Stroke::default()
@@ -326,7 +343,7 @@ pub(super) fn draw_hsv_picker_popover(
         122.0,
         11.0,
         true,
-        TEXT_PRIMARY,
+        rgba_tuple(pal.text_primary),
         scale,
     );
     text.draw_label_centered(
@@ -338,7 +355,7 @@ pub(super) fn draw_hsv_picker_popover(
         sw_h,
         10.0,
         false,
-        ACCENT_LIME,
+        rgba_tuple(pal.text_secondary),
         scale,
     );
 }
@@ -477,6 +494,7 @@ fn fill_checker_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, scale
     let min_y = ((pcy - pr).floor() as i32 - 1).clamp(0, ph);
     let max_y = ((pcy + pr).ceil() as i32 + 1).clamp(0, ph);
 
+    let pal = theme::palette();
     let stride = pixmap.width() as usize;
     let data = pixmap.data_mut();
 
@@ -491,19 +509,20 @@ fn fill_checker_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, scale
                 continue;
             }
             let cx_idx = (px as f32 / cell).floor() as i32;
-            let shade = if (cx_idx + cy_idx) % 2 == 0 {
-                96u8
+            let c = if (cx_idx + cy_idx) % 2 == 0 {
+                pal.checker_light
             } else {
-                54u8
+                pal.checker_dark
             };
             let a = (cov * 255.0).round() as u8;
             let idx = (row + px as usize) * 4;
-            blend_premul(&mut data[idx..idx + 4], shade, shade, shade + 4, a);
+            blend_premul(&mut data[idx..idx + 4], c[0], c[1], c[2], a);
         }
     }
 }
 
 fn fill_checker_rect(pixmap: &mut Pixmap, rect: (f32, f32, f32, f32), corner_r: f32, scale: f32) {
+    let pal = theme::palette();
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
     let x0 = rect.0 * scale;
@@ -537,14 +556,14 @@ fn fill_checker_rect(pixmap: &mut Pixmap, rect: (f32, f32, f32, f32), corner_r: 
                 continue;
             }
             let cx_idx = (fx / cell).floor() as i32;
-            let shade = if (cx_idx + cy_idx) % 2 == 0 {
-                96u8
+            let c = if (cx_idx + cy_idx) % 2 == 0 {
+                pal.checker_light
             } else {
-                54u8
+                pal.checker_dark
             };
             let a = (cov * 255.0).round() as u8;
             let idx = (row + px as usize) * 4;
-            blend_premul(&mut data[idx..idx + 4], shade, shade, shade + 4, a);
+            blend_premul(&mut data[idx..idx + 4], c[0], c[1], c[2], a);
         }
     }
 }

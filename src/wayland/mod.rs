@@ -74,15 +74,17 @@ use crate::{
     action::{Action, Keymap},
     annotate::{AnnotationDoc, AnnotationStyle, PersistedStyle},
     clipboard::WaylandClipboard,
-    config::AppConfig,
+    config::{AppConfig, ThemePreference},
     history::{HistoryKind, HistoryStore},
     image_io::RgbaImage,
     ime::CaretRectLogical,
+    portal_theme,
     protocol::{self, DaemonStatus, IncomingRpc},
     record::{RecordCompletion, RecordError, RecorderHandle},
     session::CaptureSession,
     shortcuts,
     text::TextEngine,
+    theme::{self, ThemeMode},
     tray::{TrayHandle, TraySnapshot},
 };
 
@@ -140,6 +142,7 @@ enum LiveFreezeAction {
 pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let keymap = Keymap::load_default_path();
     let app_config = AppConfig::load_default_path();
+    let initial_theme = portal_theme::init_theme_from_config(app_config.ui.theme);
     let text_engine = TextEngine::with_config(app_config.font.clone());
 
     let conn = Connection::connect_to_env()?;
@@ -160,7 +163,8 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let text_input_mgr = SimpleGlobal::<ZwpTextInputManagerV3, 2>::bind(&globals, &qh).ok();
 
     eprintln!(
-        "scene: daemon started (wp_cursor_shape_v1={}, zwp_text_input_v3={}, zwp_relative_pointer_v1={}, wp_fractional_scale_v1={})",
+        "scene: daemon started (theme={:?}, wp_cursor_shape_v1={}, zwp_text_input_v3={}, zwp_relative_pointer_v1={}, wp_fractional_scale_v1={})",
+        initial_theme,
         cursor_shape_mgr.is_some(),
         text_input_mgr.is_some(),
         relative_pointer_mgr.is_some(),
@@ -191,6 +195,12 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     // 4. Asynchronous screen recording completion channel (never blocks the Wayland loop).
     let (record_done_tx, record_done_rx) =
         calloop::channel::channel::<(u64, Result<RecordCompletion, RecordError>)>();
+
+    // 5. XDG Desktop Portal `color-scheme` live theme watcher when `[ui] theme = "auto"`.
+    let (theme_tx, theme_rx) = calloop::channel::channel::<ThemeMode>();
+    if app_config.ui.theme == ThemePreference::Auto {
+        portal_theme::spawn_portal_theme_watcher(theme_tx);
+    }
 
     let initial_capture_cursor = app_config.capture.show_cursor;
     let mut state = DaemonState {
@@ -295,6 +305,12 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
 
+    loop_handle.insert_source(theme_rx, |evt, _, app| {
+        if let ChannelEvent::Msg(mode) = evt {
+            app.apply_theme_mode(mode);
+        }
+    })?;
+
     loop_handle.insert_source(Timer::from_duration(CARET_TICK_INTERVAL), |_, _, app| {
         app.on_caret_tick();
         TimeoutAction::ToDuration(CARET_TICK_INTERVAL)
@@ -387,6 +403,35 @@ impl DaemonState {
     /// Loaded application configuration (`config.toml`).
     pub fn app_config(&self) -> &AppConfig {
         &self.app_config
+    }
+
+    /// Apply a live [`ThemeMode`] change and mark all active surfaces dirty for immediate redraw.
+    fn apply_theme_mode(&mut self, mode: ThemeMode) {
+        if theme::theme_mode() == mode {
+            return;
+        }
+        theme::set_theme_mode(mode);
+        if let Some(ov) = &mut self.overlay {
+            for mon in &mut ov.monitors {
+                mon.needs_redraw = true;
+            }
+        }
+        for pin in &mut self.pins {
+            if let Some(surf) = &mut pin.surface {
+                surf.needs_redraw = true;
+            }
+        }
+        if let Some(tb) = &mut self.pin_toolbar {
+            tb.needs_redraw = true;
+        }
+        if let Some(menu) = &mut self.context_menu {
+            menu.needs_redraw = true;
+        }
+        if let Some(rec) = &mut self.active_recording {
+            rec.hud.needs_redraw = true;
+        }
+        self.redraw_dirty_surfaces();
+        let _ = self.conn.flush();
     }
 
     fn persist_style_if_changed(&mut self, style: AnnotationStyle, recent_fonts: Vec<String>) {

@@ -3,10 +3,7 @@
 use cosmic_text::{Align, Attrs, Buffer, Color, Metrics, Shaping, SwashContent, Weight, Wrap};
 use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
-use crate::theme::{
-    ACCENT_LIME, CAPSULE_BG_ACTIVE, CAPSULE_BORDER, CAPSULE_SPECULAR_TOP, TEXT_PRIMARY,
-    rounded_rect_path,
-};
+use crate::theme::{self, PANEL_RADIUS, rounded_rect_path};
 
 use super::TextEngine;
 use super::fonts::{FamilySpec, resolve_family_spec};
@@ -265,7 +262,9 @@ impl TextEngine {
         const PAD_BOTTOM: f32 = 16.0;
         const FONT_SIZE: f32 = 15.0;
         const LINE_HEIGHT: f32 = 22.0;
-        const RADIUS: f32 = 14.0;
+        const RADIUS: f32 = PANEL_RADIUS;
+
+        let pal = theme::palette();
 
         let display_text = if text.trim().is_empty() {
             "(empty text)"
@@ -281,10 +280,10 @@ impl TextEngine {
         buffer.set_size(&mut self.font_system, Some(inner_max_w), None);
 
         let text_color = Color::rgba(
-            TEXT_PRIMARY.0,
-            TEXT_PRIMARY.1,
-            TEXT_PRIMARY.2,
-            TEXT_PRIMARY.3,
+            pal.text_primary[0],
+            pal.text_primary[1],
+            pal.text_primary[2],
+            pal.text_primary[3],
         );
         let family = resolve_family_spec(&self.font_config, FamilySpec::Ui);
         let attrs = Attrs::new()
@@ -311,18 +310,13 @@ impl TextEngine {
         let w_f = card_w as f32;
         let h_f = card_h as f32;
 
-        // 1. Dark Apple Modern card fill.
+        // 1. Flat-minimal card fill.
         if let Some(bg_path) = rounded_rect_path(0.0, 0.0, w_f, h_f, RADIUS) {
             let mut fill = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
-            fill.set_color_rgba8(
-                CAPSULE_BG_ACTIVE.0,
-                CAPSULE_BG_ACTIVE.1,
-                CAPSULE_BG_ACTIVE.2,
-                248,
-            );
+            fill.set_color_rgba8(pal.surface_bg[0], pal.surface_bg[1], pal.surface_bg[2], 248);
             pixmap.fill_path(
                 &bg_path,
                 &fill,
@@ -332,14 +326,14 @@ impl TextEngine {
             );
         }
 
-        // 2. Left fluorescent-lime accent indicator bar.
+        // 2. Left restrained accent indicator bar.
         let bar_h = (h_f - 24.0).max(16.0);
         if let Some(bar_path) = rounded_rect_path(8.0, (h_f - bar_h) * 0.5, 3.0, bar_h, 1.5) {
             let mut accent = Paint {
                 anti_alias: true,
                 ..Paint::default()
             };
-            accent.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 235);
+            accent.set_color_rgba8(pal.accent[0], pal.accent[1], pal.accent[2], 235);
             pixmap.fill_path(
                 &bar_path,
                 &accent,
@@ -360,10 +354,10 @@ impl TextEngine {
                     ..Paint::default()
                 };
                 spec_paint.set_color_rgba8(
-                    CAPSULE_SPECULAR_TOP.0,
-                    CAPSULE_SPECULAR_TOP.1,
-                    CAPSULE_SPECULAR_TOP.2,
-                    CAPSULE_SPECULAR_TOP.3,
+                    pal.specular_top[0],
+                    pal.specular_top[1],
+                    pal.specular_top[2],
+                    pal.specular_top[3],
                 );
                 let st = Stroke {
                     width: 1.0,
@@ -381,10 +375,10 @@ impl TextEngine {
                 ..Paint::default()
             };
             border_paint.set_color_rgba8(
-                CAPSULE_BORDER.0,
-                CAPSULE_BORDER.1,
-                CAPSULE_BORDER.2,
-                CAPSULE_BORDER.3,
+                pal.border_subtle[0],
+                pal.border_subtle[1],
+                pal.border_subtle[2],
+                pal.border_subtle[3],
             );
             let st = Stroke {
                 width: 1.0,

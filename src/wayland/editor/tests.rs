@@ -271,8 +271,8 @@ fn independent_stroke_fill_channel_and_picker_drag_collapse_to_single_undo() {
     let fill_after = ed.doc.get(0).unwrap().style.effective_fill_color();
     assert_eq!(&fill_after[..3], &[56, 189, 248]);
     assert_eq!(fill_after[3], 0);
-    // Stroke color must remain untouched (Scene lime) when editing Fill!
-    assert_eq!(&ed.doc.get(0).unwrap().style.color[..3], &[200, 245, 38]);
+    // Stroke color must remain untouched (vivid red #ef4444) when editing Fill!
+    assert_eq!(&ed.doc.get(0).unwrap().style.color[..3], &[239, 68, 68]);
     assert!(!ed.doc.get(0).unwrap().style.link_fill_color);
 
     // Clicking active Fill slot again toggles the picker closed.
@@ -288,7 +288,7 @@ fn independent_stroke_fill_channel_and_picker_drag_collapse_to_single_undo() {
         &ed.doc.get(0).unwrap().style.effective_fill_color()[..3],
         &[0xF5, 0xB8, 0x2E]
     );
-    assert_eq!(&ed.doc.get(0).unwrap().style.color[..3], &[200, 245, 38]);
+    assert_eq!(&ed.doc.get(0).unwrap().style.color[..3], &[239, 68, 68]);
     assert!(ed.undo());
     assert_eq!(
         &ed.doc.get(0).unwrap().style.effective_fill_color()[..3],

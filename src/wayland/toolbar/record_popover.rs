@@ -8,7 +8,7 @@ use crate::{
     config::RecordConfig,
     record::{AudioMode, RecordFormat, RecordOptions},
     text::TextEngine,
-    theme::{self, ACCENT_LIME, IconKind, ON_ACCENT, TEXT_PRIMARY, TEXT_SECONDARY},
+    theme::{self, CONTROL_RADIUS, IconKind, PANEL_RADIUS, rgba_tuple},
     wayland::record_hud::format_badge_label,
 };
 
@@ -188,11 +188,12 @@ pub(super) fn draw_record_popover(
     text: &mut TextEngine,
     scale: f32,
 ) {
+    let pal = theme::palette();
     let (rx, ry, rw, rh) = panel_rect;
     let xf = Transform::from_scale(scale, scale);
 
-    // 1. SkyPath Apple Modern Dark floating popover card.
-    theme::draw_capsule(pixmap, rx, ry, rw, rh, 12.0, true, scale);
+    // 1. Flat-minimal floating popover card.
+    theme::draw_capsule(pixmap, rx, ry, rw, rh, PANEL_RADIUS, true, scale);
 
     let inner_x = rx + RECORD_POPOVER_PAD;
     let inner_w = rw - RECORD_POPOVER_PAD * 2.0;
@@ -206,7 +207,7 @@ pub(super) fn draw_record_popover(
         34.0,
         11.5,
         false,
-        TEXT_SECONDARY,
+        rgba_tuple(pal.text_secondary),
         scale,
     );
     text.draw_label(
@@ -217,7 +218,7 @@ pub(super) fn draw_record_popover(
         34.0,
         11.5,
         false,
-        TEXT_SECONDARY,
+        rgba_tuple(pal.text_secondary),
         scale,
     );
 
@@ -225,7 +226,7 @@ pub(super) fn draw_record_popover(
     let px = 1.0 / scale.max(0.5);
     if let Some(div) = Rect::from_xywh(inner_x, ry + 79.0, inner_w, px.max(0.75)) {
         let mut dp = Paint::default();
-        dp.set_color_rgba8(255, 255, 255, 22);
+        dp.set_color_rgba8(pal.sep[0], pal.sep[1], pal.sep[2], pal.sep[3]);
         pixmap.fill_rect(div, &dp, xf, None);
     }
 
@@ -239,7 +240,11 @@ pub(super) fn draw_record_popover(
                 draw_compact_pill(
                     pixmap, item.x, item.y, item.w, item.h, selected, is_hov, scale,
                 );
-                let fg = if selected { ON_ACCENT } else { TEXT_PRIMARY };
+                let fg = if selected {
+                    rgba_tuple(pal.on_accent)
+                } else {
+                    rgba_tuple(pal.text_primary)
+                };
                 text.draw_label_centered(
                     pixmap,
                     format_badge_label(fmt),
@@ -258,7 +263,11 @@ pub(super) fn draw_record_popover(
                 draw_compact_pill(
                     pixmap, item.x, item.y, item.w, item.h, selected, is_hov, scale,
                 );
-                let fg = if selected { ON_ACCENT } else { TEXT_PRIMARY };
+                let fg = if selected {
+                    rgba_tuple(pal.on_accent)
+                } else {
+                    rgba_tuple(pal.text_primary)
+                };
                 let label = format!("{fps}");
                 text.draw_label_centered(
                     pixmap, &label, item.x, item.y, item.w, item.h, 10.5, true, fg, scale,
@@ -323,7 +332,7 @@ pub(super) fn draw_record_popover(
                     icon_x,
                     center_y,
                     14.0,
-                    ON_ACCENT,
+                    rgba_tuple(pal.on_accent),
                     scale,
                 );
                 text.draw_label_centered(
@@ -335,7 +344,7 @@ pub(super) fn draw_record_popover(
                     item.h,
                     12.5,
                     false,
-                    ON_ACCENT,
+                    rgba_tuple(pal.on_accent),
                     scale,
                 );
             }
@@ -356,32 +365,32 @@ fn draw_record_option_pill(
     text: &mut TextEngine,
     scale: f32,
 ) {
+    let pal = theme::palette();
     let xf = Transform::from_scale(scale, scale);
-    let r = 8.0_f32;
+    let r = CONTROL_RADIUS;
     let (fill, border, fg) = if disabled {
         (
-            (255, 255, 255, 10),
-            Some((255, 255, 255, 16)),
-            (248, 250, 252, 74),
+            pal.surface_inner,
+            Some(pal.border_subtle),
+            rgba_tuple(pal.icon_disabled),
         )
     } else if active {
         (
-            (
-                ACCENT_LIME.0,
-                ACCENT_LIME.1,
-                ACCENT_LIME.2,
-                if hovered { 68 } else { 50 },
-            ),
-            Some((ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 178)),
-            ACCENT_LIME,
+            pal.surface_active,
+            Some(pal.border_strong),
+            rgba_tuple(pal.text_primary),
         )
     } else if hovered {
-        ((255, 255, 255, 34), Some((255, 255, 255, 52)), TEXT_PRIMARY)
+        (
+            pal.surface_hover,
+            Some(pal.border_strong),
+            rgba_tuple(pal.text_primary),
+        )
     } else {
         (
-            (255, 255, 255, 16),
-            Some((255, 255, 255, 26)),
-            TEXT_SECONDARY,
+            pal.surface_inner,
+            Some(pal.border_subtle),
+            rgba_tuple(pal.text_secondary),
         )
     };
 
@@ -390,7 +399,7 @@ fn draw_record_option_pill(
             anti_alias: true,
             ..Paint::default()
         };
-        p.set_color_rgba8(fill.0, fill.1, fill.2, fill.3);
+        p.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
         pixmap.fill_path(&path, &p, FillRule::Winding, xf, None);
 
         if let Some(b_rgba) = border {
@@ -398,7 +407,7 @@ fn draw_record_option_pill(
                 anti_alias: true,
                 ..Paint::default()
             };
-            bp.set_color_rgba8(b_rgba.0, b_rgba.1, b_rgba.2, b_rgba.3);
+            bp.set_color_rgba8(b_rgba[0], b_rgba[1], b_rgba[2], b_rgba[3]);
             let st = Stroke {
                 width: (1.0 / scale.max(0.5)).max(0.75),
                 ..Stroke::default()

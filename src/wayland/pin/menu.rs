@@ -25,7 +25,7 @@ use crate::{
     action::{Action, Keymap},
     geometry::{MonitorRect, physical_size},
     text::TextEngine,
-    theme::{self, ACCENT_LIME, IconKind, STATUS_RED, TEXT_PRIMARY, TEXT_SECONDARY},
+    theme::{self, CONTROL_RADIUS, IconKind, PANEL_RADIUS, rgba_tuple, rgba_with_alpha},
     wayland::{DaemonState, ScaleTarget},
 };
 
@@ -392,9 +392,19 @@ pub(super) fn render_menu_pixmap(
 ) {
     pixmap.fill(Color::TRANSPARENT);
 
+    let pal = theme::palette();
     let pad = MENU_SHADOW_PAD as f32;
     let card_h = menu_card_height(entries);
-    theme::draw_capsule(pixmap, pad, pad, MENU_CARD_W, card_h, 12.0, true, scale_f);
+    theme::draw_capsule(
+        pixmap,
+        pad,
+        pad,
+        MENU_CARD_W,
+        card_h,
+        PANEL_RADIUS,
+        true,
+        scale_f,
+    );
 
     let xf = Transform::from_scale(scale_f, scale_f);
     let mut y = pad + MENU_PAD_Y;
@@ -408,7 +418,7 @@ pub(super) fn render_menu_pixmap(
                 (1.0 / scale_f).max(0.75),
             ) {
                 let mut p = Paint::default();
-                p.set_color_rgba8(255, 255, 255, 24);
+                p.set_color_rgba8(pal.sep[0], pal.sep[1], pal.sep[2], pal.sep[3]);
                 pixmap.fill_rect(rect, &p, xf, None);
             }
             y += MENU_SEP_H;
@@ -421,7 +431,7 @@ pub(super) fn render_menu_pixmap(
                 y + 1.0,
                 MENU_CARD_W - MENU_PAD_X * 2.0,
                 MENU_ROW_H - 2.0,
-                7.0,
+                CONTROL_RADIUS,
             )
         {
             let mut paint = Paint {
@@ -429,29 +439,35 @@ pub(super) fn render_menu_pixmap(
                 ..Paint::default()
             };
             if entry.danger {
-                paint.set_color_rgba8(STATUS_RED.0, STATUS_RED.1, STATUS_RED.2, 64);
+                paint.set_color_rgba8(
+                    pal.danger_hover_bg[0],
+                    pal.danger_hover_bg[1],
+                    pal.danger_hover_bg[2],
+                    pal.danger_hover_bg[3],
+                );
             } else {
-                paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, 56);
+                paint.set_color_rgba8(
+                    pal.surface_hover[0],
+                    pal.surface_hover[1],
+                    pal.surface_hover[2],
+                    pal.surface_hover[3],
+                );
             }
             pixmap.fill_path(&hl, &paint, FillRule::Winding, xf, None);
         }
 
-        let fg = if entry.danger {
-            if hovered {
-                (255, 255, 255, 255)
-            } else {
-                STATUS_RED
-            }
-        } else if hovered {
-            (255, 255, 255, 255)
+        let fg = if entry.danger && hovered {
+            rgba_tuple(pal.danger_hover_fg)
         } else {
-            TEXT_PRIMARY
+            rgba_tuple(pal.text_primary)
         };
 
-        let icon_fg = if !entry.danger && hovered {
-            ACCENT_LIME
+        let icon_fg = if entry.danger && hovered {
+            rgba_tuple(pal.danger_hover_fg)
+        } else if hovered {
+            rgba_tuple(pal.text_primary)
         } else {
-            fg
+            rgba_tuple(pal.text_secondary)
         };
 
         if let Some(icon) = entry.icon {
@@ -481,14 +497,12 @@ pub(super) fn render_menu_pixmap(
         );
 
         if let Some(shortcut) = &entry.shortcut {
-            let sc_color = if hovered {
-                if entry.danger {
-                    (255, 224, 222, 230)
-                } else {
-                    (224, 246, 152, 235)
-                }
+            let sc_color = if hovered && entry.danger {
+                rgba_with_alpha(pal.danger_hover_fg, 224)
+            } else if hovered {
+                rgba_tuple(pal.text_primary)
             } else {
-                TEXT_SECONDARY
+                rgba_tuple(pal.text_secondary)
             };
             let (sw, _) = text.measure_label(shortcut, 11.0, true);
             let sc_x = pad + MENU_CARD_W - MENU_PAD_X - 10.0 - sw;

@@ -8,6 +8,7 @@ pub mod history;
 pub mod icons;
 pub mod image_io;
 pub mod ime;
+pub mod portal_theme;
 pub mod protocol;
 pub mod record;
 pub mod session;

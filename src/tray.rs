@@ -9,7 +9,6 @@ use tiny_skia::{FillRule, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, Tr
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::action::Action;
-use crate::theme::ACCENT_LIME;
 
 /// Dynamic state reflected in the system tray menu and tooltip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -381,13 +380,19 @@ pub fn render_tray_icon() -> Icon {
         pixmap.fill_path(&body_path, &ivory_paint, FillRule::EvenOdd, xf, None);
     }
 
-    // 3. Fluorescent Scene lime stamen dot (#c8f526) centered in the hub hole.
+    // 3. Brand hairpin stamen dot (#c8f526) centered in the hub hole (matches `assets/scene.svg`).
+    const HAIRPIN_STAMEN_LIME: (u8, u8, u8, u8) = (200, 245, 38, 255);
     if let Some(stamen) = PathBuilder::from_circle(CENTER_SRC, CENTER_SRC, 11.5) {
         let mut stamen_paint = Paint {
             anti_alias: true,
             ..Paint::default()
         };
-        stamen_paint.set_color_rgba8(ACCENT_LIME.0, ACCENT_LIME.1, ACCENT_LIME.2, ACCENT_LIME.3);
+        stamen_paint.set_color_rgba8(
+            HAIRPIN_STAMEN_LIME.0,
+            HAIRPIN_STAMEN_LIME.1,
+            HAIRPIN_STAMEN_LIME.2,
+            HAIRPIN_STAMEN_LIME.3,
+        );
         pixmap.fill_path(&stamen, &stamen_paint, FillRule::Winding, xf, None);
     }
 

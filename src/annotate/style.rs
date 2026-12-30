@@ -8,7 +8,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::model::{
-    COLOR_LIME, DEFAULT_FILL_COLOR, DEFAULT_UNLINKED_FILL_RGB, LoupeShape, MAX_RECENT_FONTS,
+    DEFAULT_COLOR, DEFAULT_FILL_COLOR, DEFAULT_UNLINKED_FILL_RGB, LoupeShape, MAX_RECENT_FONTS,
     StrokePreset, normalize_opt_font, sanitize_loupe_zoom,
 };
 
@@ -68,7 +68,7 @@ pub struct AnnotationStyle {
 impl Default for AnnotationStyle {
     fn default() -> Self {
         Self {
-            color: COLOR_LIME,
+            color: DEFAULT_COLOR,
             fill_color: DEFAULT_FILL_COLOR,
             link_fill_color: true,
             unlinked_fill_rgb: DEFAULT_UNLINKED_FILL_RGB,

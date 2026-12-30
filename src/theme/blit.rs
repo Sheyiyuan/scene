@@ -7,8 +7,7 @@ use crate::text::TextEngine;
 
 use super::primitives::{draw_capsule, rounded_rect_path};
 use super::{
-    CAPSULE_BORDER, MAGNIFIER_CARD_H, MAGNIFIER_CARD_W, TEXT_PRIMARY, TEXT_SECONDARY, aa_paint,
-    safe_scale,
+    MAGNIFIER_CARD_H, MAGNIFIER_CARD_W, PANEL_RADIUS, aa_paint4, palette, rgba_tuple, safe_scale,
 };
 
 // ── High-Performance Image Blit & SHM Pixel Conversion ───────────────────────
@@ -344,17 +343,18 @@ pub fn draw_magnifier_card(
     show_rgb: bool,
     scale: f32,
 ) {
+    let pal = palette();
     let s = safe_scale(scale);
     let xf = Transform::from_scale(s, s);
 
-    // 1. Dark Apple Modern capsule body.
+    // 1. Floating capsule card body.
     draw_capsule(
         pixmap,
         card_x,
         card_y,
         MAGNIFIER_CARD_W,
         MAGNIFIER_CARD_H,
-        12.0,
+        PANEL_RADIUS,
         true,
         s,
     );
@@ -405,11 +405,12 @@ pub fn draw_magnifier_card(
             let pw = (px1 - px0).max(1.0);
 
             let (r, g, b) = sample_rgb(sx, sy).unwrap_or_else(|| {
-                if (gx + gy) & 1 == 0 {
-                    (20, 20, 24)
+                let c = if (gx + gy) & 1 == 0 {
+                    pal.magnifier_oob_a
                 } else {
-                    (28, 28, 34)
-                }
+                    pal.magnifier_oob_b
+                };
+                (c[0], c[1], c[2])
             });
             cell_paint.set_color_rgba8(r, g, b, 255);
             if let Some(rect) = Rect::from_xywh(px0, py0, pw, ph) {
@@ -423,7 +424,12 @@ pub fn draw_magnifier_card(
         anti_alias: false,
         ..Paint::default()
     };
-    grid_paint.set_color_rgba8(255, 255, 255, 22);
+    grid_paint.set_color_rgba8(
+        pal.magnifier_grid[0],
+        pal.magnifier_grid[1],
+        pal.magnifier_grid[2],
+        pal.magnifier_grid[3],
+    );
     let vp_px0 = (vp_x * s).round();
     let vp_py0 = (vp_y * s).round();
     let vp_pw = ((vp_x + vp_w) * s).round() - vp_px0;
@@ -457,7 +463,7 @@ pub fn draw_magnifier_card(
             width: 1.5,
             ..Stroke::default()
         };
-        pixmap.stroke_path(&path, &aa_paint((0, 0, 0, 195)), &st, xf, None);
+        pixmap.stroke_path(&path, &aa_paint4(pal.selection_outer), &st, xf, None);
     }
     if let Some(inner_r) = Rect::from_xywh(center_x, center_y, CELL_LOGICAL, CELL_LOGICAL) {
         let path = PathBuilder::from_rect(inner_r);
@@ -465,7 +471,7 @@ pub fn draw_magnifier_card(
             width: 1.25,
             ..Stroke::default()
         };
-        pixmap.stroke_path(&path, &aa_paint((255, 255, 255, 245)), &st, xf, None);
+        pixmap.stroke_path(&path, &aa_paint4(pal.selection_stroke), &st, xf, None);
     }
 
     // Viewport frame border.
@@ -474,7 +480,7 @@ pub fn draw_magnifier_card(
             width: (1.0 / s).max(0.75),
             ..Stroke::default()
         };
-        pixmap.stroke_path(&vp_border, &aa_paint(CAPSULE_BORDER), &st, xf, None);
+        pixmap.stroke_path(&vp_border, &aa_paint4(pal.border_subtle), &st, xf, None);
     }
 
     // 3. Info rows below viewport.
@@ -492,7 +498,7 @@ pub fn draw_magnifier_card(
         info_w,
         10.5,
         true,
-        TEXT_SECONDARY,
+        rgba_tuple(pal.text_secondary),
         s,
     );
 
@@ -502,7 +508,7 @@ pub fn draw_magnifier_card(
     if let Some(swatch) = rounded_rect_path(info_x, row2_y + 1.5, swatch_size, swatch_size, 3.0) {
         pixmap.fill_path(
             &swatch,
-            &aa_paint((cr, cg, cb, 255)),
+            &aa_paint4([cr, cg, cb, 255]),
             FillRule::Winding,
             xf,
             None,
@@ -511,7 +517,7 @@ pub fn draw_magnifier_card(
             width: (1.0 / s).max(0.75),
             ..Stroke::default()
         };
-        pixmap.stroke_path(&swatch, &aa_paint((255, 255, 255, 96)), &st, xf, None);
+        pixmap.stroke_path(&swatch, &aa_paint4(pal.border_strong), &st, xf, None);
     }
 
     let color_label = if show_rgb {
@@ -527,7 +533,7 @@ pub fn draw_magnifier_card(
         info_w - swatch_size - 6.0,
         11.0,
         true,
-        TEXT_PRIMARY,
+        rgba_tuple(pal.text_primary),
         s,
     );
 
@@ -546,7 +552,7 @@ pub fn draw_magnifier_card(
         info_w,
         9.5,
         false,
-        TEXT_SECONDARY,
+        rgba_tuple(pal.text_secondary),
         s,
     );
 }

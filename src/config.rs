@@ -23,6 +23,25 @@ pub struct AppConfig {
     pub font: FontConfig,
     pub capture: CaptureConfig,
     pub record: RecordConfig,
+    pub ui: UiConfig,
+}
+
+/// User interface appearance preferences (`[ui]` in `config.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Theme preference: `"auto"` (default), `"dark"`, or `"light"`.
+    pub theme: ThemePreference,
+}
+
+/// Preferred UI color theme (`"auto"` tracks the XDG Desktop Portal `color-scheme`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    #[default]
+    Auto,
+    Dark,
+    Light,
 }
 
 /// Static screenshot capture preferences.
@@ -337,5 +356,31 @@ mod tests {
         let high = AppConfig::from_toml_str("[record]\nfps = 500\n").unwrap();
         assert_eq!(high.record.clamped_fps(), Some(120));
         assert_eq!(high.record.fps_or_default(), 120);
+    }
+
+    #[test]
+    fn parse_ui_theme_preference_and_defaults() {
+        let missing = AppConfig::from_toml_str("").unwrap();
+        assert_eq!(missing.ui.theme, ThemePreference::Auto);
+
+        let empty_section = AppConfig::from_toml_str("[ui]\n").unwrap();
+        assert_eq!(empty_section.ui.theme, ThemePreference::Auto);
+
+        let explicit_auto = AppConfig::from_toml_str("[ui]\ntheme = \"auto\"\n").unwrap();
+        assert_eq!(explicit_auto.ui.theme, ThemePreference::Auto);
+
+        let dark = AppConfig::from_toml_str("[ui]\ntheme = \"dark\"\n").unwrap();
+        assert_eq!(dark.ui.theme, ThemePreference::Dark);
+
+        let light = AppConfig::from_toml_str("[ui]\ntheme = \"light\"\n").unwrap();
+        assert_eq!(light.ui.theme, ThemePreference::Light);
+
+        // Existing configs without [ui] remain backward compatible.
+        let legacy = AppConfig::from_toml_str("[capture]\nshow_cursor = true\n").unwrap();
+        assert!(legacy.capture.show_cursor);
+        assert_eq!(legacy.ui.theme, ThemePreference::Auto);
+
+        // Invalid theme string produces a TOML parse error.
+        assert!(AppConfig::from_toml_str("[ui]\ntheme = \"sepia\"\n").is_err());
     }
 }
