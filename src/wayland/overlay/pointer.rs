@@ -543,6 +543,8 @@ impl CaptureOverlay {
         self.reset_panel_drags();
         self.close_deck_popovers();
         self.annotate_open = self.photo_annotate_pref;
+        self.toolbar_anim
+            .reset(self.deck_mode == DeckMode::Photo && self.annotate_open);
         let prev_style = self.editor.style.clone();
         let prev_recent = self.editor.recent_fonts.clone();
         self.editor = CanvasEditor::new_with_style_and_recent(true, None, prev_style, prev_recent);
@@ -737,6 +739,8 @@ impl CaptureOverlay {
                 } else {
                     self.annotate_open = false;
                 }
+                self.toolbar_anim
+                    .reset(self.deck_mode == DeckMode::Photo && self.annotate_open);
                 self.reset_panel_drags();
                 let prev_style = self.editor.style.clone();
                 let prev_recent = self.editor.recent_fonts.clone();

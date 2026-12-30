@@ -5,9 +5,10 @@ use crate::geometry::RectI;
 
 use super::{
     ACT_GAP, ATTR_DIVIDER_H, ATTR_H, BTN_CANCEL_W, BTN_CLEAR_W, BTN_COPY_W, BTN_DONE_W, BTN_PIN_W,
-    BTN_SAVE_W, GRIP_GAP, GRIP_W, HitItem, MAIN_PAD, MAIN_PAD_Y, POPOVER_GAP_Y, SEP_W, TOOLS_ROW_H,
-    ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState,
+    BTN_SAVE_W, GRIP_GAP, GRIP_W, MAIN_PAD, POPOVER_GAP_Y, SEP_W, TOOLS_ROW_H, ToolbarLayout,
+    ToolbarMode, ToolbarState,
     attributes::{self, AttrBlueprint},
+    build_tools_row_items,
     color_picker::{self, PICKER_H, PICKER_W},
     deck::{self, CAPTURE_DECK_W},
     deck_popovers,
@@ -444,8 +445,40 @@ impl ToolbarLayout {
         (clamped_x - base_x, clamped_y - base_y)
     }
 
-    /// Compute [`ToolbarMode::Record`] unified palette layout anchored to `capsule_rect`.
+    /// Compute [`ToolbarMode::Record`] unified palette layout anchored directly to `capsule_rect`.
     pub fn compute_for_record_hud(
+        capsule_rect: (f32, f32, f32, f32),
+        bounds_w: u32,
+        bounds_h: u32,
+        state: &ToolbarState,
+        offset: (f32, f32),
+    ) -> Self {
+        Self::compute_record_hud_inner(None, capsule_rect, bounds_w, bounds_h, state, offset)
+    }
+
+    /// Compute [`ToolbarMode::Record`] unified palette layout using Spectacle-style opposite-side
+    /// placement relative to `record_rect` and `capsule_rect` (above `record_rect` when HUD sits
+    /// below it, falling below HUD with an `8px` gap when `record_rect` is near the top edge).
+    pub fn compute_for_record_hud_with_rect(
+        record_rect: RectI,
+        capsule_rect: (f32, f32, f32, f32),
+        bounds_w: u32,
+        bounds_h: u32,
+        state: &ToolbarState,
+        offset: (f32, f32),
+    ) -> Self {
+        Self::compute_record_hud_inner(
+            Some(record_rect),
+            capsule_rect,
+            bounds_w,
+            bounds_h,
+            state,
+            offset,
+        )
+    }
+
+    fn compute_record_hud_inner(
+        record_rect: Option<RectI>,
         capsule_rect: (f32, f32, f32, f32),
         bounds_w: u32,
         bounds_h: u32,
@@ -455,8 +488,12 @@ impl ToolbarLayout {
         let bw = bounds_w as f32;
         let bh = bounds_h as f32;
         let (pw, ph) = Self::palette_size(ToolbarMode::Record, state);
-        let (base_x, base_y) =
-            Self::default_record_hud_anchor(capsule_rect, bounds_w, bounds_h, pw, ph);
+        let (base_x, base_y) = match record_rect {
+            Some(rect) => {
+                Self::default_palette_anchor(rect, bounds_w, bounds_h, pw, ph, Some(capsule_rect))
+            }
+            None => Self::default_record_hud_anchor(capsule_rect, bounds_w, bounds_h, pw, ph),
+        };
         let px = (base_x + offset.0).clamp(EDGE_MARGIN, (bw - pw - EDGE_MARGIN).max(EDGE_MARGIN));
         let py = (base_y + offset.1).clamp(EDGE_MARGIN, (bh - ph - EDGE_MARGIN).max(EDGE_MARGIN));
 
@@ -674,96 +711,4 @@ impl ToolbarLayout {
             items,
         }
     }
-}
-
-fn build_tools_row_items(
-    tools_row: (f32, f32, f32, f32),
-    mode: ToolbarMode,
-    items: &mut Vec<HitItem>,
-) -> [f32; 2] {
-    let (row_x, row_y, row_w, _) = tools_row;
-    let (content_w, _) = ToolbarLayout::tools_row_size(mode);
-    let offset_x = ((row_w - content_w) * 0.5).max(0.0);
-
-    let tool_size = super::TOOL_SIZE;
-    let tool_gap = super::TOOL_GAP;
-    let mut cx = row_x + offset_x + MAIN_PAD;
-    let cy = row_y + MAIN_PAD_Y;
-
-    if mode != ToolbarMode::Record {
-        items.push(HitItem {
-            hit: ToolbarHit::DragHandle,
-            x: cx,
-            y: cy,
-            w: GRIP_W,
-            h: tool_size,
-        });
-        cx += GRIP_W + GRIP_GAP;
-    }
-
-    let tools = toolbar_tools_for_mode(mode);
-    for (i, &(tool, _)) in tools.iter().enumerate() {
-        items.push(HitItem {
-            hit: ToolbarHit::Tool(tool),
-            x: cx,
-            y: cy,
-            w: tool_size,
-            h: tool_size,
-        });
-        cx += tool_size;
-        if i + 1 < tools.len() {
-            cx += tool_gap;
-        }
-    }
-
-    let sep1 = cx + SEP_W * 0.5;
-    cx += SEP_W;
-
-    items.push(HitItem {
-        hit: ToolbarHit::Undo,
-        x: cx,
-        y: cy,
-        w: tool_size,
-        h: tool_size,
-    });
-    cx += tool_size + tool_gap;
-    items.push(HitItem {
-        hit: ToolbarHit::Redo,
-        x: cx,
-        y: cy,
-        w: tool_size,
-        h: tool_size,
-    });
-    cx += tool_size;
-
-    let sep2 = cx + SEP_W * 0.5;
-    cx += SEP_W;
-
-    let actions: &[(ToolbarAction, f32)] = match mode {
-        ToolbarMode::Overlay | ToolbarMode::Record => &[(ToolbarAction::ClearAll, BTN_CLEAR_W)],
-        ToolbarMode::Standalone => &[
-            (ToolbarAction::Pin, BTN_PIN_W),
-            (ToolbarAction::Save, BTN_SAVE_W),
-            (ToolbarAction::Copy, BTN_COPY_W),
-            (ToolbarAction::Cancel, BTN_CANCEL_W),
-        ],
-        ToolbarMode::Pin => &[
-            (ToolbarAction::Save, BTN_SAVE_W),
-            (ToolbarAction::Copy, BTN_COPY_W),
-            (ToolbarAction::Done, BTN_DONE_W),
-        ],
-    };
-
-    for &(act, w) in actions {
-        items.push(HitItem {
-            hit: ToolbarHit::Action(act),
-            x: cx,
-            y: cy,
-            w,
-            h: tool_size,
-        });
-        cx += w + ACT_GAP;
-    }
-
-    [sep1, sep2]
 }

@@ -1,5 +1,7 @@
 //! Core SCTK compositor, output, layer-shell, and seat protocol handlers + surface redraw loop.
 
+use std::time::Instant;
+
 use smithay_client_toolkit::{
     compositor::CompositorHandler,
     output::{OutputHandler, OutputState},
@@ -162,7 +164,9 @@ impl CompositorHandler for DaemonState {
             && let Some(idx) = ov.monitor_index_for_surface(surface)
         {
             ov.monitors[idx].frame_pending = false;
-            if ov.monitors[idx].configured && ov.monitors[idx].needs_redraw {
+            let anim_dirty =
+                ov.selected_monitor_idx() == Some(idx) && ov.has_active_animations(Instant::now());
+            if ov.monitors[idx].configured && (ov.monitors[idx].needs_redraw || anim_dirty) {
                 ov.draw_monitor(idx, &self.keymap, &mut self.text_engine, &self.qh);
             }
             return;
@@ -206,7 +210,8 @@ impl CompositorHandler for DaemonState {
             && rec.hud.wl_surface() == surface
         {
             rec.hud.frame_pending = false;
-            if rec.hud.configured && rec.hud.needs_redraw {
+            let anim_dirty = rec.hud.has_active_animations(Instant::now());
+            if rec.hud.configured && (rec.hud.needs_redraw || anim_dirty) {
                 rec.hud.draw(&self.keymap, &mut self.text_engine, &self.qh);
             }
         }

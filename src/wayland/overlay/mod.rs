@@ -48,7 +48,7 @@ use crate::{
 use super::{
     DaemonState, ScaleTarget,
     editor::CanvasEditor,
-    toolbar::{DeckMode, DelayPopoverState, RecordPopoverState, ToolbarHit},
+    toolbar::{DeckMode, DelayPopoverState, RecordPopoverState, ToolbarAnimState, ToolbarHit},
 };
 
 pub(crate) use state::ToolbarDragController;
@@ -431,6 +431,7 @@ pub struct CaptureOverlay {
     pub(super) deck_scroll_accum: (Option<ToolbarHit>, f32),
     pub(super) deck_drag: ToolbarDragController,
     pub(super) toolbar_drag: ToolbarDragController,
+    pub(crate) toolbar_anim: ToolbarAnimState,
     cached_crop: Option<(usize, RectI, RgbaImage)>,
     last_click: Option<(Instant, usize, f64, f64)>,
 }
@@ -510,6 +511,8 @@ impl CaptureOverlay {
                 record_config.encoder_str().map(str::to_owned),
             ),
         };
+        let now = Instant::now();
+        let annotate_open = deck_mode == DeckMode::Photo;
         Self {
             session_id,
             delivery,
@@ -532,11 +535,11 @@ impl CaptureOverlay {
             live_mode: false,
             capturing_live_frame: false,
             deck_mode,
-            annotate_open: deck_mode == DeckMode::Photo,
+            annotate_open,
             photo_annotate_pref: true,
             last_annotate_tool: AnnotationTool::Rect,
             delay_popover: DelayPopoverState::default(),
-            delay_caret_epoch: Instant::now(),
+            delay_caret_epoch: now,
             delay_last_caret_visible: true,
             record_popover,
             record_countdown_remaining: None,
@@ -546,6 +549,7 @@ impl CaptureOverlay {
             deck_scroll_accum: (None, 0.0),
             deck_drag: ToolbarDragController::default(),
             toolbar_drag: ToolbarDragController::default(),
+            toolbar_anim: ToolbarAnimState::new(annotate_open, now),
             cached_crop: None,
             last_click: None,
         }
@@ -568,6 +572,7 @@ impl CaptureOverlay {
         } else {
             Some(AnnotationTool::Select)
         };
+        let now = Instant::now();
         Self {
             session_id,
             delivery,
@@ -598,7 +603,7 @@ impl CaptureOverlay {
             photo_annotate_pref: true,
             last_annotate_tool: AnnotationTool::Arrow,
             delay_popover: DelayPopoverState::default(),
-            delay_caret_epoch: Instant::now(),
+            delay_caret_epoch: now,
             delay_last_caret_visible: true,
             record_popover: RecordPopoverState::default(),
             record_countdown_remaining: None,
@@ -608,6 +613,7 @@ impl CaptureOverlay {
             deck_scroll_accum: (None, 0.0),
             deck_drag: ToolbarDragController::default(),
             toolbar_drag: ToolbarDragController::default(),
+            toolbar_anim: ToolbarAnimState::new(true, now),
             cached_crop: None,
             last_click: None,
         }
@@ -660,5 +666,11 @@ impl CaptureOverlay {
         if let Some(mon) = self.monitors.get_mut(monitor_idx) {
             mon.needs_redraw = true;
         }
+    }
+
+    /// Return `true` strictly while any toolbar palette or popover animation is actively in flight.
+    pub fn has_active_animations(&self, now: Instant) -> bool {
+        matches!(self.phase, OverlayPhase::Selected { .. })
+            && self.toolbar_anim.has_active_animations(now)
     }
 }

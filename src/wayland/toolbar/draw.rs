@@ -29,63 +29,103 @@ impl ToolbarLayout {
         text: &mut TextEngine,
         scale: f32,
     ) -> Option<CaretRectLogical> {
+        self.draw_deck_layer(pixmap, state, hovered, text, scale);
+        self.draw_palette_layer(pixmap, state, hovered, text, scale);
+        self.draw_delay_popover_layer(pixmap, state, hovered, text, scale);
+        self.draw_record_popover_layer(pixmap, state, hovered, text, scale);
+        self.draw_color_picker_layer(pixmap, state, hovered, text, scale);
+        self.draw_font_picker_layer(pixmap, state, hovered, text, scale)
+    }
+
+    pub(crate) fn draw_deck_layer(
+        &self,
+        pixmap: &mut Pixmap,
+        state: &ToolbarState,
+        hovered: Option<ToolbarHit>,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
+        if let Some(deck_rect) = self.deck_rect {
+            deck::draw_capture_deck(pixmap, deck_rect, state, hovered, &self.items, text, scale);
+        }
+    }
+
+    pub(crate) fn draw_palette_layer(
+        &self,
+        pixmap: &mut Pixmap,
+        state: &ToolbarState,
+        hovered: Option<ToolbarHit>,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
+        let Some((px_x, px_y, pw, ph)) = self.palette_rect else {
+            return;
+        };
         let pal = theme::palette();
         let xf = Transform::from_scale(scale, scale);
         let px = (1.0 / scale.max(0.5)).max(0.8);
 
-        // 1. Single-row CaptureDeck (`Overlay` mode).
-        if let Some(deck_rect) = self.deck_rect {
-            deck::draw_capture_deck(pixmap, deck_rect, state, hovered, &self.items, text, scale);
+        theme::draw_capsule(pixmap, px_x, px_y, pw, ph, PANEL_RADIUS, true, scale);
+
+        let mut sep_paint = Paint::default();
+        sep_paint.set_color_rgba8(pal.sep[0], pal.sep[1], pal.sep[2], pal.sep[3]);
+        for sx in self.main_seps {
+            if let Some(r) = Rect::from_xywh(sx - px * 0.5, px_y + 9.0, px, TOOLS_ROW_H - 18.0) {
+                pixmap.fill_rect(r, &sep_paint, xf, None);
+            }
         }
 
-        // 2. Unified single-card AnnotationPalette (Tools row + optional 1px divider + Attributes).
-        if let Some((px_x, px_y, pw, ph)) = self.palette_rect {
-            theme::draw_capsule(pixmap, px_x, px_y, pw, ph, PANEL_RADIUS, true, scale);
-
-            let mut sep_paint = Paint::default();
-            sep_paint.set_color_rgba8(pal.sep[0], pal.sep[1], pal.sep[2], pal.sep[3]);
-            for sx in self.main_seps {
-                if let Some(r) = Rect::from_xywh(sx - px * 0.5, px_y + 9.0, px, TOOLS_ROW_H - 18.0)
-                {
+        if let Some((_, ay, _, ah)) = self.attr_rect {
+            if let Some(div) = Rect::from_xywh(px_x + 1.0, px_y + TOOLS_ROW_H, pw - 2.0, px) {
+                let mut div_paint = Paint::default();
+                div_paint.set_color_rgba8(
+                    pal.border_subtle[0],
+                    pal.border_subtle[1],
+                    pal.border_subtle[2],
+                    pal.border_subtle[3],
+                );
+                pixmap.fill_rect(div, &div_paint, xf, None);
+            }
+            for &sx in &self.attr_seps {
+                if let Some(r) = Rect::from_xywh(sx - px * 0.5, ay + 8.0, px, ah - 16.0) {
                     pixmap.fill_rect(r, &sep_paint, xf, None);
                 }
             }
-
-            if let Some((_, ay, _, ah)) = self.attr_rect {
-                // 1px horizontal divider inside the unified palette card.
-                if let Some(div) = Rect::from_xywh(px_x + 1.0, px_y + TOOLS_ROW_H, pw - 2.0, px) {
-                    let mut div_paint = Paint::default();
-                    div_paint.set_color_rgba8(
-                        pal.border_subtle[0],
-                        pal.border_subtle[1],
-                        pal.border_subtle[2],
-                        pal.border_subtle[3],
-                    );
-                    pixmap.fill_rect(div, &div_paint, xf, None);
-                }
-                for &sx in &self.attr_seps {
-                    if let Some(r) = Rect::from_xywh(sx - px * 0.5, ay + 8.0, px, ah - 16.0) {
-                        pixmap.fill_rect(r, &sep_paint, xf, None);
-                    }
-                }
-            }
-
-            for item in &self.items {
-                let is_hovered = hovered == Some(item.hit);
-                draw_palette_item(pixmap, *item, self.mode, state, is_hovered, text, scale);
-            }
-
-            for slider in &self.sliders {
-                let val = state.slider_value(slider.kind);
-                let is_hovered = hovered == Some(ToolbarHit::Slider(slider.kind));
-                attributes::draw_snap_slider(pixmap, *slider, val, is_hovered, text, scale);
-            }
         }
 
-        // 3. Compact Delay Timer / Record Settings popovers on top.
+        for item in &self.items {
+            let is_hovered = hovered == Some(item.hit);
+            draw_palette_item(pixmap, *item, self.mode, state, is_hovered, text, scale);
+        }
+
+        for slider in &self.sliders {
+            let val = state.slider_value(slider.kind);
+            let is_hovered = hovered == Some(ToolbarHit::Slider(slider.kind));
+            attributes::draw_snap_slider(pixmap, *slider, val, is_hovered, text, scale);
+        }
+    }
+
+    pub(crate) fn draw_delay_popover_layer(
+        &self,
+        pixmap: &mut Pixmap,
+        state: &ToolbarState,
+        hovered: Option<ToolbarHit>,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
         if let Some(dr) = self.delay_popover_rect {
             deck_popovers::draw_delay_popover(pixmap, dr, state, hovered, &self.items, text, scale);
         }
+    }
+
+    pub(crate) fn draw_record_popover_layer(
+        &self,
+        pixmap: &mut Pixmap,
+        state: &ToolbarState,
+        hovered: Option<ToolbarHit>,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
         if let Some(rr) = self.record_popover_rect {
             deck_popovers::draw_record_popover(
                 pixmap,
@@ -97,8 +137,16 @@ impl ToolbarLayout {
                 scale,
             );
         }
+    }
 
-        // 4. Collapsible HSV color picker popover on top.
+    pub(crate) fn draw_color_picker_layer(
+        &self,
+        pixmap: &mut Pixmap,
+        state: &ToolbarState,
+        hovered: Option<ToolbarHit>,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
         if let (Some(pr), Some(sv), Some(hue)) = (self.picker_rect, self.sv_rect, self.hue_rect) {
             color_picker::draw_hsv_picker_popover(
                 pixmap,
@@ -112,8 +160,16 @@ impl ToolbarLayout {
                 scale,
             );
         }
+    }
 
-        // 4. Searchable system font picker popover on top.
+    pub(crate) fn draw_font_picker_layer(
+        &self,
+        pixmap: &mut Pixmap,
+        state: &ToolbarState,
+        hovered: Option<ToolbarHit>,
+        text: &mut TextEngine,
+        scale: f32,
+    ) -> Option<CaretRectLogical> {
         if let (Some(fr), Some(sr), Some(lr)) = (
             self.font_picker_rect,
             self.font_search_rect,

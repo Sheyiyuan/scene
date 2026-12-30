@@ -1,5 +1,9 @@
 //! Layout calculation, drag clamping, pass-through `wl_region`, hit testing, and tooltips for
 //! [`RecordHud`].
+//!
+//! Aligns pixel-for-pixel with `CaptureDeck`'s `332 × 38` (`r = 10`) single-row skeleton so
+//! transitioning from Record Ready (`[● 录制]`) to Recording Active (`[■ 00:42]`) produces `0px`
+//! horizontal or vertical layout jump.
 
 use smithay_client_toolkit::{
     compositor::{CompositorState, Region},
@@ -13,25 +17,32 @@ use super::{RecordHud, RecordHudHit};
 /// Logical outer recording border thickness (drawn strictly outside `record_rect`).
 pub const BORDER_THICKNESS: f32 = 2.0;
 
-const CAPSULE_H: f32 = 36.0;
-const CAPSULE_PAD_X: f32 = 8.0;
-pub(super) const CAPSULE_EDGE_MARGIN: f32 = 12.0;
-pub(super) const CAPSULE_RECT_GAP: f32 = 14.0;
-const GRIP_W: f32 = 16.0;
-const GRIP_GAP: f32 = 3.0;
-const DOT_SLOT_W: f32 = 14.0;
-const TIMER_W: f32 = 44.0;
-const TIMER_GAP: f32 = 5.0;
-const FORMAT_PILL_W: f32 = 40.0;
-const FORMAT_PILL_H: f32 = 20.0;
-const SEP_W: f32 = 10.0;
-const BTN_H: f32 = 26.0;
-const BTN_SNAPSHOT_W: f32 = 28.0;
-const BTN_ANNOTATE_W: f32 = 28.0;
-const BTN_PAUSE_W: f32 = 28.0;
-const BTN_STOP_W: f32 = 62.0;
-const BTN_CANCEL_W: f32 = 26.0;
-const ACT_GAP: f32 = 4.0;
+/// Exact logical width of the single-row recording HUD capsule (identical to `CAPTURE_DECK_W`).
+pub const HUD_W: f32 = 332.0;
+/// Exact logical height of the single-row recording HUD capsule (identical to `CAPTURE_DECK_H`).
+pub const HUD_H: f32 = 38.0;
+
+/// Margin from monitor edges (matches `CaptureDeck`'s `EDGE_MARGIN = 10.0`).
+pub(super) const CAPSULE_EDGE_MARGIN: f32 = 10.0;
+/// Gap between `record_rect` and the HUD capsule (matches `CaptureDeck`'s `EDGE_MARGIN = 10.0`).
+pub(super) const CAPSULE_RECT_GAP: f32 = 10.0;
+
+const ROW_Y: f32 = 6.0;
+const CTRL_H: f32 = 26.0;
+const GRIP_X: f32 = 6.0;
+const GRIP_W: f32 = 12.0;
+const TOOL_SIZE: f32 = 26.0;
+const SNAPSHOT_X: f32 = 27.0;
+const ANNOTATE_X: f32 = 67.0;
+const PAUSE_X: f32 = 107.0;
+const DIV1_X: f32 = 145.0;
+const STATUS_X: f32 = 151.0;
+const STATUS_W: f32 = 74.0;
+const DIV2_X: f32 = 230.0;
+const STOP_X: f32 = 236.0;
+const STOP_W: f32 = 67.0;
+const CANCEL_X: f32 = 306.0;
+const CANCEL_W: f32 = 20.0;
 
 #[derive(Debug, Clone, Copy)]
 struct HudHitItem {
@@ -82,53 +93,36 @@ pub fn compute_outer_border_strips(
     };
 
     [
-        // Top strip: strictly y < ry.
         make_strip(outer_x0, outer_y0, outer_x1, ry),
-        // Bottom strip: strictly y >= ry2.
         make_strip(outer_x0, ry2, outer_x1, outer_y1),
-        // Left strip: strictly x < rx, spanning [ry, ry2].
         make_strip(outer_x0, ry, rx, ry2),
-        // Right strip: strictly x >= rx2, spanning [ry, ry2].
         make_strip(rx2, ry, outer_x1, ry2),
     ]
 }
 
-/// Pure computed logical layout for the recording HUD border and control capsule.
+/// Pure computed logical layout for the recording HUD border and `332 × 38` control capsule.
 #[derive(Debug, Clone)]
 pub struct RecordHudLayout {
     pub border_strips: [Option<(f32, f32, f32, f32)>; 4],
     pub capsule_rect: (f32, f32, f32, f32),
     pub dot_center: (f32, f32),
-    pub timer_rect: (f32, f32, f32, f32),
-    pub format_rect: (f32, f32, f32, f32),
+    pub status_rect: (f32, f32, f32, f32),
+    pub stop_rect: (f32, f32, f32, f32),
     pub seps: [f32; 2],
-    pub actions_rect: (f32, f32, f32, f32),
     pub finalizing: bool,
     items: Vec<HudHitItem>,
 }
 
 impl RecordHudLayout {
-    /// Fixed logical dimensions `(width, height)` of the compact control capsule (`344 × 36`).
+    /// Fixed logical dimensions `(width, height)` of the control capsule (`332 × 38`),
+    /// matching [`crate::wayland::toolbar::CAPTURE_DECK_W`] × `CAPTURE_DECK_H`.
     pub const fn capsule_size() -> (f32, f32) {
-        let tools_w = BTN_SNAPSHOT_W + ACT_GAP + BTN_ANNOTATE_W;
-        let actions_w = BTN_PAUSE_W + ACT_GAP + BTN_STOP_W + ACT_GAP + BTN_CANCEL_W;
-        let w = CAPSULE_PAD_X * 2.0
-            + GRIP_W
-            + GRIP_GAP
-            + DOT_SLOT_W
-            + 2.0
-            + TIMER_W
-            + TIMER_GAP
-            + FORMAT_PILL_W
-            + SEP_W
-            + tools_w
-            + SEP_W
-            + actions_w;
-        (w, CAPSULE_H)
+        (HUD_W, HUD_H)
     }
 
     /// Default capsule anchor `(x, y)` placed outside `rect` whenever space permits,
-    /// falling back inside bottom-center only for fullscreen recordings.
+    /// matching `CaptureDeck`'s below/above coordinates for a `0px` in-place morph, and falling
+    /// back right/left/inside bottom-center for tall or fullscreen recordings.
     pub fn default_capsule_anchor(rect: RectI, bounds_w: u32, bounds_h: u32) -> (f32, f32) {
         let (cw, ch) = Self::capsule_size();
         let bw = bounds_w as f32;
@@ -141,13 +135,13 @@ impl RecordHudLayout {
         let centered_y =
             (rect.y as f32 + (rect.h as f32 - ch) * 0.5).clamp(CAPSULE_EDGE_MARGIN, max_y);
 
-        // 1. Below `rect` (strictly outside border + shadow clearance).
+        // 1. Below `rect` (identical to `CaptureDeck`).
         let below_y = rect.bottom() as f32 + CAPSULE_RECT_GAP;
         if below_y + ch + CAPSULE_EDGE_MARGIN <= bh {
             return (centered_x, below_y);
         }
 
-        // 2. Above `rect`.
+        // 2. Above `rect` (identical to `CaptureDeck`).
         let above_y = rect.y as f32 - CAPSULE_RECT_GAP - ch;
         if above_y >= CAPSULE_EDGE_MARGIN {
             return (centered_x, above_y);
@@ -166,7 +160,8 @@ impl RecordHudLayout {
         }
 
         // 5. Fullscreen fallback: bottom-center inside `rect`.
-        let inside_y = (rect.bottom() as f32 - ch - 20.0).clamp(CAPSULE_EDGE_MARGIN, max_y);
+        let inside_y =
+            (rect.bottom() as f32 - CAPSULE_EDGE_MARGIN - ch).clamp(CAPSULE_EDGE_MARGIN, max_y);
         (centered_x, inside_y)
     }
 
@@ -207,86 +202,57 @@ impl RecordHudLayout {
         let clamped = Self::clamp_offset(rect, bounds_w, bounds_h, offset);
         let cx = base_x + clamped.0;
         let cy = base_y + clamped.1;
+        let y = cy + ROW_Y;
 
-        let btn_y = cy + (ch - BTN_H) * 0.5;
-        let mut x = cx + CAPSULE_PAD_X;
         let mut items = Vec::with_capacity(6);
-
         items.push(HudHitItem {
             hit: RecordHudHit::DragHandle,
-            x,
-            y: btn_y,
+            x: cx + GRIP_X,
+            y,
             w: GRIP_W,
-            h: BTN_H,
+            h: CTRL_H,
         });
-        x += GRIP_W + GRIP_GAP;
 
-        let dot_center = (x + DOT_SLOT_W * 0.5, cy + ch * 0.5);
-        x += DOT_SLOT_W + 2.0;
-
-        let timer_rect = (x, cy, TIMER_W, ch);
-        x += TIMER_W + TIMER_GAP;
-
-        let format_rect = (
-            x,
-            cy + (ch - FORMAT_PILL_H) * 0.5,
-            FORMAT_PILL_W,
-            FORMAT_PILL_H,
-        );
-        x += FORMAT_PILL_W;
-
-        let sep1 = x + SEP_W * 0.5;
-        x += SEP_W;
-
-        let right_cluster_x = x;
-        let tools_w = BTN_SNAPSHOT_W + ACT_GAP + BTN_ANNOTATE_W;
-        let sep2 = right_cluster_x + tools_w + SEP_W * 0.5;
-        let actions_w = BTN_PAUSE_W + ACT_GAP + BTN_STOP_W + ACT_GAP + BTN_CANCEL_W;
-        let actions_rect = (right_cluster_x, btn_y, tools_w + SEP_W + actions_w, BTN_H);
+        let status_rect = (cx + STATUS_X, y, STATUS_W, CTRL_H);
+        let dot_center = (status_rect.0 + 11.0, cy + ch * 0.5);
+        let stop_rect = (cx + STOP_X, y, STOP_W, CTRL_H);
+        let seps = [cx + DIV1_X, cx + DIV2_X];
 
         if !finalizing {
             items.push(HudHitItem {
                 hit: RecordHudHit::Snapshot,
-                x,
-                y: btn_y,
-                w: BTN_SNAPSHOT_W,
-                h: BTN_H,
+                x: cx + SNAPSHOT_X,
+                y,
+                w: TOOL_SIZE,
+                h: TOOL_SIZE,
             });
-            x += BTN_SNAPSHOT_W + ACT_GAP;
-
             items.push(HudHitItem {
                 hit: RecordHudHit::AnnotateToggle,
-                x,
-                y: btn_y,
-                w: BTN_ANNOTATE_W,
-                h: BTN_H,
+                x: cx + ANNOTATE_X,
+                y,
+                w: TOOL_SIZE,
+                h: TOOL_SIZE,
             });
-            x += BTN_ANNOTATE_W + SEP_W;
-
             items.push(HudHitItem {
                 hit: RecordHudHit::PauseToggle,
-                x,
-                y: btn_y,
-                w: BTN_PAUSE_W,
-                h: BTN_H,
+                x: cx + PAUSE_X,
+                y,
+                w: TOOL_SIZE,
+                h: TOOL_SIZE,
             });
-            x += BTN_PAUSE_W + ACT_GAP;
-
             items.push(HudHitItem {
                 hit: RecordHudHit::Stop,
-                x,
-                y: btn_y,
-                w: BTN_STOP_W,
-                h: BTN_H,
+                x: stop_rect.0,
+                y: stop_rect.1,
+                w: stop_rect.2,
+                h: stop_rect.3,
             });
-            x += BTN_STOP_W + ACT_GAP;
-
             items.push(HudHitItem {
                 hit: RecordHudHit::Cancel,
-                x,
-                y: btn_y,
-                w: BTN_CANCEL_W,
-                h: BTN_H,
+                x: cx + CANCEL_X,
+                y,
+                w: CANCEL_W,
+                h: CTRL_H,
             });
         }
 
@@ -294,10 +260,9 @@ impl RecordHudLayout {
             border_strips,
             capsule_rect: (cx, cy, cw, ch),
             dot_center,
-            timer_rect,
-            format_rect,
-            seps: [sep1, sep2],
-            actions_rect,
+            status_rect,
+            stop_rect,
+            seps,
             finalizing,
             items,
         }
@@ -386,6 +351,36 @@ pub const fn format_badge_label(format: RecordFormat) -> &'static str {
         RecordFormat::Gif => "GIF",
         RecordFormat::Webp => "WebP",
         RecordFormat::Webm => "WebM",
+    }
+}
+
+/// Format the recording elapsed timer embedded inside the `67 × 26` coral Stop CTA:
+/// - `< 3600s`: `"MM:SS"` (`00:00`..`59:59`)
+/// - `>= 3600s`: `"H:MM:SS"` (`1:02:15`)
+pub fn format_hud_timer(total_secs: u64) -> String {
+    if total_secs < 3600 {
+        format!("{:02}:{:02}", total_secs / 60, total_secs % 60)
+    } else {
+        let hours = total_secs / 3600;
+        let mins = (total_secs % 3600) / 60;
+        let secs = total_secs % 60;
+        format!("{hours}:{mins:02}:{secs:02}")
+    }
+}
+
+/// Format the compact status summary text shown inside the `74 × 26` middle badge.
+pub fn format_status_badge(
+    format: RecordFormat,
+    fps: u32,
+    paused: bool,
+    finalizing: bool,
+) -> String {
+    if finalizing {
+        "保存中".to_owned()
+    } else if paused {
+        "已暂停".to_owned()
+    } else {
+        format!("{}·{fps}", format_badge_label(format))
     }
 }
 

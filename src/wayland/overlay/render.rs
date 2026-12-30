@@ -2,6 +2,8 @@
 //! transparent live-mode cutout, selection chrome & dimension pill, toolbar overlay,
 //! and 8x pixel magnifier card.
 
+use std::time::Instant;
+
 use smithay_client_toolkit::shell::WaylandSurface;
 use tiny_skia::{BlendMode, Color, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 use wayland_client::{QueueHandle, protocol::wl_shm};
@@ -79,6 +81,7 @@ impl CaptureOverlay {
             return;
         }
 
+        let now = Instant::now();
         let phase = self.phase;
         let standalone = self.standalone;
         let live_mode = self.live_mode && !standalone;
@@ -89,13 +92,14 @@ impl CaptureOverlay {
         let hovered_toolbar = self.hovered_toolbar;
         let toolbar_mode = self.toolbar_mode();
         let toolbar_state = self.toolbar_state();
-        let toolbar_layout = match phase {
+        let selected_rect = match phase {
             OverlayPhase::Selected {
                 monitor_idx: sel_mon,
                 rect,
-            } if sel_mon == monitor_idx => Some(self.toolbar_layout(monitor_idx, rect)),
+            } if sel_mon == monitor_idx => Some(rect),
             _ => None,
         };
+        let toolbar_layout = selected_rect.map(|rect| self.toolbar_layout(monitor_idx, rect));
 
         // Fast transparent path while capturing a live frame or on sibling monitors in Live Mode.
         let is_sibling_in_live = live_mode
@@ -446,14 +450,22 @@ impl CaptureOverlay {
             );
         }
 
-        // 3. Shared dual-capsule annotation & action toolbar in Selected state + hover tooltip.
+        // 3. Shared CaptureDeck + animated AnnotationPalette & popovers in Selected state.
         let cursor_on_toolbar = toolbar_layout
             .as_ref()
             .is_some_and(|l| l.contains_any_capsule(cursor_pos.0, cursor_pos.1));
-        if let Some(toolbar) = toolbar_layout.as_ref() {
-            if let Some(search_caret) =
-                toolbar.draw(pixmap, &toolbar_state, hovered_toolbar, text, scale_f)
-            {
+        if let (Some(toolbar), Some(sel_rect)) = (toolbar_layout.as_ref(), selected_rect) {
+            if let Some(search_caret) = self.toolbar_anim.draw_overlay_layers(
+                pixmap,
+                toolbar,
+                &toolbar_state,
+                toolbar_mode,
+                sel_rect,
+                hovered_toolbar,
+                text,
+                scale_f,
+                now,
+            ) {
                 self.editor.font_picker.last_caret_rect = Some(search_caret);
             }
             toolbar.draw_hover_tooltip(
@@ -556,7 +568,8 @@ impl CaptureOverlay {
         wl_surface.frame(qh, wl_surface.clone());
         if buffer.attach_to(wl_surface).is_ok() {
             mon.layer.commit();
-            mon.needs_redraw = false;
+            mon.needs_redraw =
+                selected_rect.is_some() && self.toolbar_anim.has_active_animations(now);
             mon.frame_pending = true;
         }
     }

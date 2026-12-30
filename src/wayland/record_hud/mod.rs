@@ -44,13 +44,13 @@ use super::{
     DaemonState, ScaleTarget,
     editor::CanvasEditor,
     overlay::ToolbarDragController,
-    toolbar::{ToolbarHit, ToolbarLayout, ToolbarState},
+    toolbar::{ToolbarAnimState, ToolbarHit, ToolbarLayout, ToolbarState},
 };
 
 pub use annotate::is_record_tool_supported;
 pub use layout::{
-    BORDER_THICKNESS, RecordHudLayout, compute_outer_border_strips, format_badge_label,
-    tooltip_for_hud_hit,
+    BORDER_THICKNESS, HUD_H, HUD_W, RecordHudLayout, compute_outer_border_strips,
+    format_badge_label, format_hud_timer, format_status_badge, tooltip_for_hud_hit,
 };
 pub use render::{RecordHudChromeState, draw_clipped_annotations};
 
@@ -90,6 +90,7 @@ pub struct RecordHud {
     pub record_rect: RectI,
     pub output: Option<wl_output::WlOutput>,
     pub format: RecordFormat,
+    pub fps: u32,
     pub layer: LayerSurface,
     pub current_layer: Layer,
     pub viewport: Option<WpViewport>,
@@ -113,6 +114,7 @@ pub struct RecordHud {
     pub hovered: Option<RecordHudHit>,
     pub hovered_toolbar: Option<ToolbarHit>,
     pub(super) drag_ctrl: ToolbarDragController,
+    pub(super) toolbar_anim: ToolbarAnimState,
     pub(super) snapshot_flash_until: Option<Instant>,
 }
 
@@ -125,6 +127,8 @@ impl RecordHud {
         output: Option<wl_output::WlOutput>,
         initial_scale: Option<f64>,
         format: RecordFormat,
+        fps: u32,
+        initial_offset: (f32, f32),
         persisted_style: &PersistedStyle,
         compositor: &CompositorState,
         layer_shell: &LayerShell,
@@ -171,11 +175,16 @@ impl RecordHud {
             persisted_style.recent_fonts.clone(),
         );
 
+        let mut drag_ctrl = ToolbarDragController::default();
+        drag_ctrl.offset =
+            RecordHudLayout::clamp_offset(record_rect, logical_w, logical_h, initial_offset);
+
         Ok(Self {
             session_id,
             record_rect,
             output,
             format,
+            fps,
             layer,
             current_layer: Layer::Overlay,
             viewport,
@@ -198,7 +207,8 @@ impl RecordHud {
             pulse_phase: 0,
             hovered: None,
             hovered_toolbar: None,
-            drag_ctrl: ToolbarDragController::default(),
+            drag_ctrl,
+            toolbar_anim: ToolbarAnimState::new(false, Instant::now()),
             snapshot_flash_until: None,
         })
     }
@@ -249,13 +259,19 @@ impl RecordHud {
     pub fn toolbar_layout(&self) -> ToolbarLayout {
         let layout = self.layout();
         let state = self.toolbar_state();
-        ToolbarLayout::compute_for_record_hud(
+        ToolbarLayout::compute_for_record_hud_with_rect(
+            self.record_rect,
             layout.capsule_rect,
             self.logical_w,
             self.logical_h,
             &state,
             (0.0, 0.0),
         )
+    }
+
+    /// Return `true` only while the annotation palette or its popovers are mid-animation.
+    pub fn has_active_animations(&self, now: Instant) -> bool {
+        self.toolbar_anim.has_active_animations(now)
     }
 
     /// Trigger the 320ms highlight feedback on the snapshot button and border.

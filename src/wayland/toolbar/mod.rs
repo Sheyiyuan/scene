@@ -5,6 +5,7 @@
 //! Used uniformly by [`super::overlay::CaptureOverlay`] (screen capture & standalone `scene annotate`),
 //! [`super::pin::PinToolbarSurface`] (in-place second-pass pin annotation), and [`super::record_hud`].
 
+mod anim;
 mod attributes;
 mod color_picker;
 mod deck;
@@ -24,6 +25,8 @@ use crate::{
     record::RecordFormat,
     theme::IconKind,
 };
+
+pub use anim::ToolbarAnimState;
 
 pub use attributes::{
     SNAP_THRESHOLD_PX, SNAPS_FONT, SNAPS_LOUPE_ZOOM, SNAPS_MOSAIC, SNAPS_OPACITY,
@@ -487,4 +490,94 @@ pub struct ToolbarLayout {
     font_search_rect: Option<(f32, f32, f32, f32)>,
     font_list_rect: Option<(f32, f32, f32, f32)>,
     items: Vec<HitItem>,
+}
+
+fn build_tools_row_items(
+    tools_row: (f32, f32, f32, f32),
+    mode: ToolbarMode,
+    items: &mut Vec<HitItem>,
+) -> [f32; 2] {
+    let (row_x, row_y, row_w, _) = tools_row;
+    let (content_w, _) = ToolbarLayout::tools_row_size(mode);
+    let offset_x = ((row_w - content_w) * 0.5).max(0.0);
+
+    let mut cx = row_x + offset_x + MAIN_PAD;
+    let cy = row_y + MAIN_PAD_Y;
+
+    if mode != ToolbarMode::Record {
+        items.push(HitItem {
+            hit: ToolbarHit::DragHandle,
+            x: cx,
+            y: cy,
+            w: GRIP_W,
+            h: TOOL_SIZE,
+        });
+        cx += GRIP_W + GRIP_GAP;
+    }
+
+    let tools = toolbar_tools_for_mode(mode);
+    for (i, &(tool, _)) in tools.iter().enumerate() {
+        items.push(HitItem {
+            hit: ToolbarHit::Tool(tool),
+            x: cx,
+            y: cy,
+            w: TOOL_SIZE,
+            h: TOOL_SIZE,
+        });
+        cx += TOOL_SIZE;
+        if i + 1 < tools.len() {
+            cx += TOOL_GAP;
+        }
+    }
+
+    let sep1 = cx + SEP_W * 0.5;
+    cx += SEP_W;
+
+    items.push(HitItem {
+        hit: ToolbarHit::Undo,
+        x: cx,
+        y: cy,
+        w: TOOL_SIZE,
+        h: TOOL_SIZE,
+    });
+    cx += TOOL_SIZE + TOOL_GAP;
+    items.push(HitItem {
+        hit: ToolbarHit::Redo,
+        x: cx,
+        y: cy,
+        w: TOOL_SIZE,
+        h: TOOL_SIZE,
+    });
+    cx += TOOL_SIZE;
+
+    let sep2 = cx + SEP_W * 0.5;
+    cx += SEP_W;
+
+    let actions: &[(ToolbarAction, f32)] = match mode {
+        ToolbarMode::Overlay | ToolbarMode::Record => &[(ToolbarAction::ClearAll, BTN_CLEAR_W)],
+        ToolbarMode::Standalone => &[
+            (ToolbarAction::Pin, BTN_PIN_W),
+            (ToolbarAction::Save, BTN_SAVE_W),
+            (ToolbarAction::Copy, BTN_COPY_W),
+            (ToolbarAction::Cancel, BTN_CANCEL_W),
+        ],
+        ToolbarMode::Pin => &[
+            (ToolbarAction::Save, BTN_SAVE_W),
+            (ToolbarAction::Copy, BTN_COPY_W),
+            (ToolbarAction::Done, BTN_DONE_W),
+        ],
+    };
+
+    for &(act, w) in actions {
+        items.push(HitItem {
+            hit: ToolbarHit::Action(act),
+            x: cx,
+            y: cy,
+            w,
+            h: TOOL_SIZE,
+        });
+        cx += w + ACT_GAP;
+    }
+
+    [sep1, sep2]
 }

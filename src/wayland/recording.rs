@@ -78,8 +78,14 @@ impl DaemonState {
                     mon_rect.width.max(1) as u32,
                     mon_rect.height.max(1) as u32,
                 );
-                let out_path =
-                    self.start_recording_for_rect(rect, output, mon_rect, mon_scale, options)?;
+                let out_path = self.start_recording_for_rect(
+                    rect,
+                    output,
+                    mon_rect,
+                    mon_scale,
+                    (0.0, 0.0),
+                    options,
+                )?;
                 Ok(json!({ "recording": true, "path": out_path }))
             }
             CaptureMode::Region | CaptureMode::Window => self.execute_capture(
@@ -98,25 +104,28 @@ impl DaemonState {
         &mut self,
         options: RecordOptions,
     ) -> Result<PathBuf, String> {
-        let Some((rect, output, mon_rect, mon_scale)) = self.overlay.as_ref().and_then(|ov| {
-            let (mon_idx, rect) = ov.active_selection()?;
-            let mon = ov.monitors.get(mon_idx)?;
-            let mon_rect = MonitorRect::new(
-                mon.display.rect.x,
-                mon.display.rect.y,
-                mon.logical_w as i32,
-                mon.logical_h as i32,
-            );
-            Some((
-                rect,
-                mon.output.clone(),
-                mon_rect,
-                Some(mon.effective_scale()),
-            ))
-        }) else {
+        let Some((rect, output, mon_rect, mon_scale, deck_offset)) =
+            self.overlay.as_ref().and_then(|ov| {
+                let (mon_idx, rect) = ov.active_selection()?;
+                let mon = ov.monitors.get(mon_idx)?;
+                let mon_rect = MonitorRect::new(
+                    mon.display.rect.x,
+                    mon.display.rect.y,
+                    mon.logical_w as i32,
+                    mon.logical_h as i32,
+                );
+                Some((
+                    rect,
+                    mon.output.clone(),
+                    mon_rect,
+                    Some(mon.effective_scale()),
+                    ov.deck_offset(),
+                ))
+            })
+        else {
             return Err("no active selection to record".to_owned());
         };
-        self.start_recording_for_rect(rect, output, mon_rect, mon_scale, options)
+        self.start_recording_for_rect(rect, output, mon_rect, mon_scale, deck_offset, options)
     }
 
     pub(super) fn start_recording_for_rect(
@@ -125,6 +134,7 @@ impl DaemonState {
         target_output: Option<wl_output::WlOutput>,
         target_monitor_rect: MonitorRect,
         target_scale: Option<f64>,
+        initial_hud_offset: (f32, f32),
         mut options: RecordOptions,
     ) -> Result<PathBuf, String> {
         if self.active_recording.is_some() {
@@ -233,6 +243,8 @@ impl DaemonState {
             target_output,
             target_scale,
             format,
+            effective_fps,
+            initial_hud_offset,
             &self.persisted_style,
             &self.compositor_state,
             &self.layer_shell,

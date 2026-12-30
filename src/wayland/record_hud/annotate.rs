@@ -40,6 +40,9 @@ impl RecordHud {
             self.editor.active_tool = Some(AnnotationTool::Arrow);
         }
         self.annotating = true;
+        self.toolbar_anim
+            .palette_anim
+            .set_open(true, Instant::now());
         self.needs_redraw = true;
     }
 
@@ -55,6 +58,10 @@ impl RecordHud {
         self.editor.selected_item = None;
         let _ = self.editor.end_toolbar_drag();
         self.annotating = false;
+        let now = Instant::now();
+        self.toolbar_anim.palette_anim.set_open(false, now);
+        self.toolbar_anim.color_picker_anim.set_open(false, now);
+        self.toolbar_anim.font_picker_anim.set_open(false, now);
         self.hovered_toolbar = None;
         self.needs_redraw = true;
         closed_font || ended_text

@@ -7,13 +7,21 @@ use crate::{
     geometry::{RectI, physical_size},
     record::RecordFormat,
     text::TextEngine,
-    theme::{self, ThemeMode},
-    wayland::{editor::CanvasEditor, overlay::ToolbarDragController},
+    theme::{self, MENU_ANIM_DURATION, ThemeMode},
+    wayland::{
+        editor::CanvasEditor,
+        overlay::ToolbarDragController,
+        toolbar::{
+            CAPTURE_DECK_H, CAPTURE_DECK_W, DeckMode, ToolbarAction, ToolbarAnimState, ToolbarHit,
+            ToolbarLayout, ToolbarMode,
+        },
+    },
 };
 
 use super::{
-    BORDER_THICKNESS, RecordHudChromeState, RecordHudHit, RecordHudLayout,
-    compute_outer_border_strips, draw_clipped_annotations, is_record_tool_supported,
+    BORDER_THICKNESS, HUD_H, HUD_W, RecordHudChromeState, RecordHudHit, RecordHudLayout,
+    compute_outer_border_strips, draw_clipped_annotations, format_hud_timer, format_status_badge,
+    is_record_tool_supported,
     layout::{CAPSULE_EDGE_MARGIN, CAPSULE_RECT_GAP},
     tooltip_for_hud_hit,
 };
@@ -60,6 +68,7 @@ fn outer_border_stays_strictly_outside_rect_and_zero_pixels_enter_interior() {
             &mut pix,
             RecordHudChromeState {
                 format: RecordFormat::Mp4,
+                fps: 30,
                 elapsed: Duration::from_secs(75),
                 paused: false,
                 pulse_phase: 2,
@@ -413,8 +422,10 @@ fn clear_all_supports_undo_and_record_tool_filter_blocks_pixel_sampling_tools() 
 #[test]
 fn compact_hud_dimensions_dark_light_themes_and_snapshot_flash() {
     let (cw, ch) = RecordHudLayout::capsule_size();
-    assert!((cw - 344.0).abs() < 0.01, "expected 344px width, got {cw}");
-    assert!((ch - 36.0).abs() < 0.01, "expected 36px height, got {ch}");
+    assert!((cw - HUD_W).abs() < 0.01 && (cw - 332.0).abs() < 0.01);
+    assert!((ch - HUD_H).abs() < 0.01 && (ch - 38.0).abs() < 0.01);
+    assert!((cw - CAPTURE_DECK_W).abs() < 0.01);
+    assert!((ch - CAPTURE_DECK_H).abs() < 0.01);
 
     let rect = RectI::new(100, 80, 260, 140);
     let bw = 600u32;
@@ -442,6 +453,7 @@ fn compact_hud_dimensions_dark_light_themes_and_snapshot_flash() {
             &mut pix,
             RecordHudChromeState {
                 format: RecordFormat::Mp4,
+                fps: 30,
                 elapsed: Duration::from_secs(42),
                 paused: false,
                 pulse_phase: 2,
@@ -479,11 +491,55 @@ fn compact_hud_dimensions_dark_light_themes_and_snapshot_flash() {
             "hovered Stop button must use record_coral_hover in {mode:?}"
         );
 
+        // Paused state -> amber border and amber status dot.
+        layout.draw(
+            &mut pix,
+            RecordHudChromeState {
+                format: RecordFormat::Gif,
+                fps: 15,
+                elapsed: Duration::from_secs(3735),
+                paused: true,
+                pulse_phase: 0,
+                annotating: false,
+                has_annotations: false,
+                snapshot_flash: false,
+                hovered: None,
+                dragging: false,
+            },
+            bw as f32,
+            bh as f32,
+            &mut text,
+            1.0,
+        );
+        let paused_border = pix.pixel(120, 79).unwrap();
+        assert_eq!(
+            [
+                paused_border.red(),
+                paused_border.green(),
+                paused_border.blue(),
+                paused_border.alpha()
+            ],
+            pal.record_amber,
+            "paused border must use record_amber in {mode:?}"
+        );
+        let dot_px = pix
+            .pixel(
+                layout.dot_center.0.round() as u32,
+                layout.dot_center.1.round() as u32,
+            )
+            .unwrap();
+        assert_eq!(
+            [dot_px.red(), dot_px.green(), dot_px.blue(), dot_px.alpha()],
+            pal.record_amber,
+            "paused status dot must use record_amber in {mode:?}"
+        );
+
         // Snapshot flash -> restrained white border pulse + accent snapshot button (zero lime green).
         layout.draw(
             &mut pix,
             RecordHudChromeState {
                 format: RecordFormat::Mp4,
+                fps: 30,
                 elapsed: Duration::from_secs(42),
                 paused: false,
                 pulse_phase: 2,
@@ -535,4 +591,164 @@ fn compact_hud_dimensions_dark_light_themes_and_snapshot_flash() {
     }
 
     theme::set_theme_mode(prev);
+}
+
+#[test]
+fn hud_geometry_matches_capture_deck_pixel_for_pixel_with_zero_transition_jump() {
+    let rect = RectI::new(400, 260, 520, 320);
+    let bw = 1920u32;
+    let bh = 1080u32;
+
+    let mut editor = CanvasEditor::new(true, None);
+    let mut tb_state = editor.toolbar_state();
+    tb_state.deck_mode = DeckMode::Record;
+    tb_state.annotate_open = false;
+
+    let deck_layout =
+        ToolbarLayout::compute_for_overlay(rect, bw, bh, ToolbarMode::Overlay, &tb_state);
+    let deck_rect = deck_layout.deck_rect.expect("CaptureDeck rect");
+    let hud_layout = RecordHudLayout::compute(rect, bw, bh, (0.0, 0.0), false);
+    let (cx, cy, cw, ch) = hud_layout.capsule_rect;
+
+    // Exact 0px position & size match between Record Ready CaptureDeck and active RecordHud.
+    assert!((cx - deck_rect.0).abs() < 0.01);
+    assert!((cy - deck_rect.1).abs() < 0.01);
+    assert!((cw - 332.0).abs() < 0.01);
+    assert!((ch - 38.0).abs() < 0.01);
+
+    // Exact slot coordinates matching CaptureDeck Record Ready skeleton.
+    let grip = hud_layout.item_rect(RecordHudHit::DragHandle).unwrap();
+    let snap = hud_layout.item_rect(RecordHudHit::Snapshot).unwrap();
+    let ann = hud_layout.item_rect(RecordHudHit::AnnotateToggle).unwrap();
+    let pause = hud_layout.item_rect(RecordHudHit::PauseToggle).unwrap();
+    let stop = hud_layout.item_rect(RecordHudHit::Stop).unwrap();
+    let cancel = hud_layout.item_rect(RecordHudHit::Cancel).unwrap();
+
+    assert_eq!((grip.0 - cx, grip.2), (6.0, 12.0));
+    assert_eq!((snap.0 - cx, snap.2, snap.3), (27.0, 26.0, 26.0));
+    assert_eq!((ann.0 - cx, ann.2, ann.3), (67.0, 26.0, 26.0));
+    assert_eq!((pause.0 - cx, pause.2, pause.3), (107.0, 26.0, 26.0));
+    assert!((hud_layout.seps[0] - (cx + 145.0)).abs() < 0.01);
+    assert_eq!(
+        (hud_layout.status_rect.0 - cx, hud_layout.status_rect.2),
+        (151.0, 74.0)
+    );
+    assert!((hud_layout.seps[1] - (cx + 230.0)).abs() < 0.01);
+    assert_eq!((stop.0 - cx, stop.2, stop.3), (236.0, 67.0, 26.0));
+    assert_eq!((cancel.0 - cx, cancel.2, cancel.3), (306.0, 20.0, 26.0));
+
+    // Verify Stop CTA matches CaptureDeck's RecordStart CTA slot pixel-for-pixel.
+    let deck_start = deck_layout.item_rect(ToolbarHit::RecordStart).unwrap();
+    let deck_cancel = deck_layout
+        .item_rect(ToolbarHit::Action(ToolbarAction::Cancel))
+        .unwrap();
+    assert_eq!(stop, deck_start);
+    assert_eq!(cancel, deck_cancel);
+    let _ = &mut editor;
+}
+
+#[test]
+fn embedded_timer_and_status_badge_formatting() {
+    assert_eq!(format_hud_timer(0), "00:00");
+    assert_eq!(format_hud_timer(42), "00:42");
+    assert_eq!(format_hud_timer(3599), "59:59");
+    assert_eq!(format_hud_timer(3735), "1:02:15");
+    assert_eq!(format_hud_timer(36000), "10:00:00");
+
+    assert_eq!(
+        format_status_badge(RecordFormat::Mp4, 30, false, false),
+        "MP4·30"
+    );
+    assert_eq!(
+        format_status_badge(RecordFormat::Gif, 15, false, false),
+        "GIF·15"
+    );
+    assert_eq!(
+        format_status_badge(RecordFormat::Mp4, 60, true, false),
+        "已暂停"
+    );
+    assert_eq!(
+        format_status_badge(RecordFormat::Webm, 30, false, true),
+        "保存中"
+    );
+}
+
+#[test]
+fn record_hud_palette_anchors_opposite_side_and_animates_cleanly() {
+    let editor = CanvasEditor::new(false, Some(AnnotationTool::Arrow));
+    let tb_state = editor.toolbar_state();
+
+    // 1. Mid-screen record_rect -> HUD sits below rect, palette sits strictly ABOVE rect.
+    let mid = RectI::new(400, 300, 500, 320);
+    let hud_mid = RecordHudLayout::compute(mid, 1920, 1080, (0.0, 0.0), false);
+    let pal_mid = ToolbarLayout::compute_for_record_hud_with_rect(
+        mid,
+        hud_mid.capsule_rect,
+        1920,
+        1080,
+        &tb_state,
+        (0.0, 0.0),
+    );
+    let pr = pal_mid.palette_rect.expect("Record palette rect");
+    assert!(
+        hud_mid.capsule_rect.1 >= mid.bottom() as f32 + CAPSULE_RECT_GAP - 0.1,
+        "HUD sits below record_rect"
+    );
+    assert!(
+        pr.1 + pr.3 <= mid.y as f32 - 10.0 + 0.1,
+        "Spectacle opposite-side palette must anchor strictly above record_rect: {pr:?} vs {mid:?}"
+    );
+
+    // 2. Record rect touching top edge -> no room above, falls cleanly below HUD with 8px gap.
+    let near_top = RectI::new(400, 8, 500, 320);
+    let hud_top = RecordHudLayout::compute(near_top, 1920, 1080, (0.0, 0.0), false);
+    let pal_top = ToolbarLayout::compute_for_record_hud_with_rect(
+        near_top,
+        hud_top.capsule_rect,
+        1920,
+        1080,
+        &tb_state,
+        (0.0, 0.0),
+    );
+    let pr_top = pal_top.palette_rect.expect("Fallback palette rect");
+    let expected_below_hud = hud_top.capsule_rect.1 + hud_top.capsule_rect.3 + 8.0;
+    assert!(
+        (pr_top.1 - expected_below_hud).abs() < 0.01,
+        "expected 8px gap below HUD ({expected_below_hud}), got {}",
+        pr_top.1
+    );
+
+    // 3. ToolbarAnimState drives 140ms open/close animation and settles to 0% idle CPU.
+    let t0 = Instant::now();
+    let mut anim = ToolbarAnimState::new(false, t0);
+    assert!(!anim.has_active_animations(t0));
+
+    let mut pix = Pixmap::new(1920, 1080).unwrap();
+    let mut text = TextEngine::new();
+    let _ = anim.draw_record_hud_layers(
+        &mut pix,
+        Some(&pal_mid),
+        &tb_state,
+        mid,
+        true,
+        None,
+        &mut text,
+        1.0,
+        t0,
+    );
+    assert!(anim.has_active_animations(t0));
+    assert!(anim.has_active_animations(t0 + Duration::from_millis(70)));
+    assert!(!anim.has_active_animations(t0 + MENU_ANIM_DURATION));
+
+    // Close triggers smooth fade-out from cached layout and settles at +140ms.
+    let t_close = t0 + Duration::from_millis(200);
+    let _ = anim.draw_record_hud_layers(
+        &mut pix, None, &tb_state, mid, false, None, &mut text, 1.0, t_close,
+    );
+    assert!(anim.has_active_animations(t_close));
+    assert!(
+        anim.palette_anim
+            .is_visible(t_close + Duration::from_millis(50))
+    );
+    assert!(!anim.has_active_animations(t_close + MENU_ANIM_DURATION));
 }

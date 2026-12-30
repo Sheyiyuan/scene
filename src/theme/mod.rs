@@ -5,6 +5,7 @@
 //! high-performance RGBA8 image blitting (bilinear / nearest / flip / alpha / rounded-corner clip),
 //! `wl_shm::Format::Argb8888` pixel conversion, and the 8x pixel magnifier card.
 
+mod anim;
 mod blit;
 mod primitives;
 #[cfg(test)]
@@ -13,6 +14,10 @@ mod tests;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use tiny_skia::Paint;
+
+pub use anim::{
+    ANIM_SHADOW_MARGIN, MENU_ANIM_DURATION, MENU_SLIDE_PX, SlideFadeAnim, draw_slide_fade_layer,
+};
 
 pub use blit::{
     blit_rgba_scaled, blit_rgba_scaled_rounded, copy_pixmap_to_shm_argb8888, draw_magnifier_card,
