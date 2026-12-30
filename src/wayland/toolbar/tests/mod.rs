@@ -49,6 +49,7 @@ pub(super) fn sample_state(tool: Option<AnnotationTool>, picker_open: bool) -> T
         delay: DelayPopoverState::default(),
         record: RecordPopoverState::default(),
         record_countdown_remaining: None,
+        scroll_countdown_remaining: None,
     }
 }
 
@@ -269,6 +270,7 @@ fn tooltip_covers_all_hits_and_clamps_within_bounds() {
         ToolbarHit::DeckDragHandle,
         ToolbarHit::DeckMode(DeckMode::Photo),
         ToolbarHit::DeckMode(DeckMode::Record),
+        ToolbarHit::DeckMode(DeckMode::Scroll),
         ToolbarHit::DeckCursorToggle,
         ToolbarHit::DeckTimerToggle,
         ToolbarHit::RecordSummaryFormat,
@@ -276,6 +278,7 @@ fn tooltip_covers_all_hits_and_clamps_within_bounds() {
         ToolbarHit::RecordSystemAudio,
         ToolbarHit::RecordMicAudio,
         ToolbarHit::RecordStart,
+        ToolbarHit::ScrollStart,
         ToolbarHit::DragHandle,
         ToolbarHit::Tool(AnnotationTool::Select),
         ToolbarHit::Tool(AnnotationTool::Rect),
@@ -386,7 +389,11 @@ fn tooltip_covers_all_hits_and_clamps_within_bounds() {
         deck_popovers::delay_cta_label(DeckMode::Record, 0),
         "延时录制"
     );
-    for mode in [DeckMode::Photo, DeckMode::Record] {
+    assert_eq!(
+        deck_popovers::delay_cta_label(DeckMode::Scroll, 0),
+        "延时滚动"
+    );
+    for mode in [DeckMode::Photo, DeckMode::Record, DeckMode::Scroll] {
         for secs in [0u8, 1, 5, 15] {
             let cta = deck_popovers::delay_cta_label(mode, secs);
             for ch in ['(', ')', '（', '）'] {
@@ -533,6 +540,7 @@ fn stroke_and_fill_color_slots_render_independent_channel_colors_accurately() {
         delay: DelayPopoverState::default(),
         record: RecordPopoverState::default(),
         record_countdown_remaining: None,
+        scroll_countdown_remaining: None,
     };
     assert_eq!(state.active_channel_rgba(), [0xF5, 0xB8, 0x2E, 128]);
 

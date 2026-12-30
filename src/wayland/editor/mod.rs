@@ -252,6 +252,7 @@ impl CanvasEditor {
             delay: DelayPopoverState::default(),
             record: RecordPopoverState::default(),
             record_countdown_remaining: None,
+            scroll_countdown_remaining: None,
         }
     }
 

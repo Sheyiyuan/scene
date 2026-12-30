@@ -188,6 +188,16 @@ impl DaemonState {
             return;
         }
 
+        // 2a. Active scrolling capture HUD handles Return (finish/copy) and Escape (cancel).
+        if self.scroll_session.is_some() {
+            if let Some(stroke) = key_event_to_stroke(event, &self.modifiers)
+                && let Some(action) = self.keymap.resolve(ActionScope::Scroll, &stroke, false)
+            {
+                self.dispatch_action(action, Some(serial));
+            }
+            return;
+        }
+
         // 2b. Active recording HUD in live annotation mode handles keyboard input.
         if self
             .active_recording

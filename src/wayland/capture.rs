@@ -69,6 +69,7 @@ impl DaemonState {
 
     pub(super) fn reauthorize_displays(&mut self) -> Result<usize, String> {
         self.pending_delay_recapture_token = None;
+        self.cancel_scroll_session();
         self.close_overlay();
         self.reauth_attempted_topology = None;
         self.low_res_stream_notified = false;
@@ -117,6 +118,7 @@ impl DaemonState {
         serial: Option<u32>,
     ) -> Result<serde_json::Value, String> {
         self.pending_delay_recapture_token = None;
+        self.cancel_scroll_session();
         self.close_context_menu();
         if let Some(ann_id) = self.annotating_pin_id() {
             self.exit_pin_annotate(ann_id);
@@ -133,7 +135,7 @@ impl DaemonState {
 
         if !matches!(
             cmd.delivery,
-            CaptureDelivery::Interactive | CaptureDelivery::Record(_)
+            CaptureDelivery::Interactive | CaptureDelivery::Record(_) | CaptureDelivery::Scroll
         ) && cmd.mode != CaptureMode::Region
         {
             return match cmd.mode {
@@ -506,6 +508,7 @@ impl DaemonState {
         delivery: CaptureDelivery,
     ) -> Result<serde_json::Value, String> {
         self.pending_delay_recapture_token = None;
+        self.cancel_scroll_session();
         self.close_context_menu();
         if let Some(ann_id) = self.annotating_pin_id() {
             self.exit_pin_annotate(ann_id);
@@ -685,11 +688,30 @@ impl DaemonState {
                 );
                 Ok(json!({ "delivered": "save", "path": saved }))
             }
-            CaptureDelivery::Interactive | CaptureDelivery::Record(_) => Ok(json!({ "ok": true })),
+            CaptureDelivery::Interactive | CaptureDelivery::Record(_) | CaptureDelivery::Scroll => {
+                Ok(json!({ "ok": true }))
+            }
         }
     }
 
     pub(super) fn deliver_overlay_selection(&mut self, serial: Option<u32>) {
+        if let Some((delay_secs, counting_down)) = self.overlay.as_ref().and_then(|ov| {
+            (ov.is_scroll_mode() || matches!(ov.delivery, CaptureDelivery::Scroll)).then(|| {
+                (
+                    ov.delay_popover.delay_secs,
+                    ov.scroll_countdown_remaining.is_some(),
+                )
+            })
+        }) {
+            if !counting_down {
+                if delay_secs > 0 {
+                    self.start_scroll_countdown(delay_secs);
+                } else if let Err(err) = self.start_scroll_from_overlay() {
+                    diagnostics::report_error("无法开始长截图", &err);
+                }
+            }
+            return;
+        }
         if let Some((opts, delay_secs, counting_down)) = self.overlay.as_ref().and_then(|ov| {
             (ov.is_record_mode() || matches!(ov.delivery, CaptureDelivery::Record(_))).then(|| {
                 (
@@ -724,6 +746,11 @@ impl DaemonState {
             CaptureDelivery::Record(opts) => {
                 if let Err(err) = self.start_recording_from_overlay(opts) {
                     eprintln!("scene: {err}");
+                }
+            }
+            CaptureDelivery::Scroll => {
+                if let Err(err) = self.start_scroll_from_overlay() {
+                    diagnostics::report_error("无法开始长截图", &err);
                 }
             }
             CaptureDelivery::Save(path) => {

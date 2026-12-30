@@ -425,6 +425,7 @@ pub struct CaptureOverlay {
     pub(crate) delay_last_caret_visible: bool,
     pub record_popover: RecordPopoverState,
     pub record_countdown_remaining: Option<u8>,
+    pub scroll_countdown_remaining: Option<u8>,
     record_out_path: Option<PathBuf>,
     record_encoder: Option<String>,
     pub capture_show_cursor: bool,
@@ -462,6 +463,14 @@ pub enum OverlayPointerOutcome {
     StartRecordCountdown(u8),
     /// User cancelled an active pre-record countdown.
     CancelRecordCountdown,
+    /// User clicked `开始` in Scroll mode (with 0s delay).
+    StartScroll,
+    /// User started a `N`-second pre-scroll countdown in Scroll mode.
+    StartScrollCountdown(u8),
+    /// User cancelled an active pre-scroll countdown.
+    CancelScrollCountdown,
+    /// User toggled cursor inclusion in Scroll mode; sync daemon & tray without recapturing.
+    SyncCaptureCursor(bool),
 }
 
 impl CaptureOverlay {
@@ -504,6 +513,12 @@ impl CaptureOverlay {
                     .clone()
                     .or_else(|| record_config.encoder_str().map(str::to_owned)),
             ),
+            CaptureDelivery::Scroll => (
+                DeckMode::Scroll,
+                RecordPopoverState::from_config(record_config),
+                None,
+                record_config.encoder_str().map(str::to_owned),
+            ),
             _ => (
                 DeckMode::Photo,
                 RecordPopoverState::from_config(record_config),
@@ -543,6 +558,7 @@ impl CaptureOverlay {
             delay_last_caret_visible: true,
             record_popover,
             record_countdown_remaining: None,
+            scroll_countdown_remaining: None,
             record_out_path,
             record_encoder,
             capture_show_cursor,
@@ -607,6 +623,7 @@ impl CaptureOverlay {
             delay_last_caret_visible: true,
             record_popover: RecordPopoverState::default(),
             record_countdown_remaining: None,
+            scroll_countdown_remaining: None,
             record_out_path: None,
             record_encoder: None,
             capture_show_cursor: false,

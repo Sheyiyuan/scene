@@ -266,12 +266,18 @@ impl CaptureOverlay {
         !self.standalone && !self.live_mode && self.deck_mode == DeckMode::Record
     }
 
-    /// Close inline Record mode back to Photo mode if active. Returns `true` if mode changed.
+    /// Return `true` when the `CaptureDeck` is currently in inline Scroll mode.
+    pub fn is_scroll_mode(&self) -> bool {
+        !self.standalone && !self.live_mode && self.deck_mode == DeckMode::Scroll
+    }
+
+    /// Close inline Record or Scroll mode back to Photo mode if active. Returns `true` if mode changed.
     pub fn close_record_mode(&mut self) -> bool {
-        if self.deck_mode == DeckMode::Record {
+        if matches!(self.deck_mode, DeckMode::Record | DeckMode::Scroll) {
             self.deck_mode = DeckMode::Photo;
             self.record_popover.open = false;
             self.record_countdown_remaining = None;
+            self.scroll_countdown_remaining = None;
             self.annotate_open = self.photo_annotate_pref;
             true
         } else {
@@ -280,14 +286,16 @@ impl CaptureOverlay {
     }
 
     /// Switch `CaptureDeck` to `mode`, cleanly closing popovers/live-mode when entering
-    /// `DeckMode::Record` and restoring the user's annotation palette preference on return to `Photo`.
+    /// `DeckMode::Record` or `DeckMode::Scroll` and restoring the user's annotation palette
+    /// preference on return to `Photo`.
     pub fn set_deck_mode(&mut self, mode: DeckMode) -> OverlayPointerOutcome {
         if self.standalone || self.deck_mode == mode {
             return OverlayPointerOutcome::None;
         }
         match mode {
             DeckMode::Photo => {
-                let had_countdown = self.record_countdown_remaining.take().is_some();
+                let had_rec_cd = self.record_countdown_remaining.take().is_some();
+                let had_scroll_cd = self.scroll_countdown_remaining.take().is_some();
                 self.deck_mode = DeckMode::Photo;
                 self.record_popover.open = false;
                 self.close_delay_popover();
@@ -295,21 +303,25 @@ impl CaptureOverlay {
                 if let Some(idx) = self.selected_monitor_idx() {
                     self.mark_dirty(idx);
                 }
-                if had_countdown {
+                if had_rec_cd {
                     OverlayPointerOutcome::CancelRecordCountdown
+                } else if had_scroll_cd {
+                    OverlayPointerOutcome::CancelScrollCountdown
                 } else {
                     OverlayPointerOutcome::None
                 }
             }
-            DeckMode::Record => {
+            DeckMode::Record | DeckMode::Scroll => {
                 if let Some(t) = self.editor.active_tool
                     && t != AnnotationTool::Select
                 {
                     self.last_annotate_tool = t;
                 }
+                let had_rec_cd = self.record_countdown_remaining.take().is_some();
+                let had_scroll_cd = self.scroll_countdown_remaining.take().is_some();
                 let was_live = self.live_mode;
                 self.live_mode = false;
-                self.deck_mode = DeckMode::Record;
+                self.deck_mode = mode;
                 self.record_popover.open = false;
                 self.close_delay_popover();
                 self.annotate_open = false;
@@ -323,6 +335,10 @@ impl CaptureOverlay {
                 self.mark_all_dirty();
                 if was_live {
                     OverlayPointerOutcome::SyncLiveInputRegion
+                } else if had_rec_cd {
+                    OverlayPointerOutcome::CancelRecordCountdown
+                } else if had_scroll_cd {
+                    OverlayPointerOutcome::CancelScrollCountdown
                 } else if was_font_open {
                     OverlayPointerOutcome::ImeRetarget
                 } else if ended_text {
@@ -394,6 +410,7 @@ impl CaptureOverlay {
             self.deck_mode = DeckMode::Photo;
             self.close_deck_popovers();
             self.record_countdown_remaining = None;
+            self.scroll_countdown_remaining = None;
             self.annotate_open = true;
             self.photo_annotate_pref = true;
         }
@@ -471,6 +488,11 @@ impl CaptureOverlay {
             None
         } else {
             self.record_countdown_remaining
+        };
+        state.scroll_countdown_remaining = if self.standalone {
+            None
+        } else {
+            self.scroll_countdown_remaining
         };
         state
     }

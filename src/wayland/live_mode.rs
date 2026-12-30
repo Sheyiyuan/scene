@@ -120,11 +120,13 @@ impl DaemonState {
             ov.deck_mode = super::toolbar::DeckMode::Photo;
             ov.close_deck_popovers();
             ov.record_countdown_remaining = None;
+            ov.scroll_countdown_remaining = None;
             ov.annotate_open = false;
             ov.live_mode = true;
             ov.hovered_toolbar = None;
         }
         self.active_record_countdown = None;
+        self.active_scroll_countdown = None;
         self.disable_ime();
         self.sync_overlay_live_input_regions();
         if let Some(ov) = &mut self.overlay {
@@ -309,6 +311,22 @@ impl DaemonState {
             }
             OverlayPointerOutcome::CancelRecordCountdown => {
                 self.cancel_record_countdown();
+            }
+            OverlayPointerOutcome::StartScroll => {
+                self.active_scroll_countdown = None;
+                if let Err(err) = self.start_scroll_from_overlay() {
+                    diagnostics::report_error("无法开始长截图", &err);
+                }
+            }
+            OverlayPointerOutcome::StartScrollCountdown(secs) => {
+                self.start_scroll_countdown(secs);
+            }
+            OverlayPointerOutcome::CancelScrollCountdown => {
+                self.cancel_scroll_countdown();
+            }
+            OverlayPointerOutcome::SyncCaptureCursor(show) => {
+                self.capture_show_cursor = show;
+                self.sync_tray();
             }
         }
     }

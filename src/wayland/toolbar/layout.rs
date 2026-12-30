@@ -21,6 +21,7 @@ const PANEL_GAP: f32 = 8.0;
 
 struct LayoutSpec {
     deck_origin: Option<(f32, f32)>,
+    selection_size: Option<(u32, u32)>,
     delay_popover_origin: Option<(f32, f32)>,
     record_popover_origin: Option<(f32, f32)>,
     palette_rect: Option<(f32, f32, f32, f32)>,
@@ -426,6 +427,7 @@ impl ToolbarLayout {
         Self::build(
             LayoutSpec {
                 deck_origin: deck_rect.map(|(x, y, _, _)| (x, y)),
+                selection_size: (!selection.is_empty()).then_some((selection.w, selection.h)),
                 delay_popover_origin: deck_popovers.delay,
                 record_popover_origin: deck_popovers.record,
                 palette_rect,
@@ -559,6 +561,7 @@ impl ToolbarLayout {
         Self::build(
             LayoutSpec {
                 deck_origin: None,
+                selection_size: None,
                 delay_popover_origin: None,
                 record_popover_origin: None,
                 palette_rect: Some((px, py, pw, ph)),
@@ -701,6 +704,7 @@ impl ToolbarLayout {
         Self::build(
             LayoutSpec {
                 deck_origin: None,
+                selection_size: None,
                 delay_popover_origin: None,
                 record_popover_origin: None,
                 palette_rect: Some((pal_x, pal_y, pw, ph)),
@@ -751,6 +755,7 @@ impl ToolbarLayout {
             has_annotations: state.has_annotations,
             record_audio_supported: state.record.format.supports_audio(),
             delay_secs: state.delay.delay_secs,
+            selection_size: spec.selection_size,
             main_seps,
             attr_seps: attr.seps,
             sliders: attr.sliders,

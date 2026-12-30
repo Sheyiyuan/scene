@@ -422,7 +422,7 @@ fn clear_all_supports_undo_and_record_tool_filter_blocks_pixel_sampling_tools() 
 #[test]
 fn compact_hud_dimensions_dark_light_themes_and_snapshot_flash() {
     let (cw, ch) = RecordHudLayout::capsule_size();
-    assert!((cw - HUD_W).abs() < 0.01 && (cw - 332.0).abs() < 0.01);
+    assert!((cw - HUD_W).abs() < 0.01 && (cw - 358.0).abs() < 0.01);
     assert!((ch - HUD_H).abs() < 0.01 && (ch - 38.0).abs() < 0.01);
     assert!((cw - CAPTURE_DECK_W).abs() < 0.01);
     assert!((ch - CAPTURE_DECK_H).abs() < 0.01);
@@ -613,7 +613,7 @@ fn hud_geometry_matches_capture_deck_pixel_for_pixel_with_zero_transition_jump()
     // Exact 0px position & size match between Record Ready CaptureDeck and active RecordHud.
     assert!((cx - deck_rect.0).abs() < 0.01);
     assert!((cy - deck_rect.1).abs() < 0.01);
-    assert!((cw - 332.0).abs() < 0.01);
+    assert!((cw - 358.0).abs() < 0.01);
     assert!((ch - 38.0).abs() < 0.01);
 
     // Exact slot coordinates matching CaptureDeck Record Ready skeleton.
@@ -625,17 +625,17 @@ fn hud_geometry_matches_capture_deck_pixel_for_pixel_with_zero_transition_jump()
     let cancel = hud_layout.item_rect(RecordHudHit::Cancel).unwrap();
 
     assert_eq!((grip.0 - cx, grip.2), (6.0, 12.0));
-    assert_eq!((snap.0 - cx, snap.2, snap.3), (27.0, 26.0, 26.0));
-    assert_eq!((ann.0 - cx, ann.2, ann.3), (67.0, 26.0, 26.0));
-    assert_eq!((pause.0 - cx, pause.2, pause.3), (107.0, 26.0, 26.0));
-    assert!((hud_layout.seps[0] - (cx + 145.0)).abs() < 0.01);
+    assert_eq!((snap.0 - cx, snap.2, snap.3), (33.0, 26.0, 26.0));
+    assert_eq!((ann.0 - cx, ann.2, ann.3), (80.0, 26.0, 26.0));
+    assert_eq!((pause.0 - cx, pause.2, pause.3), (127.0, 26.0, 26.0));
+    assert!((hud_layout.seps[0] - (cx + 171.0)).abs() < 0.01);
     assert_eq!(
         (hud_layout.status_rect.0 - cx, hud_layout.status_rect.2),
-        (151.0, 74.0)
+        (177.0, 74.0)
     );
-    assert!((hud_layout.seps[1] - (cx + 230.0)).abs() < 0.01);
-    assert_eq!((stop.0 - cx, stop.2, stop.3), (236.0, 67.0, 26.0));
-    assert_eq!((cancel.0 - cx, cancel.2, cancel.3), (306.0, 20.0, 26.0));
+    assert!((hud_layout.seps[1] - (cx + 256.0)).abs() < 0.01);
+    assert_eq!((stop.0 - cx, stop.2, stop.3), (262.0, 67.0, 26.0));
+    assert_eq!((cancel.0 - cx, cancel.2, cancel.3), (332.0, 20.0, 26.0));
 
     // Verify Stop CTA matches CaptureDeck's RecordStart CTA slot pixel-for-pixel.
     let deck_start = deck_layout.item_rect(ToolbarHit::RecordStart).unwrap();

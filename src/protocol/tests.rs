@@ -61,6 +61,7 @@ fn rpc_server_and_client_end_to_end_roundtrip_and_invalid_json() {
                             recording_paused: false,
                             recording_elapsed_secs: 0,
                             capture_show_cursor: false,
+                            scrolling: false,
                         }),
                         DaemonRequest::Trigger(action) => {
                             RpcResult::ok(json!({ "triggered": action.id() }))

@@ -273,7 +273,8 @@ impl CanvasEditor {
             | ToolbarHit::RecordFps(_)
             | ToolbarHit::RecordSystemAudio
             | ToolbarHit::RecordMicAudio
-            | ToolbarHit::RecordStart => ToolbarHitOutcome::default(),
+            | ToolbarHit::RecordStart
+            | ToolbarHit::ScrollStart => ToolbarHitOutcome::default(),
         }
     }
 }

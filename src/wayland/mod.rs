@@ -5,6 +5,7 @@ pub mod editor;
 pub mod overlay;
 pub mod pin;
 pub mod record_hud;
+pub mod scroll_hud;
 pub mod toolbar;
 
 mod actions;
@@ -20,6 +21,7 @@ mod pointer;
 mod pointer_pin;
 mod recording;
 mod rpc;
+mod scroll_session;
 mod wayland_dispatch;
 
 #[cfg(test)]
@@ -86,13 +88,14 @@ use crate::{
     shortcuts,
     text::TextEngine,
     theme::{self, ThemeMode},
-    tray::{TrayHandle, TraySnapshot},
+    tray::{TrayEvent, TrayHandle, TraySnapshot},
 };
 
 use self::{
     overlay::CaptureOverlay,
     pin::{ContextMenu, PinToolbarSurface, PinWindow},
     record_hud::RecordHud,
+    scroll_session::ActiveScrollSession,
 };
 
 const CARET_TICK_INTERVAL: Duration = Duration::from_millis(150);
@@ -105,6 +108,7 @@ pub enum ScaleTarget {
     PinToolbar(u64),
     Menu(u64),
     RecordHud(u64),
+    ScrollHud(u64),
 }
 
 struct ActiveRecording {
@@ -180,7 +184,7 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     let _rpc_server = protocol::spawn_rpc_server(protocol::default_socket_path(), rpc_tx)?;
 
     // 2. KDE StatusNotifierItem system tray (best-effort, non-fatal if unavailable).
-    let (tray_tx, tray_rx) = calloop::channel::channel::<Action>();
+    let (tray_tx, tray_rx) = calloop::channel::channel::<TrayEvent>();
     let tray = match TrayHandle::spawn(tray_tx) {
         Ok(handle) => Some(handle),
         Err(err) => {
@@ -260,6 +264,8 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         next_delay_recapture_token: 1,
         active_record_countdown: None,
         next_record_countdown_token: 1,
+        active_scroll_countdown: None,
+        next_scroll_countdown_token: 1,
 
         pins: Vec::new(),
         next_pin_id: 1,
@@ -277,6 +283,8 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         active_recording: None,
         next_record_session_id: 1,
         record_done_tx,
+        scroll_session: None,
+        next_scroll_session_id: 1,
 
         exit: false,
     };
@@ -294,8 +302,11 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     loop_handle.insert_source(tray_rx, |evt, _, app| {
-        if let ChannelEvent::Msg(action) = evt {
-            app.dispatch_action(action, None);
+        if let ChannelEvent::Msg(tray_evt) = evt {
+            match tray_evt {
+                TrayEvent::Action(action) => app.dispatch_action(action, None),
+                TrayEvent::StartScrollCapture => app.trigger_scroll_capture(None),
+            }
         }
     })?;
 
@@ -389,6 +400,8 @@ pub struct DaemonState {
     next_delay_recapture_token: u64,
     active_record_countdown: Option<(u64, u64)>,
     next_record_countdown_token: u64,
+    active_scroll_countdown: Option<(u64, u64)>,
+    next_scroll_countdown_token: u64,
 
     pins: Vec<PinWindow>,
     next_pin_id: u64,
@@ -406,6 +419,8 @@ pub struct DaemonState {
     active_recording: Option<ActiveRecording>,
     next_record_session_id: u64,
     record_done_tx: calloop::channel::Sender<(u64, Result<RecordCompletion, RecordError>)>,
+    scroll_session: Option<ActiveScrollSession>,
+    next_scroll_session_id: u64,
 
     exit: bool,
 }
@@ -440,6 +455,9 @@ impl DaemonState {
         }
         if let Some(rec) = &mut self.active_recording {
             rec.hud.needs_redraw = true;
+        }
+        if let Some(sess) = &mut self.scroll_session {
+            sess.hud.needs_redraw = true;
         }
         self.redraw_dirty_surfaces();
         let _ = self.conn.flush();
@@ -476,6 +494,7 @@ impl DaemonState {
         self.close_context_menu();
         self.close_pin_toolbar();
         self.close_overlay();
+        self.cancel_scroll_session();
         if let Some(mut rec) = self.active_recording.take() {
             rec.hud.destroy();
             rec.recorder.cancel();
@@ -523,6 +542,7 @@ impl DaemonState {
                 recording_paused,
                 recording_elapsed_secs,
                 capture_show_cursor: self.capture_show_cursor,
+                scrolling: self.scroll_session.is_some(),
             });
         }
     }
@@ -547,6 +567,7 @@ impl DaemonState {
             recording_paused,
             recording_elapsed_secs,
             capture_show_cursor: self.capture_show_cursor,
+            scrolling: self.scroll_session.is_some(),
         }
     }
 
@@ -581,6 +602,7 @@ impl DaemonState {
         }
         self.pending_close_overlay_on_pin = None;
         self.active_record_countdown = None;
+        self.active_scroll_countdown = None;
         if let Some(mut ov) = self.overlay.take() {
             ov.destroy();
             let _ = self.conn.flush();
@@ -622,6 +644,11 @@ impl DaemonState {
     }
 
     fn compute_cursor_shape(&self, surface: &wl_surface::WlSurface, pos: (f64, f64)) -> Shape {
+        if let Some(sess) = &self.scroll_session
+            && sess.hud.wl_surface() == surface
+        {
+            return sess.hud.cursor_shape_at(pos);
+        }
         if let Some(rec) = &self.active_recording
             && rec.hud.wl_surface() == surface
         {

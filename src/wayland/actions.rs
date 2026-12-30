@@ -312,6 +312,16 @@ impl DaemonState {
                     self.refresh_cursor_at_last_pointer();
                     return;
                 }
+                if self.active_scroll_countdown.is_some()
+                    || self
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|ov| ov.scroll_countdown_remaining.is_some())
+                {
+                    self.cancel_scroll_countdown();
+                    self.refresh_cursor_at_last_pointer();
+                    return;
+                }
                 if let Some(ov) = &mut self.overlay
                     && ov.close_deck_popovers()
                 {
@@ -343,7 +353,10 @@ impl DaemonState {
                     return;
                 }
                 if let Some(ov) = &mut self.overlay
-                    && !matches!(ov.delivery, CaptureDelivery::Record(_))
+                    && !matches!(
+                        ov.delivery,
+                        CaptureDelivery::Record(_) | CaptureDelivery::Scroll
+                    )
                     && ov.close_record_mode()
                 {
                     ov.mark_all_dirty();
@@ -545,8 +558,12 @@ impl DaemonState {
             Action::AnnotateRedo => self.dispatch_annotate_redo(),
             Action::AnnotateDelete => self.dispatch_annotate_delete(),
 
-            // Reserved for M3 scrolling capture.
-            Action::ScrollFinish | Action::ScrollCancel => {}
+            Action::ScrollFinish => {
+                self.finish_scroll_session(CaptureDelivery::Copy, serial);
+            }
+            Action::ScrollCancel => {
+                self.cancel_scroll_session();
+            }
         }
     }
 

@@ -1,7 +1,7 @@
 //! Layout calculation, drag clamping, pass-through `wl_region`, hit testing, and tooltips for
 //! [`RecordHud`].
 //!
-//! Aligns pixel-for-pixel with `CaptureDeck`'s `332 × 38` (`r = 10`) single-row skeleton so
+//! Aligns pixel-for-pixel with `CaptureDeck`'s `358 × 38` (`r = 10`) single-row skeleton so
 //! transitioning from Record Ready (`[● 录制]`) to Recording Active (`[■ 00:42]`) produces `0px`
 //! horizontal or vertical layout jump.
 
@@ -18,7 +18,7 @@ use super::{RecordHud, RecordHudHit};
 pub const BORDER_THICKNESS: f32 = 2.0;
 
 /// Exact logical width of the single-row recording HUD capsule (identical to `CAPTURE_DECK_W`).
-pub const HUD_W: f32 = 332.0;
+pub const HUD_W: f32 = 358.0;
 /// Exact logical height of the single-row recording HUD capsule (identical to `CAPTURE_DECK_H`).
 pub const HUD_H: f32 = 38.0;
 
@@ -32,16 +32,16 @@ const CTRL_H: f32 = 26.0;
 const GRIP_X: f32 = 6.0;
 const GRIP_W: f32 = 12.0;
 const TOOL_SIZE: f32 = 26.0;
-const SNAPSHOT_X: f32 = 27.0;
-const ANNOTATE_X: f32 = 67.0;
-const PAUSE_X: f32 = 107.0;
-const DIV1_X: f32 = 145.0;
-const STATUS_X: f32 = 151.0;
+const SNAPSHOT_X: f32 = 33.0;
+const ANNOTATE_X: f32 = 80.0;
+const PAUSE_X: f32 = 127.0;
+const DIV1_X: f32 = 171.0;
+const STATUS_X: f32 = 177.0;
 const STATUS_W: f32 = 74.0;
-const DIV2_X: f32 = 230.0;
-const STOP_X: f32 = 236.0;
+const DIV2_X: f32 = 256.0;
+const STOP_X: f32 = 262.0;
 const STOP_W: f32 = 67.0;
-const CANCEL_X: f32 = 306.0;
+const CANCEL_X: f32 = 332.0;
 const CANCEL_W: f32 = 20.0;
 
 #[derive(Debug, Clone, Copy)]

@@ -9,6 +9,7 @@ mod anim;
 mod attributes;
 mod color_picker;
 mod deck;
+mod deck_clusters;
 mod deck_popovers;
 mod draw;
 mod font_picker;
@@ -156,6 +157,7 @@ pub enum ToolbarHit {
     RecordSystemAudio,
     RecordMicAudio,
     RecordStart,
+    ScrollStart,
 }
 
 /// Read-only snapshot of editor & overlay state driving `CaptureDeck` and `AnnotationPalette`.
@@ -184,13 +186,14 @@ pub struct ToolbarState {
     pub delay: DelayPopoverState,
     pub record: RecordPopoverState,
     pub record_countdown_remaining: Option<u8>,
+    pub scroll_countdown_remaining: Option<u8>,
 }
 
 impl ToolbarState {
     /// Whether cursor capture is enabled for the active `CaptureDeck` mode.
     pub fn active_cursor_enabled(&self) -> bool {
         match self.deck_mode {
-            DeckMode::Photo => self.capture_show_cursor,
+            DeckMode::Photo | DeckMode::Scroll => self.capture_show_cursor,
             DeckMode::Record => self.record.show_cursor,
         }
     }
@@ -483,6 +486,7 @@ pub struct ToolbarLayout {
     has_annotations: bool,
     record_audio_supported: bool,
     delay_secs: u8,
+    selection_size: Option<(u32, u32)>,
     main_seps: [f32; 2],
     attr_seps: Vec<f32>,
     sliders: Vec<SnapSlider>,

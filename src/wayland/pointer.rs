@@ -76,6 +76,17 @@ impl PointerHandler for DaemonState {
                     }
                 }
                 if self
+                    .scroll_session
+                    .as_ref()
+                    .is_some_and(|sess| sess.hud.is_dragging())
+                {
+                    if let Some(sess) = &mut self.scroll_session {
+                        let _ = sess.hud.on_left_release(event.position);
+                        sess.hud.apply_input_region(&self.compositor_state);
+                    }
+                    let _ = self.conn.flush();
+                }
+                if self
                     .active_recording
                     .as_ref()
                     .is_some_and(|rec| rec.hud.is_dragging())
@@ -96,6 +107,16 @@ impl PointerHandler for DaemonState {
                     }
                     let _ = self.conn.flush();
                 }
+            }
+
+            // 0a. Active scrolling capture HUD pointer handling.
+            if self
+                .scroll_session
+                .as_ref()
+                .is_some_and(|sess| sess.hud.wl_surface() == surface)
+            {
+                self.handle_scroll_hud_pointer(event, is_leave);
+                continue;
             }
 
             // 0. Active screen recording HUD pointer handling.

@@ -88,7 +88,7 @@ impl ToolbarLayout {
             {
                 continue;
             }
-            if self.deck_mode == DeckMode::Record
+            if self.deck_mode != DeckMode::Photo
                 && item.hit == ToolbarHit::Action(ToolbarAction::LiveToggle)
             {
                 continue;
@@ -242,6 +242,7 @@ pub fn tooltip_for_hit(
             "录屏".to_owned(),
             keymap.display_shortcut(Action::RecordRegion),
         )),
+        ToolbarHit::DeckMode(DeckMode::Scroll) => Some(("长截图".to_owned(), None)),
         ToolbarHit::DeckCursorToggle => Some(("含光标".to_owned(), None)),
         ToolbarHit::DeckTimerToggle => Some(("倒计时".to_owned(), None)),
         ToolbarHit::RecordSummaryFormat => Some(("录制格式".to_owned(), None)),
@@ -326,6 +327,7 @@ pub fn tooltip_for_hit(
         ToolbarHit::RecordSystemAudio => Some(("系统音频".to_owned(), None)),
         ToolbarHit::RecordMicAudio => Some(("麦克风".to_owned(), None)),
         ToolbarHit::RecordStart => Some(("开始录制".to_owned(), None)),
+        ToolbarHit::ScrollStart => Some(("开始长截图".to_owned(), None)),
         ToolbarHit::Slider(kind) => {
             let label = match kind {
                 SliderKind::StrokeWidth => "粗细",

@@ -696,6 +696,8 @@ pub(crate) fn delay_cta_label(mode: DeckMode, delay_secs: u8) -> String {
         (DeckMode::Photo, false) => "延时重抓".to_owned(),
         (DeckMode::Record, true) => format!("{delay_secs}s 后开始录制"),
         (DeckMode::Record, false) => "延时录制".to_owned(),
+        (DeckMode::Scroll, true) => format!("{delay_secs}s 后开始长截"),
+        (DeckMode::Scroll, false) => "延时滚动".to_owned(),
     }
 }
 
@@ -712,7 +714,7 @@ fn draw_delay_cta(
     let secs = state.delay.delay_secs;
     let label = delay_cta_label(state.deck_mode, secs);
     let (fill, border, fg) = match (state.deck_mode, secs > 0) {
-        (DeckMode::Photo, true) => (
+        (DeckMode::Photo | DeckMode::Scroll, true) => (
             if is_hovered {
                 pal.accent_hover
             } else {
@@ -721,7 +723,7 @@ fn draw_delay_cta(
             None,
             rgba_tuple(pal.on_accent),
         ),
-        (DeckMode::Photo, false) | (DeckMode::Record, false) => (
+        (_, false) => (
             pal.surface_inner,
             Some(pal.border_subtle),
             rgba_tuple(pal.text_muted),

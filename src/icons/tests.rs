@@ -6,7 +6,7 @@ use super::*;
 
 #[test]
 fn all_embedded_lucide_icons_parse_with_valid_24x24_bounds() {
-    assert_eq!(IconKind::ALL.len(), 47);
+    assert_eq!(IconKind::ALL.len(), 48);
     assert!(IconKind::ALL.contains(&IconKind::FolderDown));
     assert!(IconKind::ALL.contains(&IconKind::Trash));
     assert!(IconKind::ALL.contains(&IconKind::GripVertical));
@@ -19,6 +19,7 @@ fn all_embedded_lucide_icons_parse_with_valid_24x24_bounds() {
     assert!(IconKind::ALL.contains(&IconKind::MicOff));
     assert!(IconKind::ALL.contains(&IconKind::CursorToggle));
     assert!(IconKind::ALL.contains(&IconKind::Camera));
+    assert!(IconKind::ALL.contains(&IconKind::Scroll));
     for &kind in IconKind::ALL {
         let path = parse_svg_paths(svg_source(kind))
             .unwrap_or_else(|e| panic!("failed to parse icon {kind:?}: {e}"));

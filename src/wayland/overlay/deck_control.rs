@@ -279,6 +279,13 @@ impl CaptureOverlay {
                     Some(OverlayPointerOutcome::None)
                 }
                 DeckMode::Photo => Some(OverlayPointerOutcome::TogglePhotoCursor),
+                DeckMode::Scroll => {
+                    self.capture_show_cursor = !self.capture_show_cursor;
+                    self.mark_dirty(monitor_idx);
+                    Some(OverlayPointerOutcome::SyncCaptureCursor(
+                        self.capture_show_cursor,
+                    ))
+                }
             },
             ToolbarHit::DeckTimerToggle => {
                 let out = self.toggle_delay_popover();
@@ -328,6 +335,12 @@ impl CaptureOverlay {
                         self.mark_dirty(monitor_idx);
                         Some(OverlayPointerOutcome::StartRecordCountdown(secs))
                     }
+                    DeckMode::Scroll => {
+                        self.scroll_countdown_remaining = Some(secs);
+                        self.update_hover_state(monitor_idx, pos);
+                        self.mark_dirty(monitor_idx);
+                        Some(OverlayPointerOutcome::StartScrollCountdown(secs))
+                    }
                 }
             }
             ToolbarHit::RecordFormat(fmt) => {
@@ -373,6 +386,24 @@ impl CaptureOverlay {
                     Some(OverlayPointerOutcome::StartRecording(
                         self.current_record_options(),
                     ))
+                }
+            }
+            ToolbarHit::ScrollStart => {
+                self.close_deck_popovers();
+                let _ = self.editor.close_font_picker();
+                let _ = self.editor.commit_text_session();
+                if self.scroll_countdown_remaining.is_some() {
+                    self.scroll_countdown_remaining = None;
+                    self.mark_dirty(monitor_idx);
+                    return Some(OverlayPointerOutcome::CancelScrollCountdown);
+                }
+                let delay = self.delay_popover.delay_secs;
+                if delay > 0 {
+                    self.scroll_countdown_remaining = Some(delay);
+                    self.mark_dirty(monitor_idx);
+                    Some(OverlayPointerOutcome::StartScrollCountdown(delay))
+                } else {
+                    Some(OverlayPointerOutcome::StartScroll)
                 }
             }
             _ => None,

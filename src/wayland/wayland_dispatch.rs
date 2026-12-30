@@ -301,6 +301,18 @@ impl Dispatch<WpFractionalScaleV1, ScaleTarget> for DaemonState {
                     rec.hud.needs_redraw = true;
                 }
             }
+            ScaleTarget::ScrollHud(session_id) => {
+                if let Some(sess) = &mut state.scroll_session
+                    && sess.session_id == session_id
+                    && sess
+                        .hud
+                        .fractional_scale
+                        .is_none_or(|old| (old - new_scale).abs() > 1e-4)
+                {
+                    sess.hud.fractional_scale = Some(new_scale);
+                    sess.hud.needs_redraw = true;
+                }
+            }
         }
     }
 }

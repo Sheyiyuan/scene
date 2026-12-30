@@ -402,7 +402,7 @@ pub(super) fn draw_record_summary_pill(
     if let Some(path) = theme::rounded_rect_path(sx, sy, sw, sh, CONTROL_RADIUS) {
         pixmap.stroke_path(&path, &aa_paint(border), &hairline_stroke(scale), xf, None);
     }
-    if let Some(inner_div) = Rect::from_xywh(dx + 191.0 - px * 0.5, sy + 5.0, px, sh - 10.0) {
+    if let Some(inner_div) = Rect::from_xywh(sx + 40.0 - px * 0.5, sy + 5.0, px, sh - 10.0) {
         pixmap.fill_rect(inner_div, &aa_paint(pal.sep), xf, None);
     }
 
@@ -433,7 +433,7 @@ pub(super) fn draw_record_summary_pill(
     text.draw_label_centered(
         pixmap,
         &fps_label,
-        dx + 192.0,
+        sx + 41.0,
         sy,
         22.0,
         sh,
@@ -445,7 +445,7 @@ pub(super) fn draw_record_summary_pill(
     theme::draw_icon(
         pixmap,
         IconKind::ChevronDown,
-        dx + 217.5,
+        sx + 66.5,
         sy + sh * 0.5,
         9.5,
         rgba_tuple(pal.text_secondary),
@@ -512,12 +512,15 @@ impl ToolbarLayout {
         text: &mut TextEngine,
         scale: f32,
     ) {
-        let mode_t = if state.deck_mode == DeckMode::Record {
-            1.0
-        } else {
-            0.0
-        };
-        self.draw_deck_layer_animated(pixmap, state, hovered, mode_t, text, scale);
+        self.draw_deck_layer_animated(
+            pixmap,
+            state,
+            hovered,
+            state.deck_mode.index(),
+            state.deck_mode,
+            text,
+            scale,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -527,6 +530,7 @@ impl ToolbarLayout {
         state: &ToolbarState,
         hovered: Option<ToolbarHit>,
         mode_t: f32,
+        prev_mode: DeckMode,
         text: &mut TextEngine,
         scale: f32,
     ) {
@@ -537,7 +541,9 @@ impl ToolbarLayout {
                 state,
                 hovered,
                 &self.items,
+                self.selection_size,
                 mode_t,
+                prev_mode,
                 text,
                 scale,
             );

@@ -23,6 +23,14 @@ pub struct TraySnapshot {
     pub recording_paused: bool,
     pub recording_elapsed_secs: u64,
     pub capture_show_cursor: bool,
+    pub scrolling: bool,
+}
+
+/// Semantic event emitted from the system tray menu to the Wayland daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayEvent {
+    Action(Action),
+    StartScrollCapture,
 }
 
 /// Format elapsed recording seconds as `MM:SS`.
@@ -36,14 +44,18 @@ enum TrayCommand {
 }
 
 struct SceneTray {
-    tx: calloop::channel::Sender<Action>,
+    tx: calloop::channel::Sender<TrayEvent>,
     snapshot: TraySnapshot,
     icons: Vec<Icon>,
 }
 
 impl SceneTray {
     fn emit(&self, action: Action) {
-        let _ = self.tx.send(action);
+        let _ = self.tx.send(TrayEvent::Action(action));
+    }
+
+    fn emit_scroll_start(&self) {
+        let _ = self.tx.send(TrayEvent::StartScrollCapture);
     }
 }
 
@@ -61,6 +73,14 @@ impl Tray for SceneTray {
     }
 
     fn tool_tip(&self) -> ToolTip {
+        if self.snapshot.scrolling {
+            return ToolTip {
+                icon_name: String::new(),
+                icon_pixmap: self.icons.clone(),
+                title: "Scene — 滚动长截图中".into(),
+                description: "正在滚动长截图 · 右键托盘完成或取消".to_owned(),
+            };
+        }
         if self.snapshot.recording {
             let mm_ss = format_elapsed_mm_ss(self.snapshot.recording_elapsed_secs);
             let title = if self.snapshot.recording_paused {
@@ -122,6 +142,26 @@ impl Tray for SceneTray {
 
         let mut items: Vec<MenuItem<Self>> = Vec::new();
 
+        if self.snapshot.scrolling {
+            items.push(
+                StandardItem {
+                    label: "完成长截图".into(),
+                    activate: Box::new(|tray: &mut Self| tray.emit(Action::ScrollFinish)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(
+                StandardItem {
+                    label: "取消长截图".into(),
+                    activate: Box::new(|tray: &mut Self| tray.emit(Action::ScrollCancel)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            items.push(MenuItem::Separator);
+        }
+
         if self.snapshot.recording {
             let mm_ss = format_elapsed_mm_ss(self.snapshot.recording_elapsed_secs);
             items.push(
@@ -170,8 +210,15 @@ impl Tray for SceneTray {
             .into(),
             StandardItem {
                 label: "区域录屏".into(),
-                enabled: !self.snapshot.recording,
+                enabled: !self.snapshot.recording && !self.snapshot.scrolling,
                 activate: Box::new(|tray: &mut Self| tray.emit(Action::RecordRegion)),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "滚动长截图".into(),
+                enabled: !self.snapshot.recording && !self.snapshot.scrolling,
+                activate: Box::new(|tray: &mut Self| tray.emit_scroll_start()),
                 ..Default::default()
             }
             .into(),
@@ -255,7 +302,7 @@ pub struct TrayHandle {
 
 impl TrayHandle {
     /// Spawn the SNI tray service on a dedicated lightweight tokio thread.
-    pub fn spawn(tx: calloop::channel::Sender<Action>) -> Result<Self, ksni::Error> {
+    pub fn spawn(tx: calloop::channel::Sender<TrayEvent>) -> Result<Self, ksni::Error> {
         let (cmd_tx, mut cmd_rx) = tokio_mpsc::unbounded_channel::<TrayCommand>();
         let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<(), ksni::Error>>(1);
 
@@ -717,7 +764,7 @@ mod tests {
         assert_eq!(format_elapsed_mm_ss(65), "01:05");
         assert_eq!(format_elapsed_mm_ss(3661), "61:01");
 
-        let (tx, _rx) = calloop::channel::channel::<Action>();
+        let (tx, _rx) = calloop::channel::channel::<TrayEvent>();
         let mut tray = SceneTray {
             tx,
             snapshot: TraySnapshot {
@@ -727,7 +774,7 @@ mod tests {
             icons: render_tray_icons(),
         };
 
-        // Idle state: tooltip is "Scene", menu includes "区域录屏" and checked "截图包含鼠标光标".
+        // Idle state: tooltip is "Scene", menu includes "区域录屏", "滚动长截图", and checked cursor.
         assert_eq!(tray.tool_tip().title, "Scene");
         let idle_menu = tray.menu();
         assert!(idle_menu.iter().any(|item| matches!(
@@ -736,8 +783,26 @@ mod tests {
         )));
         assert!(idle_menu.iter().any(|item| matches!(
             item,
+            MenuItem::Standard(StandardItem { label, enabled: true, .. }) if label == "滚动长截图"
+        )));
+        assert!(idle_menu.iter().any(|item| matches!(
+            item,
             MenuItem::Checkmark(CheckmarkItem { label, checked: true, .. }) if label == "截图包含鼠标光标"
         )));
+
+        // Active scrolling state: top items show finish & cancel.
+        tray.snapshot.scrolling = true;
+        assert_eq!(tray.tool_tip().title, "Scene — 滚动长截图中");
+        let scroll_menu = tray.menu();
+        assert!(matches!(
+            &scroll_menu[0],
+            MenuItem::Standard(StandardItem { label, .. }) if label == "完成长截图"
+        ));
+        assert!(matches!(
+            &scroll_menu[1],
+            MenuItem::Standard(StandardItem { label, .. }) if label == "取消长截图"
+        ));
+        tray.snapshot.scrolling = false;
 
         // Active recording state: top items show stop/pause/cancel & tooltip shows elapsed time.
         tray.snapshot.recording = true;

@@ -144,7 +144,8 @@ impl DaemonState {
             return Err("recording region is empty".to_owned());
         }
 
-        // Dismiss overlay / menus cleanly BEFORE starting PipeWire frame recording.
+        // Dismiss overlay / scroll / menus cleanly BEFORE starting PipeWire frame recording.
+        self.cancel_scroll_session();
         self.close_context_menu();
         if let Some(ann_id) = self.annotating_pin_id() {
             self.exit_pin_annotate(ann_id);

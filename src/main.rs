@@ -39,6 +39,8 @@ enum Commands {
     Daemon,
     /// Capture screen region, active window, or full display
     Capture(CaptureArgs),
+    /// Start interactive vertical scroll capture (`scene capture --scroll` alias)
+    Scroll,
     /// Record screen region or full display to MP4, GIF, WebP, or WebM
     Record(RecordArgs),
     /// Annotate an existing PNG file, stdin PNG (`-`), or history entry in a standalone window
@@ -114,6 +116,10 @@ struct CaptureArgs {
     /// Save captured result directly to a PNG file
     #[arg(long, value_name = "PATH", group = "delivery")]
     save: Option<PathBuf>,
+
+    /// Open capture overlay directly in vertical scroll capture mode
+    #[arg(long, group = "delivery")]
+    scroll: bool,
 
     /// Include system mouse cursor in screenshot
     #[arg(long, conflicts_with = "no_cursor")]
@@ -334,6 +340,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 CaptureDelivery::Copy
             } else if args.pin {
                 CaptureDelivery::Pin
+            } else if args.scroll {
+                CaptureDelivery::Scroll
             } else if let Some(path) = args.save {
                 CaptureDelivery::Save(resolve_cli_path(&path)?)
             } else {
@@ -361,6 +369,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             } else if let Some(pin_id) = val.get("pin_id").and_then(Value::as_u64) {
                 println!("Pinned screenshot #{pin_id}");
             }
+        }
+        Commands::Scroll => {
+            let req = DaemonRequest::Capture(CaptureCommand {
+                delivery: CaptureDelivery::Scroll,
+                ..CaptureCommand::default()
+            });
+            let _ = send_with_autostart(&default_socket_path(), &req)?;
         }
         Commands::Record(args) => {
             let sock = default_socket_path();
@@ -669,7 +684,7 @@ fn print_status(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 let status: DaemonStatus = serde_json::from_value(val)?;
                 println!(
-                    "running: true (pid {})\npins: {} (ghost: {}, hidden: {})\nhistory: {}\noverlay_active: {}\nrecording: {} (paused: {}, elapsed: {}s)\ncapture_show_cursor: {}",
+                    "running: true (pid {})\npins: {} (ghost: {}, hidden: {})\nhistory: {}\noverlay_active: {}\nrecording: {} (paused: {}, elapsed: {}s)\nscrolling: {}\ncapture_show_cursor: {}",
                     status.pid,
                     status.pin_count,
                     status.ghost_count,
@@ -679,6 +694,7 @@ fn print_status(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
                     status.recording,
                     status.recording_paused,
                     status.recording_elapsed_secs,
+                    status.scrolling,
                     status.capture_show_cursor,
                 );
             }
@@ -697,6 +713,7 @@ fn print_status(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
                 recording_paused: false,
                 recording_elapsed_secs: 0,
                 capture_show_cursor: false,
+                scrolling: false,
             };
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&offline)?);
@@ -710,23 +727,7 @@ fn print_status(as_json: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn send_with_autostart(sock: &Path, req: &DaemonRequest) -> Result<Value, RpcError> {
-    match RpcClient::send_request(sock, req) {
-        Ok(val) => Ok(val),
-        Err(RpcError::DaemonNotRunning(_)) => {
-            spawn_daemon_background()?;
-            let deadline = Instant::now() + AUTOSTART_TIMEOUT;
-            loop {
-                match RpcClient::send_request(sock, &DaemonRequest::Status) {
-                    Ok(_) => return RpcClient::send_request(sock, req),
-                    Err(RpcError::DaemonNotRunning(_)) if Instant::now() < deadline => {
-                        thread::sleep(AUTOSTART_POLL);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        }
-        Err(err) => Err(err),
-    }
+    send_with_autostart_opt(sock, req, None)
 }
 
 fn send_with_autostart_timeout(
@@ -734,14 +735,26 @@ fn send_with_autostart_timeout(
     req: &DaemonRequest,
     timeout: Duration,
 ) -> Result<Value, RpcError> {
-    match RpcClient::send_request_with_timeout(sock, req, timeout) {
+    send_with_autostart_opt(sock, req, Some(timeout))
+}
+
+fn send_with_autostart_opt(
+    sock: &Path,
+    req: &DaemonRequest,
+    timeout: Option<Duration>,
+) -> Result<Value, RpcError> {
+    let send = || match timeout {
+        Some(t) => RpcClient::send_request_with_timeout(sock, req, t),
+        None => RpcClient::send_request(sock, req),
+    };
+    match send() {
         Ok(val) => Ok(val),
         Err(RpcError::DaemonNotRunning(_)) => {
             spawn_daemon_background()?;
             let deadline = Instant::now() + AUTOSTART_TIMEOUT;
             loop {
                 match RpcClient::send_request(sock, &DaemonRequest::Status) {
-                    Ok(_) => return RpcClient::send_request_with_timeout(sock, req, timeout),
+                    Ok(_) => return send(),
                     Err(RpcError::DaemonNotRunning(_)) if Instant::now() < deadline => {
                         thread::sleep(AUTOSTART_POLL);
                     }
@@ -893,5 +906,15 @@ mod tests {
         assert!(Cli::try_parse_from(["scene", "capture", "--cursor", "--no-cursor"]).is_err());
         assert!(Cli::try_parse_from(["scene", "record", "--cursor", "--no-cursor"]).is_err());
         assert!(Cli::try_parse_from(["scene", "record", "--region", "--screen"]).is_err());
+
+        // Scroll capture entrypoints (`scene capture --scroll` & `scene scroll`).
+        let cap_scroll = Cli::try_parse_from(["scene", "capture", "--scroll"]).unwrap();
+        assert!(matches!(
+            cap_scroll.command,
+            Commands::Capture(CaptureArgs { scroll: true, .. })
+        ));
+        assert!(Cli::try_parse_from(["scene", "capture", "--scroll", "--copy"]).is_err());
+        let scroll_alias = Cli::try_parse_from(["scene", "scroll"]).unwrap();
+        assert!(matches!(scroll_alias.command, Commands::Scroll));
     }
 }

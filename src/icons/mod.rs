@@ -73,6 +73,7 @@ pub const fn svg_source(kind: IconKind) -> &'static str {
         IconKind::MicOff => include_str!("../../assets/icons/mic-off.svg"),
         IconKind::CursorToggle => include_str!("../../assets/icons/mouse-pointer.svg"),
         IconKind::Camera => include_str!("../../assets/icons/camera.svg"),
+        IconKind::Scroll => include_str!("../../assets/icons/unfold-vertical.svg"),
     }
 }
 
@@ -134,6 +135,7 @@ pub fn cached_icon_path(kind: IconKind) -> &'static Path {
         IconKind::MicOff => icon_cache!(svg_source(IconKind::MicOff)),
         IconKind::CursorToggle => icon_cache!(svg_source(IconKind::CursorToggle)),
         IconKind::Camera => icon_cache!(svg_source(IconKind::Camera)),
+        IconKind::Scroll => icon_cache!(svg_source(IconKind::Scroll)),
     }
 }
 

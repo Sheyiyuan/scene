@@ -89,6 +89,14 @@ impl DaemonState {
             }
         }
 
+        if let Some(sess) = &mut self.scroll_session
+            && sess.hud.configured
+            && sess.hud.needs_redraw
+            && !sess.hud.frame_pending
+        {
+            sess.hud.draw(&mut self.text_engine, &self.qh);
+        }
+
         if drew_active_text {
             self.sync_ime_state(None, true);
         }
@@ -141,6 +149,13 @@ impl CompositorHandler for DaemonState {
         {
             rec.hud.integer_scale = scale;
             rec.hud.needs_redraw = true;
+            return;
+        }
+        if let Some(sess) = &mut self.scroll_session
+            && sess.hud.wl_surface() == surface
+        {
+            sess.hud.integer_scale = scale;
+            sess.hud.needs_redraw = true;
         }
     }
 
@@ -214,6 +229,15 @@ impl CompositorHandler for DaemonState {
             let anim_dirty = rec.hud.has_active_animations(Instant::now());
             if rec.hud.configured && (rec.hud.needs_redraw || anim_dirty) {
                 rec.hud.draw(&self.keymap, &mut self.text_engine, &self.qh);
+            }
+            return;
+        }
+        if let Some(sess) = &mut self.scroll_session
+            && sess.hud.wl_surface() == surface
+        {
+            sess.hud.frame_pending = false;
+            if sess.hud.configured && sess.hud.needs_redraw {
+                sess.hud.draw(&mut self.text_engine, &self.qh);
             }
         }
     }
@@ -292,6 +316,15 @@ impl LayerShellHandler for DaemonState {
     fn closed(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, layer: &LayerSurface) {
         let surface = layer.wl_surface();
         if self
+            .scroll_session
+            .as_ref()
+            .is_some_and(|sess| sess.hud.wl_surface() == surface)
+        {
+            eprintln!("scene: compositor closed scroll HUD surface");
+            self.cancel_scroll_session();
+            return;
+        }
+        if self
             .active_recording
             .as_ref()
             .is_some_and(|rec| rec.hud.wl_surface() == surface)
@@ -348,6 +381,26 @@ impl LayerShellHandler for DaemonState {
         _serial: u32,
     ) {
         let surface = layer.wl_surface();
+
+        // 0a. Scroll HUD configure.
+        if let Some(sess) = &mut self.scroll_session
+            && sess.hud.wl_surface() == surface
+        {
+            let first_configure = !sess.hud.configured;
+            if configure.new_size.0 > 0 && configure.new_size.1 > 0 {
+                sess.hud.logical_w = configure.new_size.0;
+                sess.hud.logical_h = configure.new_size.1;
+            }
+            sess.hud.configured = true;
+            sess.hud.needs_redraw = true;
+            if first_configure {
+                sess.hud.apply_input_region(&self.compositor_state);
+            }
+            if !sess.hud.frame_pending {
+                sess.hud.draw(&mut self.text_engine, &self.qh);
+            }
+            return;
+        }
 
         // 0. Recording HUD configure.
         if let Some(rec) = &mut self.active_recording

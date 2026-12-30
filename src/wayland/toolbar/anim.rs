@@ -85,8 +85,10 @@ pub struct ToolbarAnimState {
     pub record_popover_anim: SlideFadeAnim,
     pub color_picker_anim: SlideFadeAnim,
     pub font_picker_anim: SlideFadeAnim,
-    /// Sliding `[Camera | Video]` pill & right-cluster crossfade progress (`0.0 = Photo`, `1.0 = Record`).
+    /// Sliding `[Camera | Video | Scroll]` pill & right-cluster crossfade (`0.0 = Photo`, `1.0 = Record`, `2.0 = Scroll`).
     pub deck_mode_anim: ScalarAnim,
+    deck_from_mode: DeckMode,
+    deck_target_mode: DeckMode,
     /// Unified `AnnotationPalette` attributes row expand/collapse progress (`0.0 = 38px`, `1.0 = 73px`).
     pub palette_attr_anim: ScalarAnim,
     /// Sliding Delay preset pill index (`0.0..=5.0`) and visibility (`0.0` for custom values, `1.0` for preset).
@@ -119,6 +121,8 @@ impl ToolbarAnimState {
             color_picker_anim: SlideFadeAnim::new(false, now),
             font_picker_anim: SlideFadeAnim::new(false, now),
             deck_mode_anim: ScalarAnim::new(0.0, now),
+            deck_from_mode: DeckMode::Photo,
+            deck_target_mode: DeckMode::Photo,
             palette_attr_anim: ScalarAnim::new(0.0, now),
             delay_preset_pos: ScalarAnim::new(0.0, now),
             delay_preset_alpha: ScalarAnim::new(1.0, now),
@@ -146,6 +150,8 @@ impl ToolbarAnimState {
         self.color_picker_anim.snap(false);
         self.font_picker_anim.snap(false);
         self.deck_mode_anim.snap(0.0);
+        self.deck_from_mode = DeckMode::Photo;
+        self.deck_target_mode = DeckMode::Photo;
         self.palette_attr_anim.snap(0.0);
         self.delay_preset_pos.snap(0.0);
         self.delay_preset_alpha.snap(1.0);
@@ -193,17 +199,19 @@ impl ToolbarAnimState {
         self.color_picker_anim.set_open(color_open, now);
         self.font_picker_anim.set_open(font_open, now);
 
-        // CaptureDeck Photo <-> Record mode pill & right-cluster crossfade.
-        let deck_target = if state.deck_mode == DeckMode::Record {
-            1.0
-        } else {
-            0.0
-        };
+        // CaptureDeck Photo <-> Record <-> Scroll mode pill & right-cluster crossfade.
+        let deck_target = state.deck_mode.index();
         if !self.deck_mode_seeded {
             self.deck_mode_anim.snap(deck_target);
+            self.deck_from_mode = state.deck_mode;
+            self.deck_target_mode = state.deck_mode;
             self.deck_mode_seeded = true;
-        } else {
+        } else if state.deck_mode != self.deck_target_mode {
+            self.deck_from_mode = self.deck_target_mode;
+            self.deck_target_mode = state.deck_mode;
             self.deck_mode_anim.set_target(deck_target, now);
+        } else if !self.deck_mode_anim.is_animating(now) {
+            self.deck_from_mode = self.deck_target_mode;
         }
 
         // Unified AnnotationPalette attributes row expand/collapse (`38px <-> 73px`).
@@ -338,7 +346,12 @@ impl ToolbarAnimState {
         let anim_pal_h = self.palette_animated_height(now);
 
         // 1. CaptureDeck stays anchored with smooth internal mode pill glide + crossfade.
-        layout.draw_deck_layer_animated(pixmap, state, hovered, mode_t, text, scale);
+        let prev_mode = if self.deck_mode_anim.is_animating(now) {
+            self.deck_from_mode
+        } else {
+            state.deck_mode
+        };
+        layout.draw_deck_layer_animated(pixmap, state, hovered, mode_t, prev_mode, text, scale);
 
         let sel_mid_y = selection.y as f32 + selection.h as f32 * 0.5;
         let deck_y = layout.deck_rect.map_or(sel_mid_y, |r| r.1);

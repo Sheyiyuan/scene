@@ -502,6 +502,18 @@ impl CaptureOverlay {
                     }
                     return OverlayPointerOutcome::StartRecording(self.current_record_options());
                 }
+                if self.is_scroll_mode() || matches!(self.delivery, CaptureDelivery::Scroll) {
+                    if self.scroll_countdown_remaining.is_some() {
+                        return OverlayPointerOutcome::None;
+                    }
+                    let delay = self.delay_popover.delay_secs;
+                    if delay > 0 {
+                        self.scroll_countdown_remaining = Some(delay);
+                        self.mark_dirty(monitor_idx);
+                        return OverlayPointerOutcome::StartScrollCountdown(delay);
+                    }
+                    return OverlayPointerOutcome::StartScroll;
+                }
                 return OverlayPointerOutcome::TriggerAction(Action::OverlayCopy);
             }
             self.last_click = Some((now, monitor_idx, pos.0, pos.1));
@@ -622,8 +634,15 @@ impl CaptureOverlay {
                         rect,
                     };
                     self.cached_crop = None;
-                    if matches!(self.delivery, CaptureDelivery::Record(_)) {
-                        self.deck_mode = DeckMode::Record;
+                    if matches!(
+                        self.delivery,
+                        CaptureDelivery::Record(_) | CaptureDelivery::Scroll
+                    ) {
+                        self.deck_mode = if matches!(self.delivery, CaptureDelivery::Scroll) {
+                            DeckMode::Scroll
+                        } else {
+                            DeckMode::Record
+                        };
                         self.annotate_open = false;
                         self.record_popover.open = false;
                         self.close_delay_popover();
@@ -674,11 +693,19 @@ impl CaptureOverlay {
             self.mark_all_dirty();
             return OverlayPointerOutcome::CancelRecordCountdown;
         }
+        if self.scroll_countdown_remaining.take().is_some() {
+            self.mark_all_dirty();
+            return OverlayPointerOutcome::CancelScrollCountdown;
+        }
         if self.close_deck_popovers() {
             self.mark_all_dirty();
             return OverlayPointerOutcome::None;
         }
-        if !matches!(self.delivery, CaptureDelivery::Record(_)) && self.close_record_mode() {
+        if !matches!(
+            self.delivery,
+            CaptureDelivery::Record(_) | CaptureDelivery::Scroll
+        ) && self.close_record_mode()
+        {
             self.mark_all_dirty();
             return OverlayPointerOutcome::None;
         }
@@ -730,7 +757,10 @@ impl CaptureOverlay {
                 };
                 self.hovered_toolbar = None;
                 self.close_deck_popovers();
-                if !matches!(self.delivery, CaptureDelivery::Record(_)) {
+                if !matches!(
+                    self.delivery,
+                    CaptureDelivery::Record(_) | CaptureDelivery::Scroll
+                ) {
                     self.deck_mode = DeckMode::Photo;
                     self.annotate_open = self.photo_annotate_pref;
                 } else {

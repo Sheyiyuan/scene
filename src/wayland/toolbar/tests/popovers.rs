@@ -196,6 +196,7 @@ fn live_mode_hides_palette_dims_annotate_and_keeps_capture_deck_interactive() {
         ToolbarHit::DeckDragHandle,
         ToolbarHit::DeckMode(DeckMode::Photo),
         ToolbarHit::DeckMode(DeckMode::Record),
+        ToolbarHit::DeckMode(DeckMode::Scroll),
         ToolbarHit::DeckCursorToggle,
         ToolbarHit::Action(ToolbarAction::LiveToggle),
         ToolbarHit::Action(ToolbarAction::Pin),
@@ -256,11 +257,11 @@ fn live_mode_hides_palette_dims_annotate_and_keeps_capture_deck_interactive() {
 }
 
 #[test]
-fn capture_deck_single_row_332x38_alignment_wheel_logic_and_themes() {
+fn capture_deck_single_row_358x38_alignment_wheel_logic_and_themes() {
     let sel = RectI::new(300, 180, 640, 360);
 
     // 1. Photo mode (default-open slim AnnotationPalette when active_tool == None):
-    //    CaptureDeck is exact 332 x 38 below selection, slim 38px palette above selection.
+    //    CaptureDeck is exact 358 x 38 below selection, slim 38px palette above selection.
     let mut photo_state = sample_state(None, false);
     photo_state.annotate_open = true;
     photo_state.deck_mode = DeckMode::Photo;
@@ -268,7 +269,7 @@ fn capture_deck_single_row_332x38_alignment_wheel_logic_and_themes() {
     let photo_layout =
         ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &photo_state);
     let photo_deck = photo_layout.deck_rect.expect("Photo CaptureDeck rect");
-    assert!((photo_deck.2 - 332.0).abs() < 0.01);
+    assert!((photo_deck.2 - 358.0).abs() < 0.01);
     assert!((photo_deck.3 - 38.0).abs() < 0.01);
     assert!((photo_deck.2 - CAPTURE_DECK_W).abs() < 0.01);
     assert!((photo_deck.3 - CAPTURE_DECK_H).abs() < 0.01);
@@ -279,7 +280,7 @@ fn capture_deck_single_row_332x38_alignment_wheel_logic_and_themes() {
     assert!(photo_deck.1 >= sel.bottom() as f32);
     assert!(slim_pal.1 + slim_pal.3 <= sel.y as f32);
 
-    // 2. Record Ready mode: IDENTICAL 332 x 38 rect at IDENTICAL (x, y) (zero shift!).
+    // 2. Record Ready & Scroll Ready modes: IDENTICAL 358 x 38 rect at IDENTICAL (x, y) (zero shift!).
     let mut rec_state = sample_state(Some(AnnotationTool::Text), true);
     rec_state.font_picker_open = true;
     rec_state.deck_mode = DeckMode::Record;
@@ -296,20 +297,52 @@ fn capture_deck_single_row_332x38_alignment_wheel_logic_and_themes() {
     assert!(rec_layout.palette_rect.is_none());
     assert!(rec_layout.record_popover_rect.is_none());
 
-    // Exact x/y/w/h alignment of shared left cluster & right-edge Close button across both modes!
+    let mut scroll_state = sample_state(Some(AnnotationTool::Text), true);
+    scroll_state.font_picker_open = true;
+    scroll_state.deck_mode = DeckMode::Scroll;
+    assert!(!scroll_state.show_palette(ToolbarMode::Overlay));
+    assert!(!scroll_state.show_color_picker());
+    assert!(!scroll_state.show_font_picker());
+
+    let scroll_layout =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &scroll_state);
+    let scroll_deck = scroll_layout.deck_rect.expect("Scroll CaptureDeck rect");
+    assert_eq!(scroll_deck, photo_deck);
+    assert!(scroll_layout.palette_rect.is_none());
+    let scroll_start_r = scroll_layout.item_rect(ToolbarHit::ScrollStart).unwrap();
+    let rec_start_r = rec_layout.item_rect(ToolbarHit::RecordStart).unwrap();
+    assert_eq!(
+        scroll_start_r, rec_start_r,
+        "ScrollStart CTA must align pixel-for-pixel with RecordStart CTA"
+    );
+    assert_eq!(
+        scroll_layout.hit_test(
+            (scroll_start_r.0 + scroll_start_r.2 * 0.5) as f64,
+            (scroll_start_r.1 + scroll_start_r.3 * 0.5) as f64,
+        ),
+        Some(ToolbarHit::ScrollStart)
+    );
+
+    // Exact x/y/w/h alignment of shared left cluster & right-edge Close button across all 3 modes!
     for shared_hit in [
         ToolbarHit::DeckDragHandle,
         ToolbarHit::DeckMode(DeckMode::Photo),
         ToolbarHit::DeckMode(DeckMode::Record),
+        ToolbarHit::DeckMode(DeckMode::Scroll),
         ToolbarHit::DeckCursorToggle,
         ToolbarHit::DeckTimerToggle,
         ToolbarHit::Action(ToolbarAction::Cancel),
     ] {
         let pr = photo_layout.item_rect(shared_hit).unwrap();
         let rr = rec_layout.item_rect(shared_hit).unwrap();
+        let sr = scroll_layout.item_rect(shared_hit).unwrap();
         assert_eq!(
             pr, rr,
             "shared control {shared_hit:?} must keep exact coordinates across Photo & Record"
+        );
+        assert_eq!(
+            pr, sr,
+            "shared control {shared_hit:?} must keep exact coordinates across Photo & Scroll"
         );
     }
 
@@ -448,6 +481,22 @@ fn capture_deck_single_row_332x38_alignment_wheel_logic_and_themes() {
             ],
             pal.record_coral_hover,
             "Hovered RecordStart CTA must render record_coral_hover in {mode:?}"
+        );
+
+        let mut scroll_pix = Pixmap::new(1920, 1080).unwrap();
+        let mut scroll_counting = scroll_state.clone();
+        scroll_counting.scroll_countdown_remaining = Some(2);
+        scroll_layout.draw(&mut scroll_pix, &scroll_counting, None, &mut text, 1.0);
+        let sc_px = scroll_pix
+            .pixel(
+                (scroll_start_r.0 + 4.0).round() as u32,
+                (scroll_start_r.1 + scroll_start_r.3 * 0.5).round() as u32,
+            )
+            .unwrap();
+        assert_eq!(
+            [sc_px.red(), sc_px.green(), sc_px.blue(), sc_px.alpha()],
+            pal.accent,
+            "ScrollStart CTA must render palette accent in {mode:?}"
         );
     }
     theme::set_theme_mode(prev_mode);
@@ -770,7 +819,7 @@ fn in_menu_transitions_animate_smoothly_keep_tools_row_stationary_and_settle_to_
     assert!(!anim.has_active_animations(t2 + MENU_ANIM_DURATION));
     assert!((anim.palette_animated_height(t2 + MENU_ANIM_DURATION) - TOOLS_ROW_H).abs() < 0.05);
 
-    // 3. Switching CaptureDeck Photo -> Record glides mode pill (0.0 -> 1.0) & crossfades right cluster.
+    // 3. Switching CaptureDeck Photo -> Record -> Scroll -> Photo glides mode pill (0.0 <-> 1.0 <-> 2.0).
     state.deck_mode = DeckMode::Record;
     let lay_rec = ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &state);
     let t3 = t2 + Duration::from_millis(200);
@@ -789,6 +838,47 @@ fn in_menu_transitions_animate_smoothly_keep_tools_row_stationary_and_settle_to_
     let mid_mode = anim.deck_mode_anim.value(t3 + Duration::from_millis(70));
     assert!(mid_mode > 0.5 && mid_mode < 1.0);
     let t3_done = t3 + MENU_ANIM_DURATION;
+    assert!(!anim.has_active_animations(t3_done));
+    assert!((anim.deck_mode_anim.value(t3_done) - 1.0).abs() < 1e-4);
+
+    // Record -> Scroll glides 1.0 -> 2.0.
+    state.deck_mode = DeckMode::Scroll;
+    let lay_scroll =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &state);
+    let t3b = t3_done + Duration::from_millis(10);
+    let _ = anim.draw_overlay_layers(
+        &mut pix,
+        &lay_scroll,
+        &state,
+        ToolbarMode::Overlay,
+        sel,
+        None,
+        &mut text,
+        1.0,
+        t3b,
+    );
+    assert!(anim.has_active_animations(t3b));
+    let mid_scroll = anim.deck_mode_anim.value(t3b + Duration::from_millis(70));
+    assert!(mid_scroll > 1.5 && mid_scroll < 2.0);
+    let t3b_done = t3b + MENU_ANIM_DURATION;
+    assert!(!anim.has_active_animations(t3b_done));
+    assert!((anim.deck_mode_anim.value(t3b_done) - 2.0).abs() < 1e-4);
+
+    // Scroll -> Record glides back 2.0 -> 1.0 for subsequent Record popover checks.
+    state.deck_mode = DeckMode::Record;
+    let t3c = t3b_done + Duration::from_millis(10);
+    let _ = anim.draw_overlay_layers(
+        &mut pix,
+        &lay_rec,
+        &state,
+        ToolbarMode::Overlay,
+        sel,
+        None,
+        &mut text,
+        1.0,
+        t3c,
+    );
+    let t3_done = t3c + MENU_ANIM_DURATION;
     assert!(!anim.has_active_animations(t3_done));
     assert!((anim.deck_mode_anim.value(t3_done) - 1.0).abs() < 1e-4);
 

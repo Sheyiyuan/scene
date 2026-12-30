@@ -39,6 +39,7 @@ pub enum CaptureDelivery {
     Pin,
     Save(PathBuf),
     Record(RecordOptions),
+    Scroll,
 }
 
 /// Parameters for the `"capture"` RPC command.
@@ -134,6 +135,8 @@ pub struct DaemonStatus {
     pub recording_elapsed_secs: u64,
     #[serde(default)]
     pub capture_show_cursor: bool,
+    #[serde(default)]
+    pub scrolling: bool,
 }
 
 /// Parsed daemon RPC request delivered to the main calloop event loop.
