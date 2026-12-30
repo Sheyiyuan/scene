@@ -187,34 +187,44 @@ fn is_matchable_texture(vert_grad: f32, contrast: f32) -> bool {
     vert_grad >= MIN_MATCHABLE_VERT_GRAD || contrast >= MIN_MATCHABLE_CONTRAST
 }
 
-pub(super) fn select_downward_strip(
-    prev_luma: &[u8],
+fn select_textured_strip(
+    luma: &[u8],
     sampled_w: usize,
     dynamic_top: u32,
     dynamic_bottom: u32,
     strip_h: u32,
+    from_bottom: bool,
 ) -> Option<u32> {
-    let default_y = dynamic_bottom.checked_sub(strip_h)?;
-    if default_y < dynamic_top {
+    let max_y = dynamic_bottom.checked_sub(strip_h)?;
+    if (from_bottom && max_y < dynamic_top) || (!from_bottom && dynamic_top >= max_y) {
         return None;
     }
 
-    let (vg, ct) = strip_texture_metrics(prev_luma, sampled_w, default_y, strip_h);
+    let start_y = if from_bottom { max_y } else { dynamic_top };
+    let (vg, ct) = strip_texture_metrics(luma, sampled_w, start_y, strip_h);
     if vg >= DEFAULT_STRIP_VERT_GRAD || (vg >= 0.6 && ct >= 4.0) {
-        return Some(default_y);
+        return Some(start_y);
     }
 
-    // Bottom band is flat or low-variance: slide upward to the lowest clearly textured band so
-    // maximum downward scroll displacement range is preserved.
+    // Default edge band is flat or low-variance: slide inward to the closest clearly textured
+    // band so maximum scroll displacement range is preserved.
     let step = (strip_h / 4).clamp(4, 16);
-    let mut best_y = default_y;
+    let mut best_y = start_y;
     let mut best_score = vg * 2.0 + ct * 0.5;
     let mut best_ok = is_matchable_texture(vg, ct);
 
-    let mut sy = default_y;
-    while sy > dynamic_top {
-        sy = sy.saturating_sub(step).max(dynamic_top);
-        let (v, c) = strip_texture_metrics(prev_luma, sampled_w, sy, strip_h);
+    let mut sy = start_y;
+    while if from_bottom {
+        sy > dynamic_top
+    } else {
+        sy < max_y
+    } {
+        sy = if from_bottom {
+            sy.saturating_sub(step).max(dynamic_top)
+        } else {
+            (sy + step).min(max_y)
+        };
+        let (v, c) = strip_texture_metrics(luma, sampled_w, sy, strip_h);
         if v >= CLEAR_STRIP_VERT_GRAD || (v >= 1.0 && c >= CLEAR_STRIP_CONTRAST) {
             return Some(sy);
         }
@@ -229,6 +239,23 @@ pub(super) fn select_downward_strip(
     best_ok.then_some(best_y)
 }
 
+pub(super) fn select_downward_strip(
+    prev_luma: &[u8],
+    sampled_w: usize,
+    dynamic_top: u32,
+    dynamic_bottom: u32,
+    strip_h: u32,
+) -> Option<u32> {
+    select_textured_strip(
+        prev_luma,
+        sampled_w,
+        dynamic_top,
+        dynamic_bottom,
+        strip_h,
+        true,
+    )
+}
+
 pub(super) fn select_upward_strip(
     luma: &[u8],
     sampled_w: usize,
@@ -236,37 +263,7 @@ pub(super) fn select_upward_strip(
     dynamic_bottom: u32,
     strip_h: u32,
 ) -> Option<u32> {
-    let max_y = dynamic_bottom.checked_sub(strip_h)?;
-    if dynamic_top >= max_y {
-        return None;
-    }
-
-    let (vg, ct) = strip_texture_metrics(luma, sampled_w, dynamic_top, strip_h);
-    if vg >= DEFAULT_STRIP_VERT_GRAD || (vg >= 0.6 && ct >= 4.0) {
-        return Some(dynamic_top);
-    }
-
-    let step = (strip_h / 4).clamp(4, 16);
-    let mut best_y = dynamic_top;
-    let mut best_score = vg * 2.0 + ct * 0.5;
-    let mut best_ok = is_matchable_texture(vg, ct);
-
-    let mut sy = dynamic_top;
-    while sy < max_y {
-        sy = (sy + step).min(max_y);
-        let (v, c) = strip_texture_metrics(luma, sampled_w, sy, strip_h);
-        if v >= CLEAR_STRIP_VERT_GRAD || (v >= 1.0 && c >= CLEAR_STRIP_CONTRAST) {
-            return Some(sy);
-        }
-        let score = v * 2.0 + c * 0.5;
-        if score > best_score {
-            best_score = score;
-            best_y = sy;
-            best_ok = is_matchable_texture(v, c);
-        }
-    }
-
-    best_ok.then_some(best_y)
+    select_textured_strip(luma, sampled_w, dynamic_top, dynamic_bottom, strip_h, false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -492,6 +489,45 @@ fn search_range_coarse_to_fine(
     refined
 }
 
+#[allow(clippy::too_many_arguments)]
+fn pick_best_candidate(
+    prev_luma: &[u8],
+    curr_luma: &[u8],
+    sampled_w: usize,
+    dynamic_top: u32,
+    dynamic_bottom: u32,
+    candidates: &[(u32, f32)],
+    downward: bool,
+    delta_fn: impl Fn(u32) -> u32,
+) -> Option<MatchCandidate> {
+    let mut best: Option<MatchCandidate> = None;
+    for &(cand_y, mad) in candidates {
+        let delta_y = delta_fn(cand_y);
+        let overlap_h = dynamic_bottom
+            .saturating_sub(dynamic_top)
+            .saturating_sub(delta_y);
+        let (prev_start, curr_start) = if downward {
+            (dynamic_top + delta_y, dynamic_top)
+        } else {
+            (dynamic_top, dynamic_top + delta_y)
+        };
+        let overlap_mad = full_overlap_mad(
+            prev_luma, curr_luma, sampled_w, prev_start, curr_start, overlap_h,
+        );
+        let candidate = MatchCandidate {
+            delta_y,
+            mad,
+            overlap_mad,
+        };
+        if best.is_none_or(|prev| {
+            (candidate.mad + candidate.overlap_mad) < (prev.mad + prev.overlap_mad)
+        }) {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
 pub(super) fn search_downward_match(
     prev_luma: &[u8],
     curr_luma: &[u8],
@@ -513,38 +549,20 @@ pub(super) fn search_downward_match(
         dynamic_top,
         strip_y - 1,
     );
-
-    let mut best: Option<MatchCandidate> = None;
-    for (cand_y, mad) in candidates {
-        let delta_y = strip_y - cand_y;
-        let overlap_h = dynamic_bottom
-            .saturating_sub(dynamic_top)
-            .saturating_sub(delta_y);
-        let overlap_mad = full_overlap_mad(
-            prev_luma,
-            curr_luma,
-            sampled_w,
-            dynamic_top + delta_y,
-            dynamic_top,
-            overlap_h,
-        );
-        let candidate = MatchCandidate {
-            delta_y,
-            mad,
-            overlap_mad,
-        };
-        let is_better = match best {
-            None => true,
-            Some(prev) => (candidate.mad + candidate.overlap_mad) < (prev.mad + prev.overlap_mad),
-        };
-        if is_better {
-            best = Some(candidate);
-        }
-    }
-    best
+    pick_best_candidate(
+        prev_luma,
+        curr_luma,
+        sampled_w,
+        dynamic_top,
+        dynamic_bottom,
+        &candidates,
+        true,
+        |cand_y| strip_y - cand_y,
+    )
 }
 
-fn search_downward_from_curr_strip(
+#[allow(clippy::too_many_arguments)]
+fn search_from_curr_strip(
     prev_luma: &[u8],
     curr_luma: &[u8],
     sampled_w: usize,
@@ -552,12 +570,20 @@ fn search_downward_from_curr_strip(
     dynamic_bottom: u32,
     curr_strip_y: u32,
     strip_h: u32,
+    downward: bool,
 ) -> Option<(MatchCandidate, f32)> {
-    let max_prev_y = dynamic_bottom.checked_sub(strip_h)?;
-    if curr_strip_y >= max_prev_y {
-        return None;
-    }
-
+    let (range_lo, range_hi) = if downward {
+        let max_prev_y = dynamic_bottom.checked_sub(strip_h)?;
+        if curr_strip_y >= max_prev_y {
+            return None;
+        }
+        (curr_strip_y + 1, max_prev_y)
+    } else {
+        if curr_strip_y <= dynamic_top {
+            return None;
+        }
+        (dynamic_top, curr_strip_y - 1)
+    };
     let zero_mad = strip_mad(
         prev_luma,
         curr_luma,
@@ -566,45 +592,91 @@ fn search_downward_from_curr_strip(
         curr_strip_y,
         strip_h,
     );
-
     let candidates = search_range_coarse_to_fine(
         curr_luma,
         prev_luma,
         sampled_w,
         curr_strip_y,
         strip_h,
-        curr_strip_y + 1,
-        max_prev_y,
+        range_lo,
+        range_hi,
+    );
+    let best = pick_best_candidate(
+        prev_luma,
+        curr_luma,
+        sampled_w,
+        dynamic_top,
+        dynamic_bottom,
+        &candidates,
+        downward,
+        |cand_prev_y| {
+            if downward {
+                cand_prev_y - curr_strip_y
+            } else {
+                curr_strip_y - cand_prev_y
+            }
+        },
+    );
+    best.map(|m| (m, zero_mad))
+}
+
+fn search_from_curr_edge(
+    prev_luma: &[u8],
+    curr_luma: &[u8],
+    sampled_w: usize,
+    dynamic_top: u32,
+    dynamic_bottom: u32,
+    strip_h: u32,
+    downward: bool,
+) -> Option<(MatchCandidate, f32)> {
+    let edge_y = if downward {
+        dynamic_top
+    } else {
+        dynamic_bottom.checked_sub(strip_h)?
+    };
+    let curr_strip_y = select_textured_strip(
+        curr_luma,
+        sampled_w,
+        dynamic_top,
+        dynamic_bottom,
+        strip_h,
+        !downward,
+    )?;
+    let mut best = search_from_curr_strip(
+        prev_luma,
+        curr_luma,
+        sampled_w,
+        dynamic_top,
+        dynamic_bottom,
+        curr_strip_y,
+        strip_h,
+        downward,
     );
 
-    let mut best: Option<MatchCandidate> = None;
-    for (cand_prev_y, mad) in candidates {
-        let delta_y = cand_prev_y - curr_strip_y;
-        let overlap_h = dynamic_bottom
-            .saturating_sub(dynamic_top)
-            .saturating_sub(delta_y);
-        let overlap_mad = full_overlap_mad(
-            prev_luma,
-            curr_luma,
-            sampled_w,
-            dynamic_top + delta_y,
-            dynamic_top,
-            overlap_h,
-        );
-        let candidate = MatchCandidate {
-            delta_y,
-            mad,
-            overlap_mad,
-        };
-        let is_better = match best {
-            None => true,
-            Some(prev) => (candidate.mad + candidate.overlap_mad) < (prev.mad + prev.overlap_mad),
-        };
-        if is_better {
-            best = Some(candidate);
+    // If strip selection slid inward past a partially-blank edge into newly revealed content
+    // absent from `prev_luma`, also try anchoring directly at the edge when it has texture.
+    if curr_strip_y != edge_y && best.is_none_or(|(m, _)| m.mad > EXACT_MATCH_MAD) {
+        let (vg, ct) = strip_texture_metrics(curr_luma, sampled_w, edge_y, strip_h);
+        if is_matchable_texture(vg, ct)
+            && let Some(edge_cand) = search_from_curr_strip(
+                prev_luma,
+                curr_luma,
+                sampled_w,
+                dynamic_top,
+                dynamic_bottom,
+                edge_y,
+                strip_h,
+                downward,
+            )
+            && best.is_none_or(|(prev, _)| {
+                (edge_cand.0.mad + edge_cand.0.overlap_mad) < (prev.mad + prev.overlap_mad)
+            })
+        {
+            best = Some(edge_cand);
         }
     }
-    best.map(|m| (m, zero_mad))
+
+    best
 }
 
 /// Symmetric downward fallback: anchor a textured strip near the top of `curr_luma`'s dynamic zone
@@ -617,47 +689,15 @@ pub(super) fn search_downward_match_from_curr_top(
     dynamic_bottom: u32,
     strip_h: u32,
 ) -> Option<(MatchCandidate, f32)> {
-    let curr_strip_y =
-        select_upward_strip(curr_luma, sampled_w, dynamic_top, dynamic_bottom, strip_h)?;
-    let mut best = search_downward_from_curr_strip(
+    search_from_curr_edge(
         prev_luma,
         curr_luma,
         sampled_w,
         dynamic_top,
         dynamic_bottom,
-        curr_strip_y,
         strip_h,
-    );
-
-    // If `select_upward_strip` slid down past a partially-blank top edge into newly revealed
-    // content that does not exist in `prev_luma`, also try anchoring directly at `dynamic_top`
-    // whenever it still carries matchable texture.
-    if curr_strip_y != dynamic_top && best.is_none_or(|(m, _)| m.mad > EXACT_MATCH_MAD) {
-        let (vg, ct) = strip_texture_metrics(curr_luma, sampled_w, dynamic_top, strip_h);
-        if is_matchable_texture(vg, ct)
-            && let Some(top_cand) = search_downward_from_curr_strip(
-                prev_luma,
-                curr_luma,
-                sampled_w,
-                dynamic_top,
-                dynamic_bottom,
-                dynamic_top,
-                strip_h,
-            )
-        {
-            let take_top = match best {
-                None => true,
-                Some((prev, _)) => {
-                    (top_cand.0.mad + top_cand.0.overlap_mad) < (prev.mad + prev.overlap_mad)
-                }
-            };
-            if take_top {
-                best = Some(top_cand);
-            }
-        }
-    }
-
-    best
+        true,
+    )
 }
 
 pub(super) fn search_upward_match(
@@ -667,14 +707,16 @@ pub(super) fn search_upward_match(
     dynamic_top: u32,
     dynamic_bottom: u32,
     strip_h: u32,
-) -> Option<MatchCandidate> {
+) -> Option<(MatchCandidate, f32)> {
     let up_strip_y =
         select_upward_strip(prev_luma, sampled_w, dynamic_top, dynamic_bottom, strip_h)?;
     let max_cand_y = dynamic_bottom.checked_sub(strip_h)?;
     if up_strip_y >= max_cand_y {
         return None;
     }
-
+    let zero_mad = strip_mad(
+        prev_luma, curr_luma, sampled_w, up_strip_y, up_strip_y, strip_h,
+    );
     let candidates = search_range_coarse_to_fine(
         prev_luma,
         curr_luma,
@@ -684,33 +726,36 @@ pub(super) fn search_upward_match(
         up_strip_y + 1,
         max_cand_y,
     );
+    let best = pick_best_candidate(
+        prev_luma,
+        curr_luma,
+        sampled_w,
+        dynamic_top,
+        dynamic_bottom,
+        &candidates,
+        false,
+        |cand_y| cand_y - up_strip_y,
+    );
+    best.map(|m| (m, zero_mad))
+}
 
-    let mut best: Option<MatchCandidate> = None;
-    for (cand_y, mad) in candidates {
-        let delta_y = cand_y - up_strip_y;
-        let overlap_h = dynamic_bottom
-            .saturating_sub(dynamic_top)
-            .saturating_sub(delta_y);
-        let overlap_mad = full_overlap_mad(
-            prev_luma,
-            curr_luma,
-            sampled_w,
-            dynamic_top,
-            dynamic_top + delta_y,
-            overlap_h,
-        );
-        let candidate = MatchCandidate {
-            delta_y,
-            mad,
-            overlap_mad,
-        };
-        let is_better = match best {
-            None => true,
-            Some(prev) => (candidate.mad + candidate.overlap_mad) < (prev.mad + prev.overlap_mad),
-        };
-        if is_better {
-            best = Some(candidate);
-        }
-    }
-    best
+/// Symmetric upward fallback: anchor a textured strip near the bottom of `curr_luma`'s dynamic
+/// zone and search upward in `prev_luma` for `prev_y < curr_strip_y` (`delta_y = curr_strip_y - prev_y`).
+pub(super) fn search_upward_match_from_curr_bottom(
+    prev_luma: &[u8],
+    curr_luma: &[u8],
+    sampled_w: usize,
+    dynamic_top: u32,
+    dynamic_bottom: u32,
+    strip_h: u32,
+) -> Option<(MatchCandidate, f32)> {
+    search_from_curr_edge(
+        prev_luma,
+        curr_luma,
+        sampled_w,
+        dynamic_top,
+        dynamic_bottom,
+        strip_h,
+        false,
+    )
 }

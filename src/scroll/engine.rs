@@ -338,12 +338,6 @@ fn run_scroll_loop(
                         last_warning_at = None;
                     }
                 }
-                ScrollFrameStatus::ScrolledUp => {
-                    consecutive_lost_sync = 0;
-                    last_warning_at = Some(Instant::now());
-                    status.hint = ScrollHint::ScrolledUp;
-                    status.lost_sync_active = false;
-                }
                 ScrollFrameStatus::LostSync => {
                     consecutive_lost_sync = consecutive_lost_sync.saturating_add(1);
                     if consecutive_lost_sync >= LOST_SYNC_DEBOUNCE_FRAMES {

@@ -306,7 +306,7 @@ fn stationary_duplicate_frames_return_no_movement() {
 }
 
 #[test]
-fn upward_scroll_returns_scrolled_up_without_corruption() {
+fn backtracking_upward_inside_stitched_region_updates_cursor_without_duplication() {
     let doc = synthesize_textured_document(360, 1200);
     let mut stitcher = ScrollStitcher::new();
 
@@ -320,24 +320,198 @@ fn upward_scroll_returns_scrolled_up_without_corruption() {
     );
     assert_eq!(stitcher.dimensions(), (360, 480));
 
-    // Scroll back upward by 60px -> must detect ScrolledUp and leave stitched height intact.
+    // Scroll back upward by 60px inside already-stitched territory: cursor moves cleanly with
+    // zero duplicate rows and prev_luma stays synced.
     assert_eq!(
         stitcher.push_frame(viewport_slice(&doc, 120, 400)),
-        ScrollFrameStatus::ScrolledUp
+        ScrollFrameStatus::NoMovement
     );
     assert_eq!(stitcher.dimensions(), (360, 480));
     assert_eq!(stitcher.frames_stitched(), 2);
 
-    // Resuming downward scroll from previous anchor continues cleanly.
+    // Scrolling partway back down inside already-stitched territory also adds zero rows.
+    assert_eq!(
+        stitcher.push_frame(viewport_slice(&doc, 160, 400)),
+        ScrollFrameStatus::NoMovement
+    );
+    assert_eq!(stitcher.dimensions(), (360, 480));
+    assert_eq!(stitcher.frames_stitched(), 2);
+
+    // Continuing downward past the previous bottom (y=180 -> y=260) appends only the 80 new rows.
     assert_eq!(
         stitcher.push_frame(viewport_slice(&doc, 260, 400)),
         ScrollFrameStatus::Appended { delta_y: 80 }
     );
     assert_eq!(stitcher.dimensions(), (360, 560));
+    assert_eq!(stitcher.frames_stitched(), 3);
 
     let stitched = stitcher.finish().unwrap();
     let expected = viewport_slice(&doc, 100, 560);
     assert!(image_mean_abs_diff(&stitched, &expected) < 1.0);
+}
+
+#[test]
+fn pure_upward_scroll_from_bottom_stitches_full_document_accurately() {
+    let doc = synthesize_textured_document(360, 1800);
+    let viewport_h = 400u32;
+    let step = 80u32;
+
+    let mut stitcher = ScrollStitcher::new();
+    let mut scroll_y = doc.height - viewport_h; // 1400
+    assert_eq!(
+        stitcher.push_frame(viewport_slice(&doc, scroll_y, viewport_h)),
+        ScrollFrameStatus::Initial
+    );
+
+    while scroll_y > 0 {
+        let next_y = scroll_y.saturating_sub(step);
+        let expected_dy = scroll_y - next_y;
+        scroll_y = next_y;
+        assert_eq!(
+            stitcher.push_frame(viewport_slice(&doc, scroll_y, viewport_h)),
+            ScrollFrameStatus::Appended {
+                delta_y: expected_dy
+            },
+            "upward stitch failed at scroll_y={scroll_y}"
+        );
+    }
+
+    assert_eq!(stitcher.dimensions(), (360, 1800));
+
+    // Preview strip on an upward-grown tall stitch shows the top growing edge.
+    let preview = stitcher.render_tail_preview(180, 320).unwrap();
+    assert_eq!(preview.width, 180);
+    assert_eq!(preview.height, 320);
+
+    let stitched = stitcher.finish().expect("stitched upward image");
+    assert_eq!(stitched.width, 360);
+    assert_eq!(stitched.height, 1800);
+    let mad = image_mean_abs_diff(&stitched, &doc);
+    assert!(mad < 1.5, "expected upward MAD < 1.5, got {mad}");
+}
+
+#[test]
+fn bidirectional_scroll_middle_down_then_up_stitches_entire_range_without_duplication() {
+    let doc = synthesize_textured_document(360, 1600);
+    let viewport_h = 360u32;
+    let mut stitcher = ScrollStitcher::new();
+
+    // Start in the middle at y = 600 (covers 600..960).
+    let mut scroll_y = 600u32;
+    assert_eq!(
+        stitcher.push_frame(viewport_slice(&doc, scroll_y, viewport_h)),
+        ScrollFrameStatus::Initial
+    );
+
+    // Scroll downward from 600 to 1200 (covers 600..1560).
+    while scroll_y < 1200 {
+        let next_y = (scroll_y + 100).min(1200);
+        let dy = next_y - scroll_y;
+        scroll_y = next_y;
+        assert_eq!(
+            stitcher.push_frame(viewport_slice(&doc, scroll_y, viewport_h)),
+            ScrollFrameStatus::Appended { delta_y: dy },
+            "downward phase failed at scroll_y={scroll_y}"
+        );
+    }
+    assert_eq!(stitcher.dimensions(), (360, 960));
+
+    // Scroll all the way upward from 1200 back through 600 (already stitched -> NoMovement)
+    // and onward to 0 (prepends 0..600 -> Appended).
+    while scroll_y > 0 {
+        let prev_y = scroll_y;
+        let next_y = scroll_y.saturating_sub(100);
+        scroll_y = next_y;
+        let status = stitcher.push_frame(viewport_slice(&doc, scroll_y, viewport_h));
+        if prev_y > 600 {
+            assert_eq!(
+                status,
+                ScrollFrameStatus::NoMovement,
+                "expected NoMovement backtracking at scroll_y={scroll_y}"
+            );
+        } else {
+            assert_eq!(
+                status,
+                ScrollFrameStatus::Appended {
+                    delta_y: prev_y - next_y
+                },
+                "upward prepend failed at scroll_y={scroll_y}"
+            );
+        }
+    }
+
+    assert_eq!(stitcher.dimensions(), (360, 1560));
+    let stitched = stitcher.finish().expect("stitched bidirectional image");
+    assert_eq!(stitched.width, 360);
+    assert_eq!(stitched.height, 1560);
+    let expected = viewport_slice(&doc, 0, 1560);
+    let mad = image_mean_abs_diff(&stitched, &expected);
+    assert!(mad < 1.5, "expected bidirectional MAD < 1.5, got {mad}");
+}
+
+#[test]
+fn upward_scroll_with_sticky_header_and_footer_keeps_chrome_once() {
+    let width = 360u32;
+    let header_h = 48u32;
+    let footer_h = 40u32;
+    let viewport_h = 400u32;
+    let dyn_h = viewport_h - header_h - footer_h;
+    let content_h = 1200u32;
+    let content_doc = synthesize_textured_document(width, content_h);
+
+    let mut stitcher = ScrollStitcher::new();
+    let mut scroll_y = content_h - dyn_h;
+    let first = viewport_with_sticky_bars(&content_doc, scroll_y, viewport_h, header_h, footer_h);
+    assert_eq!(
+        stitcher.push_frame(first.clone()),
+        ScrollFrameStatus::Initial
+    );
+
+    let step = 80u32;
+    while scroll_y > 0 {
+        let next_y = scroll_y.saturating_sub(step);
+        let expected_dy = scroll_y - next_y;
+        scroll_y = next_y;
+        let frame =
+            viewport_with_sticky_bars(&content_doc, scroll_y, viewport_h, header_h, footer_h);
+        assert_eq!(
+            stitcher.push_frame(frame),
+            ScrollFrameStatus::Appended {
+                delta_y: expected_dy
+            },
+            "sticky upward scroll failed at scroll_y={scroll_y}"
+        );
+    }
+
+    let stitched = stitcher.finish().expect("stitched upward sticky image");
+    let expected_h = header_h + content_h + footer_h;
+    assert_eq!(stitched.width, width);
+    assert_eq!(stitched.height, expected_h);
+
+    // Ground truth: header once + full content + footer once.
+    let rb = (width as usize) * 4;
+    let mut expected_pixels = Vec::with_capacity((expected_h as usize) * rb);
+    expected_pixels.extend_from_slice(&first.pixels[..(header_h as usize) * rb]);
+    expected_pixels.extend_from_slice(&content_doc.pixels);
+    let footer_start = ((viewport_h - footer_h) as usize) * rb;
+    expected_pixels.extend_from_slice(&first.pixels[footer_start..]);
+    let expected = RgbaImage::new(width, expected_h, expected_pixels).unwrap();
+
+    let mad = image_mean_abs_diff(&stitched, &expected);
+    assert!(
+        mad < 1.0,
+        "expected upward sticky-suppressed MAD < 1.0, got {mad}"
+    );
+
+    // Verify neither sticky header nor sticky footer leaked into the scrolling dynamic body.
+    for y in header_h..(header_h + content_h) {
+        let px = stitched.pixel_at(4, y).unwrap();
+        assert_ne!(
+            [px[0], px[1], px[2]],
+            [32, 38, 52],
+            "sticky header leaked into middle at row {y}"
+        );
+    }
 }
 
 #[test]
