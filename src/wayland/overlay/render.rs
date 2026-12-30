@@ -480,14 +480,15 @@ impl CaptureOverlay {
             );
         }
 
-        // 4. 8x physical-pixel magnifier card near cursor (shown during pre-selection or Eyedropper mode).
-        let eyedropper_active = self.editor.eyedropper_active;
-        let show_magnifier = !live_mode
-            && cursor_here
-            && !cursor_on_toolbar
-            && hovered_toolbar.is_none()
-            && !self.editor.is_text_editing()
-            && (eyedropper_active || (!standalone && self.editor.active_tool.is_none()));
+        // 4. 8x physical-pixel magnifier card near cursor (ONLY when annotation Eyedropper is active).
+        let show_magnifier = should_show_magnifier_card(
+            live_mode,
+            cursor_here,
+            cursor_on_toolbar,
+            hovered_toolbar.is_none(),
+            self.editor.is_text_editing(),
+            self.editor.eyedropper_active(),
+        );
         if show_magnifier {
             let cx = cursor_pos.0.round() as i32;
             let cy = cursor_pos.1.round() as i32;
@@ -537,10 +538,10 @@ impl CaptureOverlay {
                 show_rgb,
                 scale_f,
             );
+        }
 
-            if matches!(phase, OverlayPhase::HoverSnap { .. }) {
-                draw_cursor_crosshair(pixmap, cursor_pos.0 as f32, cursor_pos.1 as f32, scale_f);
-            }
+        if matches!(phase, OverlayPhase::HoverSnap { .. }) && cursor_here && !live_mode {
+            draw_cursor_crosshair(pixmap, cursor_pos.0 as f32, cursor_pos.1 as f32, scale_f);
         }
 
         // 5. Commit ARGB8888 buffer to Wayland surface.
@@ -573,6 +574,27 @@ impl CaptureOverlay {
             mon.frame_pending = true;
         }
     }
+}
+
+/// Return `true` only when the 8x pixel magnifier / color-picker card should be rendered.
+///
+/// Suppressed during normal region selection (`HoverSnap`, `DraggingNew`, `Adjusting`, or
+/// `Selected` without eyedropper) and shown strictly when the user explicitly activates the
+/// annotation Eyedropper tool.
+pub(super) const fn should_show_magnifier_card(
+    live_mode: bool,
+    cursor_here: bool,
+    cursor_on_toolbar: bool,
+    hovered_toolbar_none: bool,
+    text_editing: bool,
+    eyedropper_active: bool,
+) -> bool {
+    !live_mode
+        && cursor_here
+        && !cursor_on_toolbar
+        && hovered_toolbar_none
+        && !text_editing
+        && eyedropper_active
 }
 
 fn copy_rect_from_base(

@@ -120,6 +120,21 @@ impl ToolbarLayout {
         None
     }
 
+    /// Hit-test for scroll-wheel quick-adjust controls, preserving wheel stepping even over a
+    /// boundary-clamped `−` (at `0s`) or `+` (at `15s`) stepper button.
+    pub fn wheel_hit_test(&self, px: f64, py: f64) -> Option<ToolbarHit> {
+        let hit = self.hit_test(px, py);
+        if hit == Some(ToolbarHit::DelayPopoverPanel) {
+            let (px_f, py_f) = (px as f32, py as f32);
+            for item in self.items.iter().rev() {
+                if matches!(item.hit, ToolbarHit::DelayStep(_)) && item.contains(px_f, py_f) {
+                    return Some(item.hit);
+                }
+            }
+        }
+        hit
+    }
+
     /// Return the logical bounding rectangle `(x, y, w, h)` of a specific [`ToolbarHit`] item.
     pub fn item_rect(&self, hit: ToolbarHit) -> Option<(f32, f32, f32, f32)> {
         self.items
@@ -228,11 +243,9 @@ pub fn tooltip_for_hit(
             keymap.display_shortcut(Action::RecordRegion),
         )),
         ToolbarHit::DeckCursorToggle => Some(("含光标".to_owned(), None)),
-        ToolbarHit::DeckTimerToggle => Some(("倒计时（滚轮调节 0–15s）".to_owned(), None)),
-        ToolbarHit::RecordSummaryFormat => {
-            Some(("格式（滚轮循环切换 / 点击展开）".to_owned(), None))
-        }
-        ToolbarHit::RecordSummaryFps => Some(("帧率（滚轮调节 / 点击展开）".to_owned(), None)),
+        ToolbarHit::DeckTimerToggle => Some(("倒计时".to_owned(), None)),
+        ToolbarHit::RecordSummaryFormat => Some(("录制格式".to_owned(), None)),
+        ToolbarHit::RecordSummaryFps => Some(("录制帧率".to_owned(), None)),
         ToolbarHit::DragHandle => Some(("拖动工具栏".to_owned(), None)),
         ToolbarHit::Tool(tool) => {
             let (label, action) = match tool {

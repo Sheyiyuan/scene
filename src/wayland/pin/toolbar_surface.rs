@@ -33,7 +33,7 @@ use crate::{
     wayland::{
         DaemonState, ScaleTarget,
         toolbar::{
-            ToolbarDrag, ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState,
+            ToolbarAnimState, ToolbarDrag, ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState,
             cursor_shape_for_toolbar_drag, cursor_shape_for_toolbar_hit,
         },
     },
@@ -76,6 +76,7 @@ pub struct PinToolbarSurface {
     pub latest_pointer_pos: (f64, f64),
     last_grip_click: Option<(Instant, (f64, f64))>,
     pub hovered: Option<ToolbarHit>,
+    pub(crate) toolbar_anim: ToolbarAnimState,
     pub keyboard_interactivity: KeyboardInteractivity,
     pub integer_scale: i32,
     pub fractional_scale: Option<f64>,
@@ -98,12 +99,7 @@ impl PinToolbarSurface {
         qh: &QueueHandle<DaemonState>,
     ) -> Result<Self, String> {
         let state = pin.editor.toolbar_state();
-        let (surface_w, surface_h) = ToolbarLayout::standalone_surface_size_with_top_pad(
-            ToolbarMode::Pin,
-            &state,
-            PIN_TOOLBAR_PAD,
-            PIN_TOOLBAR_TOP_EXTRA,
-        );
+        let (surface_w, surface_h) = pin_surface_size(&state);
         let (margin_x, margin_y, attr_above, custom_offset) =
             compute_pin_toolbar_position(pin, surface_w, surface_h, monitor_bounds, (0, 0));
 
@@ -161,6 +157,7 @@ impl PinToolbarSurface {
             latest_pointer_pos: (0.0, 0.0),
             last_grip_click: None,
             hovered: None,
+            toolbar_anim: ToolbarAnimState::new(true, Instant::now()),
             keyboard_interactivity,
             integer_scale: pin.surface.as_ref().map_or(1, |s| s.integer_scale),
             fractional_scale: initial_scale,
@@ -327,12 +324,7 @@ impl PinToolbarSurface {
         compositor: &CompositorState,
     ) {
         let state = pin.editor.toolbar_state();
-        let (new_w, new_h) = ToolbarLayout::standalone_surface_size_with_top_pad(
-            ToolbarMode::Pin,
-            &state,
-            PIN_TOOLBAR_PAD,
-            PIN_TOOLBAR_TOP_EXTRA,
-        );
+        let (new_w, new_h) = pin_surface_size(&state);
         let (mx, my, attr_above, clamped_offset) =
             compute_pin_toolbar_position(pin, new_w, new_h, monitor_bounds, self.custom_offset);
 
@@ -392,6 +384,11 @@ impl PinToolbarSurface {
         }
     }
 
+    /// Return `true` only while the pin toolbar's attributes row expand/collapse animation is active.
+    pub fn has_active_animations(&self, now: Instant) -> bool {
+        self.toolbar_anim.has_active_animations(now)
+    }
+
     pub fn draw(
         &mut self,
         state: &ToolbarState,
@@ -402,6 +399,7 @@ impl PinToolbarSurface {
         if !self.configured || self.frame_pending {
             return None;
         }
+        let now = Instant::now();
         let scale = self.effective_scale();
         let scale_f = scale as f32;
         let (phys_w, phys_h) = physical_size(self.surface_w, self.surface_h, scale);
@@ -422,7 +420,9 @@ impl PinToolbarSurface {
         let pixmap = self.pixmap.as_mut()?;
         pixmap.fill(Color::TRANSPARENT);
 
-        let search_caret = layout.draw(pixmap, state, hovered, text, scale_f);
+        let search_caret = self
+            .toolbar_anim
+            .draw_pin_layers(pixmap, &layout, state, hovered, text, scale_f, now);
         layout.draw_hover_tooltip(
             pixmap,
             hovered,
@@ -458,11 +458,33 @@ impl PinToolbarSurface {
         wl_surface.frame(qh, wl_surface.clone());
         if buffer.attach_to(wl_surface).is_ok() {
             self.layer.commit();
-            self.needs_redraw = false;
+            self.needs_redraw = self.has_active_animations(now);
             self.frame_pending = true;
         }
         search_caret
     }
+}
+
+/// Reserve full 2-row palette height on `PinToolbarSurface` so `Select <-> drawing tool`
+/// smoothly animates `38px <-> 73px` in place without Wayland surface resize flicker or jump.
+fn pin_surface_size(state: &ToolbarState) -> (u32, u32) {
+    let (w, h) = ToolbarLayout::standalone_surface_size_with_top_pad(
+        ToolbarMode::Pin,
+        state,
+        PIN_TOOLBAR_PAD,
+        PIN_TOOLBAR_TOP_EXTRA,
+    );
+    let mut expanded = state.clone();
+    expanded.active_tool = Some(crate::annotate::AnnotationTool::Rect);
+    expanded.color_picker_open = false;
+    expanded.font_picker_open = false;
+    let (ew, eh) = ToolbarLayout::standalone_surface_size_with_top_pad(
+        ToolbarMode::Pin,
+        &expanded,
+        PIN_TOOLBAR_PAD,
+        PIN_TOOLBAR_TOP_EXTRA,
+    );
+    (w.max(ew), h.max(eh))
 }
 
 fn compute_pin_toolbar_position(

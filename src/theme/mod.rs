@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use tiny_skia::Paint;
 
 pub use anim::{
-    ANIM_SHADOW_MARGIN, MENU_ANIM_DURATION, MENU_SLIDE_PX, SlideFadeAnim, draw_slide_fade_layer,
+    ANIM_SHADOW_MARGIN, MENU_ANIM_DURATION, MENU_SLIDE_PX, ScalarAnim, SlideFadeAnim,
+    draw_clipped_fade_region, draw_slide_fade_layer,
 };
 
 pub use blit::{

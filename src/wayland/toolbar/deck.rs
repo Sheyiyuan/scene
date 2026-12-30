@@ -11,13 +11,16 @@ use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Rect, Stroke, Tra
 
 use crate::{
     text::TextEngine,
-    theme::{self, CONTROL_RADIUS, IconKind, PANEL_RADIUS, rgba_tuple},
-    wayland::record_hud::format_badge_label,
+    theme::{self, CONTROL_RADIUS, IconKind, PANEL_RADIUS, draw_clipped_fade_region, rgba_tuple},
 };
 
 use super::{
-    HitItem, ToolbarAction, ToolbarHit, ToolbarState, deck_popovers::DELAY_MAX_SECS,
-    record_popover::draw_segmented_track,
+    HitItem, ToolbarAction, ToolbarHit, ToolbarState,
+    deck_popovers::DELAY_MAX_SECS,
+    record_popover::{
+        draw_compact_record_cta, draw_record_summary_pill, draw_segmented_track,
+        draw_sliding_segment_pill, lerp_rgba,
+    },
 };
 
 /// Constant logical width of the single-row `CaptureDeck` bar in both `Photo` and `Record` modes.
@@ -38,11 +41,16 @@ pub(super) const DECK_TIMER_X: f32 = 113.0;
 /// Local X coordinate of the Record split-wheel summary pill inside `CaptureDeck`.
 pub(super) const DECK_SUMMARY_X: f32 = 151.0;
 
-const ROW_Y: f32 = 6.0;
-const CTRL_H: f32 = 26.0;
+pub(super) const ROW_Y: f32 = 6.0;
+pub(super) const CTRL_H: f32 = 26.0;
 const DIV1_X: f32 = 145.0;
 const PHOTO_DIV2_X: f32 = 211.0;
 const RECORD_DIV2_X: f32 = 230.0;
+const MODE_TAB_X0: f32 = 23.0;
+const MODE_TAB_STEP: f32 = 28.0;
+const RIGHT_CLUSTER_X: f32 = 146.0;
+const RIGHT_CLUSTER_W: f32 = 159.0;
+const MODE_CROSSFADE_SLIDE_PX: f32 = 3.0;
 
 /// Active capture mode tab displayed inside `CaptureDeck`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -219,6 +227,7 @@ pub(super) fn draw_capture_deck(
     state: &ToolbarState,
     hovered: Option<ToolbarHit>,
     items: &[HitItem],
+    mode_t: f32,
     text: &mut TextEngine,
     scale: f32,
 ) {
@@ -226,31 +235,57 @@ pub(super) fn draw_capture_deck(
     let (dx, dy, dw, dh) = deck_rect;
     let xf = Transform::from_scale(scale, scale);
     let px = (1.0 / scale.max(0.5)).max(0.8);
+    let t = mode_t.clamp(0.0, 1.0);
 
     theme::draw_capsule(pixmap, dx, dy, dw, dh, CAPTURE_DECK_RADIUS, true, scale);
     draw_segmented_track(pixmap, dx + 21.0, dy + ROW_Y, 58.0, CTRL_H, 7.0, scale);
 
-    let sep_paint = aa_paint(pal.sep);
-    let div2_x = match state.deck_mode {
-        DeckMode::Photo => PHOTO_DIV2_X,
-        DeckMode::Record => RECORD_DIV2_X,
-    };
-    for sx in [dx + DIV1_X, dx + div2_x] {
-        if let Some(r) = Rect::from_xywh(sx - px * 0.5, dy + 9.0, px, dh - 18.0) {
-            pixmap.fill_rect(r, &sep_paint, xf, None);
+    // Shared divider after left cluster (x = 145).
+    if let Some(r) = Rect::from_xywh(dx + DIV1_X - px * 0.5, dy + 9.0, px, dh - 18.0) {
+        pixmap.fill_rect(r, &aa_paint(pal.sep), xf, None);
+    }
+
+    // Hover background on inactive mode tab before drawing the sliding accent pill.
+    for (mode, slot_x, active_w) in [
+        (DeckMode::Photo, dx + MODE_TAB_X0, 1.0 - t),
+        (DeckMode::Record, dx + MODE_TAB_X0 + MODE_TAB_STEP, t),
+    ] {
+        if hovered == Some(ToolbarHit::DeckMode(mode))
+            && active_w < 0.5
+            && let Some(path) = theme::rounded_rect_path(slot_x, dy + 8.0, 26.0, 22.0, 5.5)
+        {
+            pixmap.fill_path(
+                &path,
+                &aa_paint(pal.surface_hover),
+                FillRule::Winding,
+                xf,
+                None,
+            );
         }
     }
 
-    if state.deck_mode == DeckMode::Record {
-        draw_record_summary_pill(pixmap, dx, dy, state, hovered, text, scale);
-    }
+    // Smoothly sliding [Camera | Video] active segmented pill.
+    draw_sliding_segment_pill(
+        pixmap,
+        dx + MODE_TAB_X0,
+        dy + 8.0,
+        26.0,
+        22.0,
+        MODE_TAB_STEP,
+        t,
+        1.0,
+        5.5,
+        scale,
+    );
 
+    // Shared left cluster + shared right-edge Close button (0px shift across modes).
     for item in items {
         let is_hov = hovered == Some(item.hit);
         match item.hit {
             ToolbarHit::DeckDragHandle => draw_deck_grip(pixmap, *item, is_hov, scale),
             ToolbarHit::DeckMode(mode) => {
-                draw_deck_mode_tab(pixmap, *item, mode, state.deck_mode == mode, is_hov, scale);
+                let weight = if mode == DeckMode::Photo { 1.0 - t } else { t };
+                draw_deck_mode_icon(pixmap, *item, mode, weight, is_hov, scale);
             }
             ToolbarHit::DeckCursorToggle => {
                 draw_deck_cursor_toggle(pixmap, *item, state, is_hov, scale);
@@ -258,30 +293,142 @@ pub(super) fn draw_capture_deck(
             ToolbarHit::DeckTimerToggle => {
                 draw_deck_timer_button(pixmap, *item, state, is_hov, text, scale);
             }
-            ToolbarHit::Action(ToolbarAction::ToggleAnnotate) => {
-                draw_annotate_toggle(pixmap, *item, state, is_hov, scale);
-            }
-            ToolbarHit::Action(ToolbarAction::LiveToggle) => {
-                draw_deck_live_toggle(pixmap, *item, state, is_hov, scale);
-            }
-            ToolbarHit::Action(ToolbarAction::Pin) => {
-                draw_icon_action(pixmap, *item, IconKind::Pin, false, is_hov, scale);
-            }
-            ToolbarHit::Action(ToolbarAction::Save) => {
-                draw_icon_action(pixmap, *item, IconKind::Save, false, is_hov, scale);
-            }
-            ToolbarHit::Action(ToolbarAction::Copy) => {
-                draw_icon_action(pixmap, *item, IconKind::CopyCheck, true, is_hov, scale);
-            }
-            ToolbarHit::RecordStart => {
-                draw_compact_record_cta(pixmap, *item, state, is_hov, text, scale);
-            }
             ToolbarHit::Action(ToolbarAction::Cancel) => {
                 draw_deck_close(pixmap, *item, is_hov, scale);
             }
             _ => {}
         }
     }
+
+    // Mode-specific right cluster (x = 146..305): smooth opacity + 3px settle crossfade.
+    let cluster_bounds = (dx + RIGHT_CLUSTER_X, dy, RIGHT_CLUSTER_W, dh);
+    let photo_alpha = 1.0 - t;
+    if photo_alpha > 0.01 {
+        let photo_hov = if state.deck_mode == DeckMode::Photo {
+            hovered
+        } else {
+            None
+        };
+        let ox = -MODE_CROSSFADE_SLIDE_PX * t;
+        let _ = draw_clipped_fade_region(
+            pixmap,
+            cluster_bounds,
+            photo_alpha,
+            ox,
+            0.0,
+            scale,
+            |pm, sdx, sdy| {
+                draw_photo_right_cluster(pm, dx + sdx, dy + sdy, dh, state, photo_hov, scale);
+            },
+        );
+    }
+    if t > 0.01 {
+        let rec_hov = if state.deck_mode == DeckMode::Record {
+            hovered
+        } else {
+            None
+        };
+        let ox = MODE_CROSSFADE_SLIDE_PX * (1.0 - t);
+        let _ =
+            draw_clipped_fade_region(pixmap, cluster_bounds, t, ox, 0.0, scale, |pm, sdx, sdy| {
+                draw_record_right_cluster(pm, dx + sdx, dy + sdy, dh, state, rec_hov, text, scale);
+            });
+    }
+}
+
+fn draw_photo_right_cluster(
+    pixmap: &mut Pixmap,
+    dx: f32,
+    dy: f32,
+    dh: f32,
+    state: &ToolbarState,
+    hovered: Option<ToolbarHit>,
+    scale: f32,
+) {
+    let pal = theme::palette();
+    let xf = Transform::from_scale(scale, scale);
+    let px = (1.0 / scale.max(0.5)).max(0.8);
+    let y = dy + ROW_Y;
+    if let Some(r) = Rect::from_xywh(dx + PHOTO_DIV2_X - px * 0.5, dy + 9.0, px, dh - 18.0) {
+        pixmap.fill_rect(r, &aa_paint(pal.sep), xf, None);
+    }
+    let item = |hit, ox, w| HitItem {
+        hit,
+        x: dx + ox,
+        y,
+        w,
+        h: CTRL_H,
+    };
+    let ann = item(
+        ToolbarHit::Action(ToolbarAction::ToggleAnnotate),
+        151.0,
+        26.0,
+    );
+    draw_annotate_toggle(pixmap, ann, state, hovered == Some(ann.hit), scale);
+    let live = item(ToolbarHit::Action(ToolbarAction::LiveToggle), 180.0, 26.0);
+    draw_deck_live_toggle(pixmap, live, state, hovered == Some(live.hit), scale);
+    let pin = item(ToolbarHit::Action(ToolbarAction::Pin), 217.0, 24.0);
+    draw_icon_action(
+        pixmap,
+        pin,
+        IconKind::Pin,
+        false,
+        hovered == Some(pin.hit),
+        scale,
+    );
+    let save = item(ToolbarHit::Action(ToolbarAction::Save), 243.0, 24.0);
+    draw_icon_action(
+        pixmap,
+        save,
+        IconKind::Save,
+        false,
+        hovered == Some(save.hit),
+        scale,
+    );
+    let copy = item(ToolbarHit::Action(ToolbarAction::Copy), 271.0, 32.0);
+    draw_icon_action(
+        pixmap,
+        copy,
+        IconKind::CopyCheck,
+        true,
+        hovered == Some(copy.hit),
+        scale,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_record_right_cluster(
+    pixmap: &mut Pixmap,
+    dx: f32,
+    dy: f32,
+    dh: f32,
+    state: &ToolbarState,
+    hovered: Option<ToolbarHit>,
+    text: &mut TextEngine,
+    scale: f32,
+) {
+    let pal = theme::palette();
+    let xf = Transform::from_scale(scale, scale);
+    let px = (1.0 / scale.max(0.5)).max(0.8);
+    if let Some(r) = Rect::from_xywh(dx + RECORD_DIV2_X - px * 0.5, dy + 9.0, px, dh - 18.0) {
+        pixmap.fill_rect(r, &aa_paint(pal.sep), xf, None);
+    }
+    draw_record_summary_pill(pixmap, dx, dy, state, hovered, text, scale);
+    let start = HitItem {
+        hit: ToolbarHit::RecordStart,
+        x: dx + 236.0,
+        y: dy + ROW_Y,
+        w: 67.0,
+        h: CTRL_H,
+    };
+    draw_compact_record_cta(
+        pixmap,
+        start,
+        state,
+        hovered == Some(start.hit),
+        text,
+        scale,
+    );
 }
 
 fn draw_deck_grip(pixmap: &mut Pixmap, item: HitItem, is_hovered: bool, scale: f32) {
@@ -314,37 +461,25 @@ fn draw_deck_grip(pixmap: &mut Pixmap, item: HitItem, is_hovered: bool, scale: f
     );
 }
 
-fn draw_deck_mode_tab(
+fn draw_deck_mode_icon(
     pixmap: &mut Pixmap,
     item: HitItem,
     mode: DeckMode,
-    active: bool,
+    active_weight: f32,
     is_hovered: bool,
     scale: f32,
 ) {
     let pal = theme::palette();
-    let xf = Transform::from_scale(scale, scale);
-    if (active || is_hovered)
-        && let Some(path) = theme::rounded_rect_path(item.x, item.y, item.w, item.h, 5.5)
-    {
-        let c = if active {
-            pal.accent
-        } else {
-            pal.surface_hover
-        };
-        pixmap.fill_path(&path, &aa_paint(c), FillRule::Winding, xf, None);
-    }
     let icon = match mode {
         DeckMode::Photo => IconKind::Camera,
         DeckMode::Record => IconKind::Record,
     };
-    let fg = rgba_tuple(if active {
-        pal.on_accent
-    } else if is_hovered {
+    let inactive = if is_hovered {
         pal.text_primary
     } else {
         pal.text_secondary
-    });
+    };
+    let fg = lerp_rgba(inactive, pal.on_accent, active_weight);
     theme::draw_icon(
         pixmap,
         icon,
@@ -590,161 +725,6 @@ fn draw_icon_action(
         fg,
         scale,
     );
-}
-
-fn draw_record_summary_pill(
-    pixmap: &mut Pixmap,
-    dx: f32,
-    dy: f32,
-    state: &ToolbarState,
-    hovered: Option<ToolbarHit>,
-    text: &mut TextEngine,
-    scale: f32,
-) {
-    let pal = theme::palette();
-    let xf = Transform::from_scale(scale, scale);
-    let px = (1.0 / scale.max(0.5)).max(0.8);
-    let sx = dx + DECK_SUMMARY_X;
-    let sy = dy + ROW_Y;
-    let (sw, sh) = (74.0_f32, CTRL_H);
-    let open = state.record.open;
-    let fmt_hov = hovered == Some(ToolbarHit::RecordSummaryFormat);
-    let fps_hov = hovered == Some(ToolbarHit::RecordSummaryFps);
-
-    let bg = if open {
-        pal.surface_active
-    } else {
-        pal.surface_inner
-    };
-    let border = if open || fmt_hov || fps_hov {
-        pal.border_strong
-    } else {
-        pal.border_subtle
-    };
-
-    if let Some(path) = theme::rounded_rect_path(sx, sy, sw, sh, CONTROL_RADIUS) {
-        pixmap.fill_path(&path, &aa_paint(bg), FillRule::Winding, xf, None);
-    }
-    let hover_hl = if fmt_hov && !open {
-        Some((sx + 1.0, 39.0))
-    } else if fps_hov && !open {
-        Some((sx + 40.0, 33.0))
-    } else {
-        None
-    };
-    if let Some((hx, hw)) = hover_hl
-        && let Some(hl) = theme::rounded_rect_path(hx, sy + 1.0, hw, sh - 2.0, 5.0)
-    {
-        pixmap.fill_path(
-            &hl,
-            &aa_paint(pal.surface_hover),
-            FillRule::Winding,
-            xf,
-            None,
-        );
-    }
-    if let Some(path) = theme::rounded_rect_path(sx, sy, sw, sh, CONTROL_RADIUS) {
-        pixmap.stroke_path(&path, &aa_paint(border), &hairline_stroke(scale), xf, None);
-    }
-    if let Some(inner_div) = Rect::from_xywh(dx + 191.0 - px * 0.5, sy + 5.0, px, sh - 10.0) {
-        pixmap.fill_rect(inner_div, &aa_paint(pal.sep), xf, None);
-    }
-
-    let fmt_fg = rgba_tuple(if open || fmt_hov {
-        pal.text_primary
-    } else {
-        pal.icon_default
-    });
-    text.draw_label_centered(
-        pixmap,
-        format_badge_label(state.record.format),
-        sx + 1.0,
-        sy,
-        39.0,
-        sh,
-        10.0,
-        true,
-        fmt_fg,
-        scale,
-    );
-
-    let fps_fg = rgba_tuple(if open || fps_hov {
-        pal.text_primary
-    } else {
-        pal.icon_default
-    });
-    let fps_label = format!("{}", state.record.fps);
-    text.draw_label_centered(
-        pixmap,
-        &fps_label,
-        dx + 192.0,
-        sy,
-        22.0,
-        sh,
-        10.0,
-        true,
-        fps_fg,
-        scale,
-    );
-    theme::draw_icon(
-        pixmap,
-        IconKind::ChevronDown,
-        dx + 217.5,
-        sy + sh * 0.5,
-        9.5,
-        rgba_tuple(pal.text_secondary),
-        scale,
-    );
-}
-
-fn draw_compact_record_cta(
-    pixmap: &mut Pixmap,
-    item: HitItem,
-    state: &ToolbarState,
-    is_hovered: bool,
-    text: &mut TextEngine,
-    scale: f32,
-) {
-    let pal = theme::palette();
-    let xf = Transform::from_scale(scale, scale);
-    let fill = if is_hovered {
-        pal.record_coral_hover
-    } else {
-        pal.record_coral
-    };
-    if let Some(path) = theme::rounded_rect_path(item.x, item.y, item.w, item.h, CONTROL_RADIUS) {
-        pixmap.fill_path(&path, &aa_paint(fill), FillRule::Winding, xf, None);
-    }
-
-    let white = (255, 255, 255, 255);
-    if let Some(rem) = state.record_countdown_remaining {
-        let label = format!("{rem}s");
-        text.draw_label_centered(
-            pixmap, &label, item.x, item.y, item.w, item.h, 12.0, true, white, scale,
-        );
-    } else {
-        if let Some(dot) = PathBuilder::from_circle(item.x + 15.0, item.y + item.h * 0.5, 3.6) {
-            pixmap.fill_path(
-                &dot,
-                &aa_paint([255, 255, 255, 255]),
-                FillRule::Winding,
-                xf,
-                None,
-            );
-        }
-        text.draw_label_centered(
-            pixmap,
-            "录制",
-            item.x + 21.0,
-            item.y,
-            item.w - 25.0,
-            item.h,
-            11.5,
-            false,
-            white,
-            scale,
-        );
-    }
 }
 
 fn draw_deck_close(pixmap: &mut Pixmap, item: HitItem, is_hovered: bool, scale: f32) {

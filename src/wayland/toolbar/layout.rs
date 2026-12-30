@@ -5,8 +5,8 @@ use crate::geometry::RectI;
 
 use super::{
     ACT_GAP, ATTR_DIVIDER_H, ATTR_H, BTN_CANCEL_W, BTN_CLEAR_W, BTN_COPY_W, BTN_DONE_W, BTN_PIN_W,
-    BTN_SAVE_W, GRIP_GAP, GRIP_W, MAIN_PAD, POPOVER_GAP_Y, SEP_W, TOOLS_ROW_H, ToolbarLayout,
-    ToolbarMode, ToolbarState,
+    BTN_SAVE_W, FULL_PALETTE_H, GRIP_GAP, GRIP_W, MAIN_PAD, POPOVER_GAP_Y, SEP_W, TOOLS_ROW_H,
+    ToolbarLayout, ToolbarMode, ToolbarState,
     attributes::{self, AttrBlueprint},
     build_tools_row_items,
     color_picker::{self, PICKER_H, PICKER_W},
@@ -317,6 +317,7 @@ impl ToolbarLayout {
         deck_offset: (f32, f32),
     ) -> (f32, f32) {
         let (pw, ph) = Self::palette_size(mode, state);
+        let anchor_h = FULL_PALETTE_H.max(ph);
         let deck_rect = (mode == ToolbarMode::Overlay).then(|| {
             let (base_dx, base_dy) =
                 Self::default_deck_anchor(selection, bounds_w, bounds_h, state);
@@ -330,7 +331,7 @@ impl ToolbarLayout {
             bounds_w,
             bounds_h,
             pw,
-            ph,
+            anchor_h,
             deck_rect,
             mode == ToolbarMode::Record,
         );
@@ -379,12 +380,13 @@ impl ToolbarLayout {
         let (palette_rect, tools_row_rect, attr_row_rect, picker_origin, font_picker_origin) =
             if show_palette {
                 let (pw, ph) = Self::palette_size(mode, state);
+                let anchor_h = FULL_PALETTE_H.max(ph);
                 let (base_px, base_py) = Self::default_palette_anchor(
                     selection,
                     bounds_w,
                     bounds_h,
                     pw,
-                    ph,
+                    anchor_h,
                     deck_rect,
                     mode == ToolbarMode::Record,
                 );
@@ -474,8 +476,9 @@ impl ToolbarLayout {
         offset: (f32, f32),
     ) -> (f32, f32) {
         let (pw, ph) = Self::palette_size(ToolbarMode::Record, state);
+        let anchor_h = FULL_PALETTE_H.max(ph);
         let (base_x, base_y) =
-            Self::default_record_hud_anchor(capsule_rect, bounds_w, bounds_h, pw, ph);
+            Self::default_record_hud_anchor(capsule_rect, bounds_w, bounds_h, pw, anchor_h);
         let bw = bounds_w as f32;
         let bh = bounds_h as f32;
         let clamped_x =
@@ -528,17 +531,18 @@ impl ToolbarLayout {
         let bw = bounds_w as f32;
         let bh = bounds_h as f32;
         let (pw, ph) = Self::palette_size(ToolbarMode::Record, state);
+        let anchor_h = FULL_PALETTE_H.max(ph);
         let (base_x, base_y) = match record_rect {
             Some(rect) => Self::default_palette_anchor(
                 rect,
                 bounds_w,
                 bounds_h,
                 pw,
-                ph,
+                anchor_h,
                 Some(capsule_rect),
                 true,
             ),
-            None => Self::default_record_hud_anchor(capsule_rect, bounds_w, bounds_h, pw, ph),
+            None => Self::default_record_hud_anchor(capsule_rect, bounds_w, bounds_h, pw, anchor_h),
         };
         let px = (base_x + offset.0).clamp(EDGE_MARGIN, (bw - pw - EDGE_MARGIN).max(EDGE_MARGIN));
         let py = (base_y + offset.1).clamp(EDGE_MARGIN, (bh - ph - EDGE_MARGIN).max(EDGE_MARGIN));

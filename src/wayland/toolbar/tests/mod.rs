@@ -320,10 +320,25 @@ fn tooltip_covers_all_hits_and_clamps_within_bounds() {
         ToolbarHit::PickerPreset(8),
     ];
 
-    for hit in all_hits {
-        let (label, _) = tooltip_for_hit(hit, ToolbarMode::Overlay, false, &km)
-            .expect("every toolbar hit must have a tooltip");
-        assert!(!label.is_empty());
+    for mode in [
+        ToolbarMode::Overlay,
+        ToolbarMode::Standalone,
+        ToolbarMode::Pin,
+        ToolbarMode::Record,
+    ] {
+        for live in [false, true] {
+            for hit in all_hits {
+                let (label, _) = tooltip_for_hit(hit, mode, live, &km)
+                    .expect("every toolbar hit must have a tooltip");
+                assert!(!label.is_empty());
+                for ch in ['(', ')', '（', '）'] {
+                    assert!(
+                        !label.contains(ch),
+                        "tooltip for {hit:?} ({mode:?}, live={live}) must not contain parenthetical hint '{ch}': {label:?}"
+                    );
+                }
+            }
+        }
     }
     assert_eq!(
         tooltip_for_hit(
@@ -341,7 +356,7 @@ fn tooltip_covers_all_hits_and_clamps_within_bounds() {
             false,
             &km
         ),
-        Some(("倒计时（滚轮调节 0–15s）".to_owned(), None))
+        Some(("倒计时".to_owned(), None))
     );
     assert_eq!(
         tooltip_for_hit(
@@ -350,7 +365,7 @@ fn tooltip_covers_all_hits_and_clamps_within_bounds() {
             false,
             &km
         ),
-        Some(("格式（滚轮循环切换 / 点击展开）".to_owned(), None))
+        Some(("录制格式".to_owned(), None))
     );
     assert_eq!(
         tooltip_for_hit(
@@ -359,8 +374,29 @@ fn tooltip_covers_all_hits_and_clamps_within_bounds() {
             false,
             &km
         ),
-        Some(("帧率（滚轮调节 / 点击展开）".to_owned(), None))
+        Some(("录制帧率".to_owned(), None))
     );
+
+    // Delay popover CTA labels contain zero parenthetical hints across all modes & states.
+    assert_eq!(
+        deck_popovers::delay_cta_label(DeckMode::Photo, 0),
+        "延时重抓"
+    );
+    assert_eq!(
+        deck_popovers::delay_cta_label(DeckMode::Record, 0),
+        "延时录制"
+    );
+    for mode in [DeckMode::Photo, DeckMode::Record] {
+        for secs in [0u8, 1, 5, 15] {
+            let cta = deck_popovers::delay_cta_label(mode, secs);
+            for ch in ['(', ')', '（', '）'] {
+                assert!(
+                    !cta.contains(ch),
+                    "delay CTA for ({mode:?}, {secs}s) must not contain '{ch}': {cta:?}"
+                );
+            }
+        }
+    }
 
     assert_eq!(
         tooltip_for_hit(ToolbarHit::DragHandle, ToolbarMode::Overlay, false, &km),

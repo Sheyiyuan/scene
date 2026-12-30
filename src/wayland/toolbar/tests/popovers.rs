@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use tiny_skia::Pixmap;
 
 use crate::{
@@ -7,14 +9,15 @@ use crate::{
     ime::ComposedView,
     record::{AudioMode, RecordFormat},
     text::TextEngine,
-    theme::{self, ThemeMode},
+    theme::{self, MENU_ANIM_DURATION, ThemeMode},
 };
 
 use super::{
     super::{
         CAPTURE_DECK_H, CAPTURE_DECK_W, DELAY_POPOVER_H, DELAY_POPOVER_W, DELAY_PRESETS, DeckMode,
-        FONT_VISIBLE_ROWS, FontPickerEntry, RECORD_POPOVER_H, RECORD_POPOVER_W, SliderKind,
-        TOOLS_ROW_H, ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode,
+        FONT_VISIBLE_ROWS, FULL_PALETTE_H, FontPickerEntry, RECORD_POPOVER_H, RECORD_POPOVER_W,
+        SliderKind, TOOLS_ROW_H, ToolbarAction, ToolbarAnimState, ToolbarHit, ToolbarLayout,
+        ToolbarMode,
         font_picker::{FONT_PICKER_H, FONT_PICKER_W},
         tooltip_for_hit,
     },
@@ -497,12 +500,35 @@ fn delay_and_record_popovers_layout_hit_testing_and_mutual_exclusivity() {
         "DelayRecapture CTA must be disabled at 0s"
     );
     let input_r = lay0.item_rect(ToolbarHit::DelayCustomInput).unwrap();
+    let inc_r = lay0.item_rect(ToolbarHit::DelayStep(1)).unwrap();
     assert_eq!(
         lay0.hit_test(
             (input_r.0 + input_r.2 * 0.5) as f64,
             (input_r.1 + input_r.3 * 0.5) as f64
         ),
         Some(ToolbarHit::DelayCustomInput)
+    );
+    // Compact right-aligned stepper cluster: generous 24x24 buttons, tight <= 4px gaps, compact total width.
+    assert!(dec_r.2 >= 24.0 && dec_r.3 >= 24.0);
+    assert!(inc_r.2 >= 24.0 && inc_r.3 >= 24.0);
+    let left_gap = input_r.0 - (dec_r.0 + dec_r.2);
+    let right_gap = inc_r.0 - (input_r.0 + input_r.2);
+    let stepper_total_w = (inc_r.0 + inc_r.2) - dec_r.0;
+    assert!(
+        (0.0..=4.0).contains(&left_gap) && (0.0..=4.0).contains(&right_gap),
+        "expected tight <= 4px stepper gaps, got left={left_gap}, right={right_gap}"
+    );
+    assert!(
+        stepper_total_w <= 116.0,
+        "expected compact unified stepper width <= 116px, got {stepper_total_w}"
+    );
+    // Wheel hit-testing still finds DelayStep(-1) at 0s so scrolling up works over the clamped minus button.
+    assert_eq!(
+        lay0.wheel_hit_test(
+            (dec_r.0 + dec_r.2 * 0.5) as f64,
+            (dec_r.1 + dec_r.3 * 0.5) as f64
+        ),
+        Some(ToolbarHit::DelayStep(-1))
     );
 
     // At 5s: decrement, increment, and DelayRecapture CTA are all active.
@@ -664,4 +690,200 @@ fn overlay_deck_and_unified_palette_never_overlap_across_selection_positions() {
             );
         }
     }
+}
+
+#[test]
+fn in_menu_transitions_animate_smoothly_keep_tools_row_stationary_and_settle_to_zero_cpu() {
+    let sel = RectI::new(300, 180, 640, 360);
+    let t0 = Instant::now();
+    let mut anim = ToolbarAnimState::new(true, t0);
+    let mut pix = Pixmap::new(1920, 1080).unwrap();
+    let mut text = TextEngine::new();
+
+    // 1. Seed settled in Photo mode with no active drawing tool (38px slim palette).
+    let mut state = sample_state(None, false);
+    let lay_collapsed =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &state);
+    let _ = anim.draw_overlay_layers(
+        &mut pix,
+        &lay_collapsed,
+        &state,
+        ToolbarMode::Overlay,
+        sel,
+        None,
+        &mut text,
+        1.0,
+        t0,
+    );
+    assert!(!anim.has_active_animations(t0));
+    assert!((anim.palette_animated_height(t0) - TOOLS_ROW_H).abs() < 0.01);
+
+    // 2. Selecting Rect expands palette 38px -> 73px over 140ms while keeping top tools row Y 100% stationary!
+    state.active_tool = Some(AnnotationTool::Rect);
+    let lay_expanded =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &state);
+    assert!(
+        (lay_collapsed.main_rect.1 - lay_expanded.main_rect.1).abs() < 0.01,
+        "tools row must not jump vertically on expand: {} vs {}",
+        lay_collapsed.main_rect.1,
+        lay_expanded.main_rect.1
+    );
+    let t1 = t0 + Duration::from_millis(20);
+    let _ = anim.draw_overlay_layers(
+        &mut pix,
+        &lay_expanded,
+        &state,
+        ToolbarMode::Overlay,
+        sel,
+        None,
+        &mut text,
+        1.0,
+        t1,
+    );
+    assert!(anim.has_active_animations(t1));
+    let mid_h = anim.palette_animated_height(t1 + Duration::from_millis(70));
+    assert!(
+        mid_h > TOOLS_ROW_H + 10.0 && mid_h < FULL_PALETTE_H - 1.0,
+        "expected interpolated height between 38 and 73, got {mid_h}"
+    );
+    let t1_done = t1 + MENU_ANIM_DURATION;
+    assert!(!anim.has_active_animations(t1_done));
+    assert!((anim.palette_animated_height(t1_done) - FULL_PALETTE_H).abs() < 0.05);
+
+    // Collapsing back to None smoothly interpolates 73px -> 38px and settles cleanly.
+    state.active_tool = None;
+    let t2 = t1_done + Duration::from_millis(10);
+    let _ = anim.draw_overlay_layers(
+        &mut pix,
+        &lay_collapsed,
+        &state,
+        ToolbarMode::Overlay,
+        sel,
+        None,
+        &mut text,
+        1.0,
+        t2,
+    );
+    assert!(anim.has_active_animations(t2));
+    let mid_collapse = anim.palette_animated_height(t2 + Duration::from_millis(70));
+    assert!(mid_collapse > TOOLS_ROW_H + 1.0 && mid_collapse < FULL_PALETTE_H - 10.0);
+    assert!(!anim.has_active_animations(t2 + MENU_ANIM_DURATION));
+    assert!((anim.palette_animated_height(t2 + MENU_ANIM_DURATION) - TOOLS_ROW_H).abs() < 0.05);
+
+    // 3. Switching CaptureDeck Photo -> Record glides mode pill (0.0 -> 1.0) & crossfades right cluster.
+    state.deck_mode = DeckMode::Record;
+    let lay_rec = ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &state);
+    let t3 = t2 + Duration::from_millis(200);
+    let _ = anim.draw_overlay_layers(
+        &mut pix,
+        &lay_rec,
+        &state,
+        ToolbarMode::Overlay,
+        sel,
+        None,
+        &mut text,
+        1.0,
+        t3,
+    );
+    assert!(anim.has_active_animations(t3));
+    let mid_mode = anim.deck_mode_anim.value(t3 + Duration::from_millis(70));
+    assert!(mid_mode > 0.5 && mid_mode < 1.0);
+    let t3_done = t3 + MENU_ANIM_DURATION;
+    assert!(!anim.has_active_animations(t3_done));
+    assert!((anim.deck_mode_anim.value(t3_done) - 1.0).abs() < 1e-4);
+
+    // 4. Delay popover preset pill glides smoothly (0s -> 5s, index 0 -> 3) and fades for custom 7s.
+    state.delay.open = true;
+    state.delay.set_delay(0);
+    let lay_delay0 =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &state);
+    let t4 = t3_done + Duration::from_millis(10);
+    let _ = anim.draw_overlay_layers(
+        &mut pix,
+        &lay_delay0,
+        &state,
+        ToolbarMode::Overlay,
+        sel,
+        None,
+        &mut text,
+        1.0,
+        t4,
+    );
+    let t4_open = t4 + MENU_ANIM_DURATION;
+    assert!(!anim.has_active_animations(t4_open));
+
+    state.delay.set_delay(5);
+    let lay_delay5 =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &state);
+    let _ = anim.draw_overlay_layers(
+        &mut pix,
+        &lay_delay5,
+        &state,
+        ToolbarMode::Overlay,
+        sel,
+        None,
+        &mut text,
+        1.0,
+        t4_open,
+    );
+    assert!(anim.has_active_animations(t4_open));
+    let mid_delay_pos = anim
+        .delay_preset_pos
+        .value(t4_open + Duration::from_millis(70));
+    assert!(mid_delay_pos > 1.5 && mid_delay_pos < 3.0);
+    assert!(!anim.has_active_animations(t4_open + MENU_ANIM_DURATION));
+    assert!((anim.delay_preset_pos.value(t4_open + MENU_ANIM_DURATION) - 3.0).abs() < 1e-4);
+
+    // 5. Record settings popover Format & FPS pills slide smoothly when switching MP4/60 -> GIF/15.
+    state.delay.open = false;
+    state.record.open = true;
+    state.record.select_format(RecordFormat::Mp4);
+    let lay_rec_mp4 =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &state);
+    let t5 = t4_open + Duration::from_millis(200);
+    let _ = anim.draw_overlay_layers(
+        &mut pix,
+        &lay_rec_mp4,
+        &state,
+        ToolbarMode::Overlay,
+        sel,
+        None,
+        &mut text,
+        1.0,
+        t5,
+    );
+    let t5_open = t5 + MENU_ANIM_DURATION;
+    assert!(!anim.has_active_animations(t5_open));
+
+    state.record.select_format(RecordFormat::Gif); // format idx 0 -> 1, fps 60 (idx 3) -> 15 (idx 0)
+    let lay_rec_gif =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &state);
+    let _ = anim.draw_overlay_layers(
+        &mut pix,
+        &lay_rec_gif,
+        &state,
+        ToolbarMode::Overlay,
+        sel,
+        None,
+        &mut text,
+        1.0,
+        t5_open,
+    );
+    assert!(anim.has_active_animations(t5_open));
+    let mid_fmt = anim
+        .record_format_pos
+        .value(t5_open + Duration::from_millis(70));
+    let mid_fps = anim
+        .record_fps_pos
+        .value(t5_open + Duration::from_millis(70));
+    assert!(mid_fmt > 0.5 && mid_fmt < 1.0);
+    assert!(mid_fps > 0.0 && mid_fps < 1.5);
+    assert!(!anim.has_active_animations(t5_open + MENU_ANIM_DURATION));
+    assert!((anim.record_format_pos.value(t5_open + MENU_ANIM_DURATION) - 1.0).abs() < 1e-4);
+    assert!(
+        anim.record_fps_pos
+            .value(t5_open + MENU_ANIM_DURATION)
+            .abs()
+            < 1e-4
+    );
 }

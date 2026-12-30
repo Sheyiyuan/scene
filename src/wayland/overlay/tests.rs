@@ -16,7 +16,7 @@ use crate::{
 use super::super::toolbar::{DeckMode, ToolbarHit};
 use super::{
     CaptureOverlay, MonitorImageCache, OverlayPointerOutcome, ToolbarDragController,
-    blit_rgba_to_pixmap_1to1_or_scaled, handle_cursor_shape,
+    blit_rgba_to_pixmap_1to1_or_scaled, handle_cursor_shape, render::should_show_magnifier_card,
 };
 
 #[test]
@@ -328,6 +328,26 @@ fn deck_wheel_quick_adjust_and_popover_mutual_exclusivity() {
     assert!(ov.handle_deck_wheel(ToolbarHit::DeckTimerToggle, -1.0));
     assert_eq!(ov.delay_popover.delay_secs, 0);
 
+    // Wheel over DelayCustomInput & DelayStep(-1)/(1) reuses identical 1s clamped 0..=15 logic
+    // and keeps input_text synchronized live.
+    assert!(ov.handle_deck_wheel(ToolbarHit::DelayCustomInput, 1.0));
+    assert_eq!(ov.delay_popover.delay_secs, 1);
+    assert_eq!(ov.delay_popover.input_text, "1");
+    assert!(ov.handle_deck_wheel(ToolbarHit::DelayStep(1), 1.0));
+    assert_eq!(ov.delay_popover.delay_secs, 2);
+    assert_eq!(ov.delay_popover.input_text, "2");
+    assert!(ov.handle_deck_wheel(ToolbarHit::DelayStep(-1), -1.0));
+    assert_eq!(ov.delay_popover.delay_secs, 1);
+    assert_eq!(ov.delay_popover.input_text, "1");
+    ov.delay_popover.set_delay(15);
+    assert!(ov.handle_deck_wheel(ToolbarHit::DelayCustomInput, 1.0));
+    assert_eq!(ov.delay_popover.delay_secs, 15);
+    assert_eq!(ov.delay_popover.input_text, "15");
+    ov.delay_popover.set_delay(0);
+    assert!(ov.handle_deck_wheel(ToolbarHit::DelayStep(-1), -1.0));
+    assert_eq!(ov.delay_popover.delay_secs, 0);
+    assert_eq!(ov.delay_popover.input_text, "0");
+
     // Switch to Record mode -> wheel wraps Format circularly & clamps FPS.
     assert_eq!(
         ov.set_deck_mode(DeckMode::Record),
@@ -456,4 +476,32 @@ fn blit_rgba_1to1_or_scaled_preserves_sharpness_within_2px_and_scales_beyond() {
             .all(|p| p[3] == 255),
         "scaled pixmap must cover every target pixel"
     );
+}
+
+#[test]
+fn magnifier_card_is_hidden_during_selection_and_shown_only_for_eyedropper() {
+    // Normal selection states (eyedropper_active == false) never show the magnifier card.
+    assert!(!should_show_magnifier_card(
+        false, true, false, true, false, false
+    ));
+    // Explicitly activating Eyedropper shows the magnifier card on canvas.
+    assert!(should_show_magnifier_card(
+        false, true, false, true, false, true
+    ));
+    // Suppressed over toolbar, in live mode, during text editing, or when cursor is elsewhere.
+    assert!(!should_show_magnifier_card(
+        true, true, false, true, false, true
+    ));
+    assert!(!should_show_magnifier_card(
+        false, false, false, true, false, true
+    ));
+    assert!(!should_show_magnifier_card(
+        false, true, true, true, false, true
+    ));
+    assert!(!should_show_magnifier_card(
+        false, true, false, false, false, true
+    ));
+    assert!(!should_show_magnifier_card(
+        false, true, false, true, true, true
+    ));
 }

@@ -192,10 +192,7 @@ impl CaptureOverlay {
             OverlayPhase::Selected { .. } => {
                 let prev_hover = self.hovered_toolbar;
                 self.update_hover_state(monitor_idx, pos);
-                if prev_hover != self.hovered_toolbar
-                    || self.editor.eyedropper_active
-                    || (!self.standalone && self.editor.active_tool.is_none())
-                {
+                if prev_hover != self.hovered_toolbar || self.editor.eyedropper_active() {
                     self.mark_dirty(monitor_idx);
                 }
             }
@@ -230,7 +227,7 @@ impl CaptureOverlay {
                 return true;
             }
         }
-        if let Some(hit) = layout.hit_test(pos.0, pos.1)
+        if let Some(hit) = layout.wheel_hit_test(pos.0, pos.1)
             && self.handle_deck_wheel(hit, steps)
         {
             self.update_hover_state(monitor_idx, pos);

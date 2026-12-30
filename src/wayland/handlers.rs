@@ -186,8 +186,9 @@ impl CompositorHandler for DaemonState {
             && tb.wl_surface() == surface
         {
             tb.frame_pending = false;
+            let anim_dirty = tb.has_active_animations(Instant::now());
             if tb.configured
-                && tb.needs_redraw
+                && (tb.needs_redraw || anim_dirty)
                 && let Some(pin_idx) = self.pins.iter().position(|p| p.id == tb.pin_id)
             {
                 let st = self.pins[pin_idx].editor.toolbar_state();

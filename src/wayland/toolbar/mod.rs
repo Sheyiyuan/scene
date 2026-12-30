@@ -370,6 +370,7 @@ const MAIN_PAD: f32 = 6.0;
 const MAIN_PAD_Y: f32 = 5.0;
 const TOOLS_ROW_H: f32 = 38.0;
 const ATTR_DIVIDER_H: f32 = 1.0;
+const FULL_PALETTE_H: f32 = TOOLS_ROW_H + ATTR_DIVIDER_H + ATTR_H;
 const GRIP_W: f32 = 18.0;
 const GRIP_GAP: f32 = 2.0;
 const TOOL_SIZE: f32 = 28.0;

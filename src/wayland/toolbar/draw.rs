@@ -7,12 +7,12 @@ use crate::{
     annotate::LoupeShape,
     ime::CaretRectLogical,
     text::TextEngine,
-    theme::{self, CONTROL_RADIUS, IconKind, PANEL_RADIUS, rgba_tuple},
+    theme::{self, CONTROL_RADIUS, IconKind, PANEL_RADIUS, draw_clipped_fade_region, rgba_tuple},
 };
 
 use super::{
-    ColorChannel, HitItem, TOOLBAR_TOOLS, TOOLS_ROW_H, ToolbarAction, ToolbarHit, ToolbarLayout,
-    ToolbarMode, ToolbarState, attributes, color_picker, deck, deck_popovers, font_picker,
+    ATTR_DIVIDER_H, ATTR_H, ColorChannel, HitItem, TOOLBAR_TOOLS, TOOLS_ROW_H, ToolbarAction,
+    ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState, attributes, color_picker, font_picker,
 };
 
 impl ToolbarLayout {
@@ -37,19 +37,6 @@ impl ToolbarLayout {
         self.draw_font_picker_layer(pixmap, state, hovered, text, scale)
     }
 
-    pub(crate) fn draw_deck_layer(
-        &self,
-        pixmap: &mut Pixmap,
-        state: &ToolbarState,
-        hovered: Option<ToolbarHit>,
-        text: &mut TextEngine,
-        scale: f32,
-    ) {
-        if let Some(deck_rect) = self.deck_rect {
-            deck::draw_capture_deck(pixmap, deck_rect, state, hovered, &self.items, text, scale);
-        }
-    }
-
     pub(crate) fn draw_palette_layer(
         &self,
         pixmap: &mut Pixmap,
@@ -58,14 +45,31 @@ impl ToolbarLayout {
         text: &mut TextEngine,
         scale: f32,
     ) {
-        let Some((px_x, px_y, pw, ph)) = self.palette_rect else {
+        let attr_t = if self.attr_rect.is_some() { 1.0 } else { 0.0 };
+        self.draw_palette_layer_animated(pixmap, state, hovered, attr_t, None, text, scale);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_palette_layer_animated(
+        &self,
+        pixmap: &mut Pixmap,
+        state: &ToolbarState,
+        hovered: Option<ToolbarHit>,
+        attr_t: f32,
+        cached_attr: Option<(&ToolbarLayout, &ToolbarState)>,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
+        let Some((px_x, px_y, pw, _)) = self.palette_rect else {
             return;
         };
         let pal = theme::palette();
         let xf = Transform::from_scale(scale, scale);
         let px = (1.0 / scale.max(0.5)).max(0.8);
+        let t = attr_t.clamp(0.0, 1.0);
+        let anim_h = TOOLS_ROW_H + (ATTR_DIVIDER_H + ATTR_H) * t;
 
-        theme::draw_capsule(pixmap, px_x, px_y, pw, ph, PANEL_RADIUS, true, scale);
+        theme::draw_capsule(pixmap, px_x, px_y, pw, anim_h, PANEL_RADIUS, true, scale);
 
         let mut sep_paint = Paint::default();
         sep_paint.set_color_rgba8(pal.sep[0], pal.sep[1], pal.sep[2], pal.sep[3]);
@@ -75,68 +79,74 @@ impl ToolbarLayout {
             }
         }
 
-        if let Some((_, ay, _, ah)) = self.attr_rect {
-            if let Some(div) = Rect::from_xywh(px_x + 1.0, px_y + TOOLS_ROW_H, pw - 2.0, px) {
-                let mut div_paint = Paint::default();
-                div_paint.set_color_rgba8(
-                    pal.border_subtle[0],
-                    pal.border_subtle[1],
-                    pal.border_subtle[2],
-                    pal.border_subtle[3],
-                );
-                pixmap.fill_rect(div, &div_paint, xf, None);
-            }
-            for &sx in &self.attr_seps {
-                if let Some(r) = Rect::from_xywh(sx - px * 0.5, ay + 8.0, px, ah - 16.0) {
-                    pixmap.fill_rect(r, &sep_paint, xf, None);
-                }
-            }
-        }
-
+        // Top tools row stays strictly anchored (0px vertical shift while attr row unfolds).
         for item in &self.items {
             let is_hovered = hovered == Some(item.hit);
-            draw_palette_item(pixmap, *item, self.mode, state, is_hovered, text, scale);
+            draw_palette_main_item(pixmap, *item, self.mode, state, is_hovered, text, scale);
         }
 
-        for slider in &self.sliders {
-            let val = state.slider_value(slider.kind);
-            let is_hovered = hovered == Some(ToolbarHit::Slider(slider.kind));
-            attributes::draw_snap_slider(pixmap, *slider, val, is_hovered, text, scale);
+        if t <= 0.01 {
+            return;
         }
-    }
+        let attr_src = if self.attr_rect.is_some() {
+            Some((self, state, hovered))
+        } else {
+            cached_attr.map(|(l, s)| (l, s, None))
+        };
+        let Some((attr_lay, attr_st, attr_hov)) = attr_src else {
+            return;
+        };
+        let (adx, ady) = if let Some((cx, cy, cw, _)) = attr_lay.palette_rect {
+            ((px_x + pw * 0.5) - (cx + cw * 0.5), px_y - cy)
+        } else {
+            (0.0, 0.0)
+        };
 
-    pub(crate) fn draw_delay_popover_layer(
-        &self,
-        pixmap: &mut Pixmap,
-        state: &ToolbarState,
-        hovered: Option<ToolbarHit>,
-        text: &mut TextEngine,
-        scale: f32,
-    ) {
-        if let Some(dr) = self.delay_popover_rect {
-            deck_popovers::draw_delay_popover(pixmap, dr, state, hovered, &self.items, text, scale);
-        }
-    }
+        let mut draw_attr_content = |pm: &mut Pixmap,
+                                     lay: &ToolbarLayout,
+                                     st: &ToolbarState,
+                                     hov: Option<ToolbarHit>,
+                                     div_x: f32,
+                                     div_y: f32| {
+            if let Some((_, ay, _, ah)) = lay.attr_rect {
+                if let Some(div) = Rect::from_xywh(div_x + 1.0, div_y + TOOLS_ROW_H, pw - 2.0, px) {
+                    let mut div_paint = Paint::default();
+                    div_paint.set_color_rgba8(
+                        pal.border_subtle[0],
+                        pal.border_subtle[1],
+                        pal.border_subtle[2],
+                        pal.border_subtle[3],
+                    );
+                    pm.fill_rect(div, &div_paint, xf, None);
+                }
+                for &sx in &lay.attr_seps {
+                    if let Some(r) = Rect::from_xywh(sx - px * 0.5, ay + 8.0, px, ah - 16.0) {
+                        pm.fill_rect(r, &sep_paint, xf, None);
+                    }
+                }
+            }
+            for item in &lay.items {
+                let is_hovered = hov == Some(item.hit);
+                draw_palette_attr_item(pm, *item, st, is_hovered, text, scale);
+            }
+            for slider in &lay.sliders {
+                let val = st.slider_value(slider.kind);
+                let is_hovered = hov == Some(ToolbarHit::Slider(slider.kind));
+                attributes::draw_snap_slider(pm, *slider, val, is_hovered, text, scale);
+            }
+        };
 
-    pub(crate) fn draw_record_popover_layer(
-        &self,
-        pixmap: &mut Pixmap,
-        state: &ToolbarState,
-        hovered: Option<ToolbarHit>,
-        text: &mut TextEngine,
-        scale: f32,
-    ) {
-        if let Some(rr) = self.record_popover_rect {
-            deck_popovers::draw_record_popover(
-                pixmap,
-                rr,
-                state,
-                hovered,
-                &self.items,
-                text,
-                scale,
-            );
+        if t >= 0.995 && adx.abs() <= 0.05 && ady.abs() <= 0.05 {
+            draw_attr_content(pixmap, attr_lay, attr_st, attr_hov, px_x, px_y);
+            return;
         }
+
+        let clip_h = (anim_h - TOOLS_ROW_H - 1.0).max(0.0);
+        let clip_bounds = (px_x + 1.0, px_y + TOOLS_ROW_H, (pw - 2.0).max(0.0), clip_h);
+        let _ = draw_clipped_fade_region(pixmap, clip_bounds, t, 0.0, 0.0, scale, |pm, dx, dy| {
+            let shifted = attr_lay.translated(adx + dx, ady + dy);
+            draw_attr_content(pm, &shifted, attr_st, attr_hov, px_x + dx, px_y + dy);
+        });
     }
 
     pub(crate) fn draw_color_picker_layer(
@@ -183,7 +193,7 @@ impl ToolbarLayout {
     }
 }
 
-fn draw_palette_item(
+fn draw_palette_main_item(
     pixmap: &mut Pixmap,
     item: HitItem,
     mode: ToolbarMode,
@@ -202,15 +212,28 @@ fn draw_palette_item(
                 draw_main_item(pixmap, item, state, is_hovered, text, scale);
             }
         }
-        ToolbarHit::ColorSlot(_)
-        | ToolbarHit::LinkFillColor
-        | ToolbarHit::Eyedropper
-        | ToolbarHit::FontButton
-        | ToolbarHit::LoupeShape(_)
-        | ToolbarHit::LoupeBadgeToggle => {
-            draw_attr_item(pixmap, item, state, is_hovered, text, scale);
-        }
         _ => {}
+    }
+}
+
+fn draw_palette_attr_item(
+    pixmap: &mut Pixmap,
+    item: HitItem,
+    state: &ToolbarState,
+    is_hovered: bool,
+    text: &mut TextEngine,
+    scale: f32,
+) {
+    if matches!(
+        item.hit,
+        ToolbarHit::ColorSlot(_)
+            | ToolbarHit::LinkFillColor
+            | ToolbarHit::Eyedropper
+            | ToolbarHit::FontButton
+            | ToolbarHit::LoupeShape(_)
+            | ToolbarHit::LoupeBadgeToggle
+    ) {
+        draw_attr_item(pixmap, item, state, is_hovered, text, scale);
     }
 }
 

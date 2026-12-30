@@ -126,6 +126,12 @@ impl CanvasEditor {
         }
     }
 
+    /// Return `true` when the annotation color Eyedropper tool is explicitly active.
+    #[inline]
+    pub const fn eyedropper_active(&self) -> bool {
+        self.eyedropper_active
+    }
+
     /// Create an editor pre-populated with an existing [`AnnotationDoc`].
     pub fn with_doc(
         doc: AnnotationDoc,

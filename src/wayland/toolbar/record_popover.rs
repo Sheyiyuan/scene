@@ -3,16 +3,21 @@
 
 use std::path::PathBuf;
 
-use tiny_skia::{FillRule, Paint, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 use crate::{
     config::RecordConfig,
     record::{AudioMode, RecordFormat, RecordOptions},
     text::TextEngine,
     theme::{self, CONTROL_RADIUS, IconKind, rgba_tuple},
+    wayland::record_hud::format_badge_label,
 };
 
-use super::HitItem;
+use super::{
+    DELAY_PRESETS, DeckMode, HitItem, ToolbarHit, ToolbarLayout, ToolbarState,
+    deck::{self, CTRL_H, DECK_SUMMARY_X, ROW_Y, aa_paint, hairline_stroke},
+    deck_popovers,
+};
 
 /// Ordered format presets displayed in Record mode and the Record Settings popover.
 pub const RECORD_FORMATS: [RecordFormat; 4] = [
@@ -176,37 +181,85 @@ pub(super) fn draw_segmented_track(
     pixmap.stroke_path(&path, &border, &st, xf, None);
 }
 
-pub(super) fn draw_segment_pill(
+/// Linearly blend two RGBA8 palette colors by `t` in `0.0..=1.0`.
+#[inline]
+pub(super) fn lerp_rgba(a: [u8; 4], b: [u8; 4], t: f32) -> (u8, u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |ca: u8, cb: u8| {
+        (f32::from(ca) + (f32::from(cb) - f32::from(ca)) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    (
+        mix(a[0], b[0]),
+        mix(a[1], b[1]),
+        mix(a[2], b[2]),
+        mix(a[3], b[3]),
+    )
+}
+
+/// Draw a single smoothly sliding accent indicator pill inside a segmented control track.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_sliding_segment_pill(
+    pixmap: &mut Pixmap,
+    first_x: f32,
+    y: f32,
+    pill_w: f32,
+    pill_h: f32,
+    step_x: f32,
+    pos_idx: f32,
+    alpha: f32,
+    radius: f32,
+    scale: f32,
+) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.01 {
+        return;
+    }
+    let pal = theme::palette();
+    let xf = Transform::from_scale(scale, scale);
+    let x = first_x + pos_idx * step_x;
+    if let Some(path) = theme::rounded_rect_path(x, y, pill_w, pill_h, radius) {
+        let mut p = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        let pill_alpha = (f32::from(pal.accent[3]) * a).round().clamp(0.0, 255.0) as u8;
+        p.set_color_rgba8(pal.accent[0], pal.accent[1], pal.accent[2], pill_alpha);
+        pixmap.fill_path(&path, &p, FillRule::Winding, xf, None);
+    }
+}
+
+/// Draw an individual segment slot's optional hover fill and pill-overlap-blended label.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_segment_slot_label(
     pixmap: &mut Pixmap,
     item: HitItem,
     label: &str,
-    selected: bool,
+    active_weight: f32,
     is_hovered: bool,
     text: &mut TextEngine,
     scale: f32,
 ) {
     let pal = theme::palette();
     let xf = Transform::from_scale(scale, scale);
-    if (selected || is_hovered)
+    if is_hovered
+        && active_weight < 0.5
         && let Some(path) = theme::rounded_rect_path(item.x, item.y, item.w, item.h, 5.0)
     {
         let mut p = Paint {
             anti_alias: true,
             ..Paint::default()
         };
-        let c = if selected {
-            pal.accent
-        } else {
-            pal.surface_hover
-        };
-        p.set_color_rgba8(c[0], c[1], c[2], c[3]);
+        p.set_color_rgba8(
+            pal.surface_hover[0],
+            pal.surface_hover[1],
+            pal.surface_hover[2],
+            pal.surface_hover[3],
+        );
         pixmap.fill_path(&path, &p, FillRule::Winding, xf, None);
     }
-    let fg = if selected {
-        rgba_tuple(pal.on_accent)
-    } else {
-        rgba_tuple(pal.text_primary)
-    };
+    let fg = lerp_rgba(pal.text_primary, pal.on_accent, active_weight);
     text.draw_label_centered(
         pixmap, label, item.x, item.y, item.w, item.h, 10.5, true, fg, scale,
     );
@@ -293,4 +346,291 @@ pub(super) fn draw_record_option_pill(
         fg,
         scale,
     );
+}
+
+pub(super) fn draw_record_summary_pill(
+    pixmap: &mut Pixmap,
+    dx: f32,
+    dy: f32,
+    state: &ToolbarState,
+    hovered: Option<ToolbarHit>,
+    text: &mut TextEngine,
+    scale: f32,
+) {
+    let pal = theme::palette();
+    let xf = Transform::from_scale(scale, scale);
+    let px = (1.0 / scale.max(0.5)).max(0.8);
+    let sx = dx + DECK_SUMMARY_X;
+    let sy = dy + ROW_Y;
+    let (sw, sh) = (74.0_f32, CTRL_H);
+    let open = state.record.open;
+    let fmt_hov = hovered == Some(ToolbarHit::RecordSummaryFormat);
+    let fps_hov = hovered == Some(ToolbarHit::RecordSummaryFps);
+
+    let bg = if open {
+        pal.surface_active
+    } else {
+        pal.surface_inner
+    };
+    let border = if open || fmt_hov || fps_hov {
+        pal.border_strong
+    } else {
+        pal.border_subtle
+    };
+
+    if let Some(path) = theme::rounded_rect_path(sx, sy, sw, sh, CONTROL_RADIUS) {
+        pixmap.fill_path(&path, &aa_paint(bg), FillRule::Winding, xf, None);
+    }
+    let hover_hl = if fmt_hov && !open {
+        Some((sx + 1.0, 39.0))
+    } else if fps_hov && !open {
+        Some((sx + 40.0, 33.0))
+    } else {
+        None
+    };
+    if let Some((hx, hw)) = hover_hl
+        && let Some(hl) = theme::rounded_rect_path(hx, sy + 1.0, hw, sh - 2.0, 5.0)
+    {
+        pixmap.fill_path(
+            &hl,
+            &aa_paint(pal.surface_hover),
+            FillRule::Winding,
+            xf,
+            None,
+        );
+    }
+    if let Some(path) = theme::rounded_rect_path(sx, sy, sw, sh, CONTROL_RADIUS) {
+        pixmap.stroke_path(&path, &aa_paint(border), &hairline_stroke(scale), xf, None);
+    }
+    if let Some(inner_div) = Rect::from_xywh(dx + 191.0 - px * 0.5, sy + 5.0, px, sh - 10.0) {
+        pixmap.fill_rect(inner_div, &aa_paint(pal.sep), xf, None);
+    }
+
+    let fmt_fg = rgba_tuple(if open || fmt_hov {
+        pal.text_primary
+    } else {
+        pal.icon_default
+    });
+    text.draw_label_centered(
+        pixmap,
+        format_badge_label(state.record.format),
+        sx + 1.0,
+        sy,
+        39.0,
+        sh,
+        10.0,
+        true,
+        fmt_fg,
+        scale,
+    );
+
+    let fps_fg = rgba_tuple(if open || fps_hov {
+        pal.text_primary
+    } else {
+        pal.icon_default
+    });
+    let fps_label = format!("{}", state.record.fps);
+    text.draw_label_centered(
+        pixmap,
+        &fps_label,
+        dx + 192.0,
+        sy,
+        22.0,
+        sh,
+        10.0,
+        true,
+        fps_fg,
+        scale,
+    );
+    theme::draw_icon(
+        pixmap,
+        IconKind::ChevronDown,
+        dx + 217.5,
+        sy + sh * 0.5,
+        9.5,
+        rgba_tuple(pal.text_secondary),
+        scale,
+    );
+}
+
+pub(super) fn draw_compact_record_cta(
+    pixmap: &mut Pixmap,
+    item: HitItem,
+    state: &ToolbarState,
+    is_hovered: bool,
+    text: &mut TextEngine,
+    scale: f32,
+) {
+    let pal = theme::palette();
+    let xf = Transform::from_scale(scale, scale);
+    let fill = if is_hovered {
+        pal.record_coral_hover
+    } else {
+        pal.record_coral
+    };
+    if let Some(path) = theme::rounded_rect_path(item.x, item.y, item.w, item.h, CONTROL_RADIUS) {
+        pixmap.fill_path(&path, &aa_paint(fill), FillRule::Winding, xf, None);
+    }
+
+    let white = (255, 255, 255, 255);
+    if let Some(rem) = state.record_countdown_remaining {
+        let label = format!("{rem}s");
+        text.draw_label_centered(
+            pixmap, &label, item.x, item.y, item.w, item.h, 12.0, true, white, scale,
+        );
+    } else {
+        if let Some(dot) = PathBuilder::from_circle(item.x + 15.0, item.y + item.h * 0.5, 3.6) {
+            pixmap.fill_path(
+                &dot,
+                &aa_paint([255, 255, 255, 255]),
+                FillRule::Winding,
+                xf,
+                None,
+            );
+        }
+        text.draw_label_centered(
+            pixmap,
+            "录制",
+            item.x + 21.0,
+            item.y,
+            item.w - 25.0,
+            item.h,
+            11.5,
+            false,
+            white,
+            scale,
+        );
+    }
+}
+
+impl ToolbarLayout {
+    pub(crate) fn draw_deck_layer(
+        &self,
+        pixmap: &mut Pixmap,
+        state: &ToolbarState,
+        hovered: Option<ToolbarHit>,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
+        let mode_t = if state.deck_mode == DeckMode::Record {
+            1.0
+        } else {
+            0.0
+        };
+        self.draw_deck_layer_animated(pixmap, state, hovered, mode_t, text, scale);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_deck_layer_animated(
+        &self,
+        pixmap: &mut Pixmap,
+        state: &ToolbarState,
+        hovered: Option<ToolbarHit>,
+        mode_t: f32,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
+        if let Some(deck_rect) = self.deck_rect {
+            deck::draw_capture_deck(
+                pixmap,
+                deck_rect,
+                state,
+                hovered,
+                &self.items,
+                mode_t,
+                text,
+                scale,
+            );
+        }
+    }
+
+    pub(crate) fn draw_delay_popover_layer(
+        &self,
+        pixmap: &mut Pixmap,
+        state: &ToolbarState,
+        hovered: Option<ToolbarHit>,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
+        let (pos, alpha) = DELAY_PRESETS
+            .iter()
+            .position(|&s| s == state.delay.delay_secs)
+            .map_or((0.0, 0.0), |i| (i as f32, 1.0));
+        self.draw_delay_popover_layer_animated(pixmap, state, hovered, pos, alpha, text, scale);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_delay_popover_layer_animated(
+        &self,
+        pixmap: &mut Pixmap,
+        state: &ToolbarState,
+        hovered: Option<ToolbarHit>,
+        preset_pos: f32,
+        preset_alpha: f32,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
+        if let Some(dr) = self.delay_popover_rect {
+            deck_popovers::draw_delay_popover(
+                pixmap,
+                dr,
+                state,
+                hovered,
+                &self.items,
+                preset_pos,
+                preset_alpha,
+                text,
+                scale,
+            );
+        }
+    }
+
+    pub(crate) fn draw_record_popover_layer(
+        &self,
+        pixmap: &mut Pixmap,
+        state: &ToolbarState,
+        hovered: Option<ToolbarHit>,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
+        let fmt_pos = RECORD_FORMATS
+            .iter()
+            .position(|&f| f == state.record.format)
+            .unwrap_or(0) as f32;
+        let (fps_pos, fps_alpha) = RECORD_FPS_OPTIONS
+            .iter()
+            .position(|&f| f == state.record.fps)
+            .map_or((0.0, 0.0), |i| (i as f32, 1.0));
+        self.draw_record_popover_layer_animated(
+            pixmap, state, hovered, fmt_pos, fps_pos, fps_alpha, text, scale,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_record_popover_layer_animated(
+        &self,
+        pixmap: &mut Pixmap,
+        state: &ToolbarState,
+        hovered: Option<ToolbarHit>,
+        format_pos: f32,
+        fps_pos: f32,
+        fps_alpha: f32,
+        text: &mut TextEngine,
+        scale: f32,
+    ) {
+        if let Some(rr) = self.record_popover_rect {
+            deck_popovers::draw_record_popover(
+                pixmap,
+                rr,
+                state,
+                hovered,
+                &self.items,
+                format_pos,
+                fps_pos,
+                fps_alpha,
+                text,
+                scale,
+            );
+        }
+    }
 }

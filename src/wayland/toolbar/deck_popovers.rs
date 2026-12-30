@@ -14,7 +14,10 @@ use crate::{
 use super::{
     DeckMode, HitItem, POPOVER_GAP_Y, RECORD_FORMATS, RECORD_FPS_OPTIONS, ToolbarHit, ToolbarState,
     deck::{DECK_SUMMARY_X, DECK_TIMER_X, aa_paint, hairline_stroke},
-    record_popover::{draw_record_option_pill, draw_segment_pill, draw_segmented_track},
+    record_popover::{
+        draw_record_option_pill, draw_segment_slot_label, draw_segmented_track,
+        draw_sliding_segment_pill,
+    },
 };
 
 /// Maximum selectable delay timer duration in seconds (`0..=15`).
@@ -34,6 +37,10 @@ pub const RECORD_POPOVER_H: f32 = 114.0;
 
 const POP_EDGE_MARGIN: f32 = 10.0;
 const POP_PAD_X: f32 = 10.0;
+const STEPPER_BTN_SIZE: f32 = 24.0;
+const STEPPER_INPUT_W: f32 = 52.0;
+const STEPPER_GAP: f32 = 3.0;
+const STEPPER_TOTAL_W: f32 = STEPPER_BTN_SIZE * 2.0 + STEPPER_INPUT_W + STEPPER_GAP * 2.0;
 
 /// Read-only snapshot of the Delay Timer Popover state rendered by [`super::ToolbarLayout`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,18 +260,28 @@ pub(super) fn build_delay_popover_layout(
         });
     }
 
-    let row2_y = py + 44.0;
+    // Compact, tightly grouped right-aligned stepper: [− 24×24] 3px [52×24 input] 3px [+ 24×24].
+    let row2_y = py + 45.0;
+    let stepper_x = inner_x + inner_w - STEPPER_TOTAL_W;
     for (hit, dx, w) in [
-        (ToolbarHit::DelayStep(-1), 48.0, 26.0),
-        (ToolbarHit::DelayCustomInput, 78.0, 126.0),
-        (ToolbarHit::DelayStep(1), 208.0, 26.0),
+        (ToolbarHit::DelayStep(-1), 0.0, STEPPER_BTN_SIZE),
+        (
+            ToolbarHit::DelayCustomInput,
+            STEPPER_BTN_SIZE + STEPPER_GAP,
+            STEPPER_INPUT_W,
+        ),
+        (
+            ToolbarHit::DelayStep(1),
+            STEPPER_BTN_SIZE + STEPPER_GAP + STEPPER_INPUT_W + STEPPER_GAP,
+            STEPPER_BTN_SIZE,
+        ),
     ] {
         items.push(HitItem {
             hit,
-            x: inner_x + dx,
+            x: stepper_x + dx,
             y: row2_y,
             w,
-            h: 26.0,
+            h: STEPPER_BTN_SIZE,
         });
     }
 
@@ -343,6 +360,8 @@ pub(super) fn draw_delay_popover(
     state: &ToolbarState,
     hovered: Option<ToolbarHit>,
     items: &[HitItem],
+    preset_pos: f32,
+    preset_alpha: f32,
     text: &mut TextEngine,
     scale: f32,
 ) {
@@ -350,16 +369,30 @@ pub(super) fn draw_delay_popover(
     let (px, py, pw, ph) = rect;
     let inner_x = px + POP_PAD_X;
     let inner_w = pw - POP_PAD_X * 2.0;
+    let seg_gap = 2.0_f32;
+    let pill_w = (inner_w - 4.0 - seg_gap * 5.0) / 6.0;
 
     theme::draw_capsule(pixmap, px, py, pw, ph, PANEL_RADIUS, true, scale);
     draw_segmented_track(pixmap, inner_x, py + 10.0, inner_w, 26.0, 7.0, scale);
+    draw_sliding_segment_pill(
+        pixmap,
+        inner_x + 2.0,
+        py + 12.0,
+        pill_w,
+        22.0,
+        pill_w + seg_gap,
+        preset_pos,
+        preset_alpha,
+        5.0,
+        scale,
+    );
     text.draw_label_centered(
         pixmap,
         "自定义",
         inner_x,
-        py + 44.0,
+        py + 45.0,
         42.0,
-        26.0,
+        STEPPER_BTN_SIZE,
         11.0,
         false,
         rgba_tuple(pal.text_secondary),
@@ -370,20 +403,15 @@ pub(super) fn draw_delay_popover(
         let is_hov = hovered == Some(item.hit);
         match item.hit {
             ToolbarHit::DelayPreset(secs) => {
+                let idx = DELAY_PRESETS.iter().position(|&s| s == secs).unwrap_or(0) as f32;
+                let active_w =
+                    (1.0 - (preset_pos - idx).abs()).clamp(0.0, 1.0) * preset_alpha.clamp(0.0, 1.0);
                 let label = if secs == 0 {
                     "关".to_owned()
                 } else {
                     format!("{secs}s")
                 };
-                draw_segment_pill(
-                    pixmap,
-                    *item,
-                    &label,
-                    state.delay.delay_secs == secs,
-                    is_hov,
-                    text,
-                    scale,
-                );
+                draw_segment_slot_label(pixmap, *item, &label, active_w, is_hov, text, scale);
             }
             ToolbarHit::DelayStep(delta) => {
                 let disabled = (delta < 0 && state.delay.delay_secs == 0)
@@ -408,6 +436,9 @@ pub(super) fn draw_record_popover(
     state: &ToolbarState,
     hovered: Option<ToolbarHit>,
     items: &[HitItem],
+    format_pos: f32,
+    fps_pos: f32,
+    fps_alpha: f32,
     text: &mut TextEngine,
     scale: f32,
 ) {
@@ -419,6 +450,8 @@ pub(super) fn draw_record_popover(
     let inner_w = pw - POP_PAD_X * 2.0;
     let seg_x0 = inner_x + 36.0;
     let seg_w = inner_w - 36.0;
+    let seg_gap = 2.0_f32;
+    let pill_w = (seg_w - 4.0 - seg_gap * 3.0) / 4.0;
 
     theme::draw_capsule(pixmap, px, py, pw, ph, PANEL_RADIUS, true, scale);
     for (label, row_y) in [("格式", py + 10.0), ("帧率", py + 42.0)] {
@@ -436,6 +469,30 @@ pub(super) fn draw_record_popover(
         );
         draw_segmented_track(pixmap, seg_x0, row_y, seg_w, 26.0, 7.0, scale);
     }
+    draw_sliding_segment_pill(
+        pixmap,
+        seg_x0 + 2.0,
+        py + 12.0,
+        pill_w,
+        22.0,
+        pill_w + seg_gap,
+        format_pos,
+        1.0,
+        5.0,
+        scale,
+    );
+    draw_sliding_segment_pill(
+        pixmap,
+        seg_x0 + 2.0,
+        py + 44.0,
+        pill_w,
+        22.0,
+        pill_w + seg_gap,
+        fps_pos,
+        fps_alpha,
+        5.0,
+        scale,
+    );
 
     if let Some(div) = Rect::from_xywh(inner_x, py + 73.0, inner_w, px_line) {
         pixmap.fill_rect(div, &aa_paint(pal.sep), xf, None);
@@ -445,26 +502,28 @@ pub(super) fn draw_record_popover(
     for item in items {
         let is_hov = hovered == Some(item.hit);
         match item.hit {
-            ToolbarHit::RecordFormat(fmt) => draw_segment_pill(
-                pixmap,
-                *item,
-                format_badge_label(fmt),
-                state.record.format == fmt,
-                is_hov,
-                text,
-                scale,
-            ),
-            ToolbarHit::RecordFps(fps) => {
-                let label = format!("{fps}");
-                draw_segment_pill(
+            ToolbarHit::RecordFormat(fmt) => {
+                let idx = RECORD_FORMATS.iter().position(|&f| f == fmt).unwrap_or(0) as f32;
+                let active_w = (1.0 - (format_pos - idx).abs()).clamp(0.0, 1.0);
+                draw_segment_slot_label(
                     pixmap,
                     *item,
-                    &label,
-                    state.record.fps == fps,
+                    format_badge_label(fmt),
+                    active_w,
                     is_hov,
                     text,
                     scale,
                 );
+            }
+            ToolbarHit::RecordFps(fps) => {
+                let idx = RECORD_FPS_OPTIONS
+                    .iter()
+                    .position(|&f| f == fps)
+                    .unwrap_or(0) as f32;
+                let active_w =
+                    (1.0 - (fps_pos - idx).abs()).clamp(0.0, 1.0) * fps_alpha.clamp(0.0, 1.0);
+                let label = format!("{fps}");
+                draw_segment_slot_label(pixmap, *item, &label, active_w, is_hov, text, scale);
             }
             ToolbarHit::RecordSystemAudio => draw_record_option_pill(
                 pixmap,
@@ -588,8 +647,8 @@ fn draw_delay_input_box(
     };
     let font_size = 11.5_f32;
     let (tw, _) = text.measure_label(display, font_size, true);
-    let val_box_w = item.w - 22.0;
-    let text_x = item.x + (val_box_w - tw).max(6.0) * 0.5;
+    let val_box_w = item.w - 17.0;
+    let text_x = item.x + (val_box_w - tw).max(4.0) * 0.5;
     if !display.is_empty() {
         text.draw_label_centered(
             pixmap,
@@ -609,9 +668,9 @@ fn draw_delay_input_box(
         let caret_x = if display.is_empty() {
             item.x + val_box_w * 0.5
         } else {
-            (text_x + tw + 1.5).min(item.x + val_box_w - 3.0)
+            (text_x + tw + 1.5).min(item.x + val_box_w - 2.0)
         };
-        if let Some(caret) = Rect::from_xywh(caret_x, item.y + 6.0, 1.4, item.h - 12.0) {
+        if let Some(caret) = Rect::from_xywh(caret_x, item.y + 5.0, 1.4, item.h - 10.0) {
             pixmap.fill_rect(caret, &aa_paint(pal.accent), xf, None);
         }
     }
@@ -619,15 +678,25 @@ fn draw_delay_input_box(
     text.draw_label_centered(
         pixmap,
         "s",
-        item.x + item.w - 22.0,
+        item.x + item.w - 17.0,
         item.y,
-        18.0,
+        14.0,
         item.h,
         10.5,
         true,
         rgba_tuple(pal.text_muted),
         scale,
     );
+}
+
+/// Concise CTA label for the Delay Timer Popover (zero parenthetical hints).
+pub(crate) fn delay_cta_label(mode: DeckMode, delay_secs: u8) -> String {
+    match (mode, delay_secs > 0) {
+        (DeckMode::Photo, true) => format!("{delay_secs}s 后重新截取当前画面"),
+        (DeckMode::Photo, false) => "延时重抓".to_owned(),
+        (DeckMode::Record, true) => format!("{delay_secs}s 后开始录制"),
+        (DeckMode::Record, false) => "延时录制".to_owned(),
+    }
 }
 
 fn draw_delay_cta(
@@ -641,7 +710,8 @@ fn draw_delay_cta(
     let pal = theme::palette();
     let xf = Transform::from_scale(scale, scale);
     let secs = state.delay.delay_secs;
-    let (fill, border, fg, label) = match (state.deck_mode, secs > 0) {
+    let label = delay_cta_label(state.deck_mode, secs);
+    let (fill, border, fg) = match (state.deck_mode, secs > 0) {
         (DeckMode::Photo, true) => (
             if is_hovered {
                 pal.accent_hover
@@ -650,13 +720,11 @@ fn draw_delay_cta(
             },
             None,
             rgba_tuple(pal.on_accent),
-            format!("{secs}s 后重新截取当前画面"),
         ),
-        (DeckMode::Photo, false) => (
+        (DeckMode::Photo, false) | (DeckMode::Record, false) => (
             pal.surface_inner,
             Some(pal.border_subtle),
             rgba_tuple(pal.text_muted),
-            "请选择延时秒数（或滚轮调节）".to_owned(),
         ),
         (DeckMode::Record, true) => (
             if is_hovered {
@@ -666,13 +734,6 @@ fn draw_delay_cta(
             },
             None,
             (255, 255, 255, 255),
-            format!("{secs}s 后开始录制"),
-        ),
-        (DeckMode::Record, false) => (
-            pal.surface_inner,
-            Some(pal.border_subtle),
-            rgba_tuple(pal.text_muted),
-            "录制前无倒计时".to_owned(),
         ),
     };
 

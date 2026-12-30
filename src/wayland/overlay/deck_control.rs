@@ -194,8 +194,9 @@ impl CaptureOverlay {
         true
     }
 
-    /// Apply a scroll-wheel delta over `CaptureDeck` quick-adjust targets (`DeckTimerToggle`,
-    /// `RecordSummaryFormat`, `RecordSummaryFps`).
+    /// Apply a scroll-wheel delta over `CaptureDeck` & Delay Popover quick-adjust targets
+    /// (`DeckTimerToggle`, `DelayCustomInput`, `DelayStep`, `RecordSummaryFormat`,
+    /// `RecordSummaryFps`).
     ///
     /// Accumulates fractional axis steps and emits at most one discrete step per notch to prevent
     /// runaway multi-step jumps.
@@ -206,6 +207,8 @@ impl CaptureOverlay {
         if !matches!(
             hit,
             ToolbarHit::DeckTimerToggle
+                | ToolbarHit::DelayCustomInput
+                | ToolbarHit::DelayStep(_)
                 | ToolbarHit::RecordSummaryFormat
                 | ToolbarHit::RecordSummaryFps
         ) {
@@ -224,9 +227,18 @@ impl CaptureOverlay {
         *accum = 0.0;
 
         let changed = match hit {
-            ToolbarHit::DeckTimerToggle => {
-                self.delay_popover.input_focused = false;
-                self.delay_popover.step(delta)
+            ToolbarHit::DeckTimerToggle
+            | ToolbarHit::DelayCustomInput
+            | ToolbarHit::DelayStep(_) => {
+                let keep_focus =
+                    hit == ToolbarHit::DelayCustomInput && self.delay_popover.input_focused;
+                let changed = self.delay_popover.step(delta);
+                if keep_focus {
+                    self.reset_delay_caret_blink();
+                } else {
+                    self.delay_popover.input_focused = false;
+                }
+                changed
             }
             ToolbarHit::RecordSummaryFormat => self.record_popover.cycle_format(delta),
             ToolbarHit::RecordSummaryFps => self.record_popover.step_fps(delta),
