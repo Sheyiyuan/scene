@@ -10,7 +10,7 @@ use crate::{
     clipboard::ClipboardContent,
     diagnostics,
     protocol::{CaptureCommand, CaptureDelivery, CaptureMode},
-    vision::{self, QrKind},
+    vision,
 };
 
 use super::{
@@ -19,8 +19,8 @@ use super::{
 };
 use crate::wayland::{DaemonState, LiveFreezeAction, overlay::CaptureOverlay};
 
-const STATUS_SHORT: Duration = Duration::from_millis(1200);
-const STATUS_MEDIUM: Duration = Duration::from_millis(1800);
+const STATUS_SHORT: Duration = Duration::from_millis(1400);
+const STATUS_MEDIUM: Duration = Duration::from_millis(2200);
 const STATUS_ERROR: Duration = Duration::from_millis(2400);
 
 impl DaemonState {
@@ -138,19 +138,12 @@ impl DaemonState {
             .map(|h| h.content.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let is_single_url = hits.len() == 1 && hits[0].kind == QrKind::Url;
         self.write_clipboard(ClipboardContent::Text(payload), serial);
         eprintln!("scene: decoded {} QR hit(s) from overlay", hits.len());
-        diagnostics::notify_desktop(
-            "Scene · 二维码识别",
-            if is_single_url {
-                "已复制链接到剪贴板"
-            } else {
-                "已复制二维码内容到剪贴板"
-            },
-            "edit-copy",
-        );
-        self.close_overlay();
+        if let Some(ov) = &mut self.overlay {
+            ov.ocr_status = Some(TransientStatus::timed("已复制到剪贴板", STATUS_MEDIUM));
+            ov.mark_all_dirty();
+        }
     }
 
     /// Handle a left-click on the overlay's floating auto-QR pill.
@@ -164,19 +157,12 @@ impl DaemonState {
         };
         match hit {
             QrPillHit::Copy => {
-                let is_url = primary.kind == QrKind::Url;
                 self.write_clipboard(ClipboardContent::Text(primary.content), serial);
                 eprintln!("scene: copied QR payload from auto-QR pill");
-                diagnostics::notify_desktop(
-                    "Scene · 二维码识别",
-                    if is_url {
-                        "已复制链接到剪贴板"
-                    } else {
-                        "已复制二维码内容到剪贴板"
-                    },
-                    "edit-copy",
-                );
-                self.close_overlay();
+                if let Some(ov) = &mut self.overlay {
+                    ov.ocr_status = Some(TransientStatus::timed("已复制到剪贴板", STATUS_MEDIUM));
+                    ov.mark_all_dirty();
+                }
             }
             QrPillHit::OpenUrl => match open_url_detached(&primary.content) {
                 Ok(()) => {
@@ -253,14 +239,9 @@ impl DaemonState {
             .map(|h| h.content.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let label = if hits.len() == 1 && hits[0].kind == QrKind::Url {
-            "已复制链接"
-        } else {
-            "已复制二维码"
-        };
         self.write_clipboard(ClipboardContent::Text(payload), serial);
         if let Some(pin) = self.pins.iter_mut().find(|p| p.id == pin_id) {
-            pin.vision_status = Some(TransientStatus::timed(label, STATUS_MEDIUM));
+            pin.vision_status = Some(TransientStatus::timed("已复制到剪贴板", STATUS_MEDIUM));
             pin.mark_dirty();
         }
     }
@@ -286,7 +267,7 @@ impl DaemonState {
             if let Some(ov) = &mut pin.ocr_overlay {
                 ov.mark_copied(block_idx, Instant::now());
             }
-            pin.vision_status = Some(TransientStatus::timed("已复制", STATUS_SHORT));
+            pin.vision_status = Some(TransientStatus::timed("已复制到剪贴板", STATUS_SHORT));
             pin.mark_dirty();
         }
     }
@@ -310,12 +291,11 @@ impl DaemonState {
                         let chars = res.text.chars().count();
                         self.write_clipboard(ClipboardContent::Text(res.text), serial);
                         eprintln!("scene: overlay OCR copied {chars} char(s)");
-                        diagnostics::notify_desktop(
-                            "Scene · 文字识别",
-                            "已复制识别文字到剪贴板",
-                            "edit-copy",
-                        );
-                        self.close_overlay();
+                        if let Some(ov) = &mut self.overlay {
+                            ov.ocr_status =
+                                Some(TransientStatus::timed("已复制到剪贴板", STATUS_MEDIUM));
+                            ov.mark_all_dirty();
+                        }
                     }
                     Ok(_) => {
                         if let Some(ov) = &mut self.overlay {
@@ -360,7 +340,7 @@ impl DaemonState {
                                 flipped_h,
                             ));
                             pin.vision_status =
-                                Some(TransientStatus::timed("已复制全部文字", STATUS_MEDIUM));
+                                Some(TransientStatus::timed("已复制到剪贴板", STATUS_MEDIUM));
                             pin.mark_dirty();
                         }
                         self.refresh_cursor_at_last_pointer();
