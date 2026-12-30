@@ -79,6 +79,7 @@ use crate::{
     annotate::{AnnotationDoc, AnnotationStyle, PersistedStyle},
     clipboard::WaylandClipboard,
     config::{AppConfig, ThemePreference},
+    fast_capture::FastCaptureRouter,
     history::{HistoryKind, HistoryStore},
     image_io::RgbaImage,
     ime::CaretRectLogical,
@@ -249,6 +250,7 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
 
         keymap,
         app_config,
+        fast_capture: FastCaptureRouter::new(),
         session: CaptureSession::new(),
         reauth_attempted_topology: None,
         low_res_stream_notified: false,
@@ -395,6 +397,7 @@ pub struct DaemonState {
 
     keymap: Keymap,
     app_config: AppConfig,
+    fast_capture: FastCaptureRouter,
     session: CaptureSession,
     reauth_attempted_topology: Option<Vec<(i32, i32, i32, i32)>>,
     low_res_stream_notified: bool,

@@ -74,12 +74,29 @@ pub enum ThemePreference {
     Light,
 }
 
+/// Preferred static screenshot capture backend (`"auto"`, `"wlr"`, `"kwin"`, or `"portal"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureBackendPreference {
+    /// Automatic priority routing: `zwlr_screencopy_manager_v1` -> `org.kde.KWin.ScreenShot2` -> `ScreenCast`.
+    #[default]
+    Auto,
+    /// Prefer `zwlr_screencopy_manager_v1`, falling back to `ScreenCast` if unavailable.
+    Wlr,
+    /// Prefer `org.kde.KWin.ScreenShot2`, falling back to `ScreenCast` if unavailable.
+    Kwin,
+    /// Always use the XDG Desktop Portal `ScreenCast` PipeWire session.
+    Portal,
+}
+
 /// Static screenshot capture preferences.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CaptureConfig {
     /// Whether static screenshots include the system mouse cursor (default `false`).
     pub show_cursor: bool,
+    /// Static capture backend preference (`"auto"`, `"wlr"`, `"kwin"`, or `"portal"`).
+    pub backend: CaptureBackendPreference,
 }
 
 /// Screen recording preferences.
@@ -445,5 +462,30 @@ mod tests {
         assert_eq!(custom.ocr.model_dir_str(), None);
         assert!(custom.ocr.auto_download);
         assert!(!custom.ocr.auto_detect_qr);
+    }
+
+    #[test]
+    fn parse_capture_backend_preference_and_defaults() {
+        let def = AppConfig::from_toml_str("").unwrap();
+        assert_eq!(def.capture.backend, CaptureBackendPreference::Auto);
+
+        let wlr = AppConfig::from_toml_str("[capture]\nbackend = \"wlr\"\n").unwrap();
+        assert_eq!(wlr.capture.backend, CaptureBackendPreference::Wlr);
+
+        let kwin = AppConfig::from_toml_str("[capture]\nbackend = \"kwin\"\n").unwrap();
+        assert_eq!(kwin.capture.backend, CaptureBackendPreference::Kwin);
+
+        let portal = AppConfig::from_toml_str("[capture]\nbackend = \"portal\"\n").unwrap();
+        assert_eq!(portal.capture.backend, CaptureBackendPreference::Portal);
+
+        let auto = AppConfig::from_toml_str("[capture]\nbackend = \"auto\"\n").unwrap();
+        assert_eq!(auto.capture.backend, CaptureBackendPreference::Auto);
+
+        // Legacy configs without `backend` remain backward compatible.
+        let legacy = AppConfig::from_toml_str("[capture]\nshow_cursor = true\n").unwrap();
+        assert!(legacy.capture.show_cursor);
+        assert_eq!(legacy.capture.backend, CaptureBackendPreference::Auto);
+
+        assert!(AppConfig::from_toml_str("[capture]\nbackend = \"x11\"\n").is_err());
     }
 }

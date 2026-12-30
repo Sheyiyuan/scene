@@ -5,6 +5,7 @@ use skypath_core::{DisplayInfo, ScreenRect};
 use wayland_client::protocol::wl_output;
 
 use crate::{
+    fast_capture::FastOutputTarget,
     geometry::{MonitorRect, RectI},
     image_io::RgbaImage,
     session::detect_combined_workspace,
@@ -85,6 +86,102 @@ impl DaemonState {
         }
         monitors.first().map(|(_, rect, _)| *rect)
     }
+
+    pub(super) fn collect_fast_output_targets(
+        &self,
+        output_entries: &[(wl_output::WlOutput, OutputDescriptor)],
+    ) -> Vec<FastOutputTarget> {
+        output_entries
+            .iter()
+            .map(|(output, desc)| {
+                let name = self
+                    .output_state
+                    .info(output)
+                    .and_then(|info| info.name)
+                    .unwrap_or_default();
+                let logical_w = desc.rect.width.max(1) as u32;
+                let logical_h = desc.rect.height.max(1) as u32;
+                let scale = desc
+                    .scale
+                    .filter(|s| s.is_finite() && *s > 0.1)
+                    .unwrap_or(1.0);
+                FastOutputTarget {
+                    name,
+                    rect: desc.rect,
+                    logical_w,
+                    logical_h,
+                    scale,
+                }
+            })
+            .collect()
+    }
+
+    /// Capture static full-resolution frames across all displays.
+    ///
+    /// Tries zero-prompt fast capture (`zwlr_screencopy_manager_v1` -> `org.kde.KWin.ScreenShot2`)
+    /// first according to `[capture] backend`, and seamlessly falls back to the persistent
+    /// `ScreenCast` PipeWire session when fast capture is unavailable or disabled.
+    pub(super) fn capture_static_slices(
+        &mut self,
+        allow_reauth: bool,
+        show_cursor: bool,
+    ) -> Result<StaticCaptureResult, String> {
+        let output_entries = self.collect_output_descriptors();
+        let targets = self.collect_fast_output_targets(&output_entries);
+        let backend_pref = self.app_config.capture.backend;
+        if let Some((_backend, frames)) =
+            self.fast_capture
+                .capture_static(&targets, show_cursor, backend_pref)
+        {
+            let slices = frames
+                .into_iter()
+                .map(|frame| PreparedMonitorSlice {
+                    display: frame.display,
+                    output_index: Some(frame.output_index),
+                    image: frame.image,
+                })
+                .collect();
+            return Ok(StaticCaptureResult {
+                output_entries,
+                slices,
+                was_sliced: false,
+            });
+        }
+
+        let output_descs: Vec<OutputDescriptor> = output_entries.iter().map(|(_, d)| *d).collect();
+        let monitor_rects: Vec<MonitorRect> = output_descs.iter().map(|d| d.rect).collect();
+        let topology_key = monitor_topology_key(&monitor_rects);
+        let effective_allow_reauth =
+            allow_reauth && self.reauth_attempted_topology.as_ref() != Some(&topology_key);
+
+        let (captures, reauthed) = self
+            .session
+            .capture_all_displays_with_cursor(&monitor_rects, effective_allow_reauth, show_cursor)
+            .map_err(|e| format!("screen capture failed: {e}"))?;
+        if reauthed {
+            self.reauth_attempted_topology = Some(topology_key);
+        }
+
+        let raw_displays: Vec<(DisplayInfo, RgbaImage)> = captures
+            .into_iter()
+            .map(|cap| {
+                let img = RgbaImage::from_raw_frame(&cap.frame);
+                (cap.display, img)
+            })
+            .collect();
+        let (slices, was_sliced) = prepare_display_slices(raw_displays, &output_descs);
+        Ok(StaticCaptureResult {
+            output_entries,
+            slices,
+            was_sliced,
+        })
+    }
+}
+
+pub(super) struct StaticCaptureResult {
+    pub(super) output_entries: Vec<(wl_output::WlOutput, OutputDescriptor)>,
+    pub(super) slices: Vec<PreparedMonitorSlice>,
+    pub(super) was_sliced: bool,
 }
 
 /// Pure geometry metadata extracted from a Wayland `wl_output` for deterministic matching and

@@ -2382,6 +2382,8 @@ dependencies = [
  "toml 0.8.23",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-wlr",
+ "zbus",
 ]
 
 [[package]]

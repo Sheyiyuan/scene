@@ -3,7 +3,6 @@
 use std::time::Duration;
 
 use calloop::timer::{TimeoutAction, Timer};
-use skypath_core::DisplayInfo;
 use smithay_client_toolkit::{
     compositor::Region,
     shell::{
@@ -14,13 +13,9 @@ use smithay_client_toolkit::{
 use wayland_client::Proxy;
 use wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ChangeCause;
 
-use crate::{diagnostics, geometry::MonitorRect, image_io::RgbaImage};
+use crate::diagnostics;
 
-use super::{
-    ActiveTextTarget, DaemonState, LiveFreezeAction,
-    multi_monitor::{OutputDescriptor, prepare_display_slices},
-    overlay::OverlayPointerOutcome,
-};
+use super::{ActiveTextTarget, DaemonState, LiveFreezeAction, overlay::OverlayPointerOutcome};
 
 /// Update a layer surface's `zwlr_layer_shell_v1` layer when the bound global supports v2+.
 pub(super) fn set_layer_if_supported(layer_surf: &LayerSurface, target: Layer) {
@@ -168,43 +163,28 @@ impl DaemonState {
             return;
         }
 
-        let output_entries = self.collect_output_descriptors();
-        let output_descs: Vec<OutputDescriptor> = output_entries.iter().map(|(_, d)| *d).collect();
-        let monitor_rects: Vec<MonitorRect> = output_descs.iter().map(|d| d.rect).collect();
-
         let show_cursor = self
             .overlay
             .as_ref()
             .map_or(self.capture_show_cursor, |ov| ov.capture_show_cursor);
-        let captures =
-            match self
-                .session
-                .capture_all_displays_with_cursor(&monitor_rects, false, show_cursor)
-            {
-                Ok((caps, _)) => caps,
-                Err(err) => {
-                    eprintln!("scene: live frame capture failed: {err}");
-                    if let Some(ov) = &mut self.overlay
-                        && ov.session_id == expected_session_id
-                    {
-                        ov.capturing_live_frame = false;
-                        ov.live_mode = false;
-                        ov.mark_all_dirty();
-                    }
-                    self.sync_overlay_live_input_regions();
-                    self.refresh_cursor_at_last_pointer();
-                    return;
+        let captured = match self.capture_static_slices(false, show_cursor) {
+            Ok(res) => res,
+            Err(err) => {
+                eprintln!("scene: live frame capture failed: {err}");
+                if let Some(ov) = &mut self.overlay
+                    && ov.session_id == expected_session_id
+                {
+                    ov.capturing_live_frame = false;
+                    ov.live_mode = false;
+                    ov.mark_all_dirty();
                 }
-            };
-
-        let raw_displays: Vec<(DisplayInfo, RgbaImage)> = captures
-            .into_iter()
-            .map(|cap| {
-                let img = RgbaImage::from_raw_frame(&cap.frame);
-                (cap.display, img)
-            })
-            .collect();
-        let (slices, _) = prepare_display_slices(raw_displays, &output_descs);
+                self.sync_overlay_live_input_regions();
+                self.refresh_cursor_at_last_pointer();
+                return;
+            }
+        };
+        let output_entries = captured.output_entries;
+        let slices = captured.slices;
 
         if let Some(ov) = &mut self.overlay
             && ov.session_id == expected_session_id
@@ -384,16 +364,8 @@ impl DaemonState {
             return;
         }
 
-        let output_entries = self.collect_output_descriptors();
-        let output_descs: Vec<OutputDescriptor> = output_entries.iter().map(|(_, d)| *d).collect();
-        let monitor_rects: Vec<MonitorRect> = output_descs.iter().map(|d| d.rect).collect();
-
-        let captures = match self.session.capture_all_displays_with_cursor(
-            &monitor_rects,
-            false,
-            next_show_cursor,
-        ) {
-            Ok((caps, _)) => caps,
+        let captured = match self.capture_static_slices(false, next_show_cursor) {
+            Ok(res) => res,
             Err(err) => {
                 // Revert gracefully without closing the overlay (e.g. user cancelled portal auth).
                 eprintln!("scene: photo cursor toggle recapture failed: {err}");
@@ -407,15 +379,8 @@ impl DaemonState {
                 return;
             }
         };
-
-        let raw_displays: Vec<(DisplayInfo, RgbaImage)> = captures
-            .into_iter()
-            .map(|cap| {
-                let img = RgbaImage::from_raw_frame(&cap.frame);
-                (cap.display, img)
-            })
-            .collect();
-        let (slices, _) = prepare_display_slices(raw_displays, &output_descs);
+        let output_entries = captured.output_entries;
+        let slices = captured.slices;
 
         if let Some(ov) = &mut self.overlay
             && ov.session_id == expected_session_id

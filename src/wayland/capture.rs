@@ -36,10 +36,7 @@ struct PendingDelayRecapture {
 
 use super::{
     DaemonState,
-    multi_monitor::{
-        OutputDescriptor, PreparedDisplay, best_display_for_rect, monitor_topology_key,
-        prepare_display_slices,
-    },
+    multi_monitor::{PreparedDisplay, best_display_for_rect},
     overlay::{CaptureOverlay, OverlayMonitor},
     pin::PIN_SHADOW_PAD,
 };
@@ -73,6 +70,7 @@ impl DaemonState {
         self.close_overlay();
         self.reauth_attempted_topology = None;
         self.low_res_stream_notified = false;
+        self.fast_capture.reset_cache();
         self.session.reset_all(true);
         match self.session.reauthorize() {
             Ok(displays) => {
@@ -377,42 +375,23 @@ impl DaemonState {
         &mut self,
         show_cursor: bool,
     ) -> Result<(Vec<PreparedDisplay>, usize, bool), String> {
-        let output_entries = self.collect_output_descriptors();
-        let output_descs: Vec<OutputDescriptor> = output_entries.iter().map(|(_, d)| *d).collect();
-        let monitor_rects: Vec<MonitorRect> = output_descs.iter().map(|d| d.rect).collect();
-        let topology_key = monitor_topology_key(&monitor_rects);
-        let allow_reauth = self.reauth_attempted_topology.as_ref() != Some(&topology_key);
-
-        let (captures, reauthed) = self
-            .session
-            .capture_all_displays_with_cursor(&monitor_rects, allow_reauth, show_cursor)
-            .map_err(|e| format!("screen capture failed: {e}"))?;
-        if reauthed {
-            self.reauth_attempted_topology = Some(topology_key);
-        }
-
-        let raw_displays: Vec<(DisplayInfo, RgbaImage)> = captures
-            .into_iter()
-            .map(|cap| {
-                let img = RgbaImage::from_raw_frame(&cap.frame);
-                (cap.display, img)
-            })
-            .collect();
-        let (slices, was_sliced) = prepare_display_slices(raw_displays, &output_descs);
-        let prepared: Vec<PreparedDisplay> = slices
+        let captured = self.capture_static_slices(true, show_cursor)?;
+        let total_outputs = captured.output_entries.len();
+        let prepared: Vec<PreparedDisplay> = captured
+            .slices
             .into_iter()
             .map(|slice| PreparedDisplay {
                 display: slice.display,
                 output: slice
                     .output_index
-                    .and_then(|i| output_entries.get(i).map(|(o, _)| o.clone())),
+                    .and_then(|i| captured.output_entries.get(i).map(|(o, _)| o.clone())),
                 image: slice.image,
             })
             .collect();
-        if was_sliced {
+        if captured.was_sliced {
             self.warn_if_low_res_combined_stream(&prepared);
         }
-        Ok((prepared, output_entries.len(), was_sliced))
+        Ok((prepared, total_outputs, captured.was_sliced))
     }
 
     fn build_overlay_monitors(
