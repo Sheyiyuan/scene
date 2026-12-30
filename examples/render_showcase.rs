@@ -21,7 +21,7 @@ use scene::{
             ColorChannel, DeckMode, DelayPopoverState, RecordPopoverState, ToolbarLayout,
             ToolbarMode, ToolbarState, rgb_to_hsv,
         },
-        vision::compute_qr_pill_layout,
+        vision::{compute_qr_pill_layout_for_crop, draw_qr_brackets},
     },
 };
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
@@ -230,7 +230,7 @@ fn draw_mock_desktop(
     }
     text.draw_label(
         pixmap,
-        "Scene · Wayland Workbench",
+        "Scene · Wayland",
         16.0,
         7.0,
         0.0,
@@ -678,9 +678,11 @@ fn render_mode(mode: ThemeMode, out_path: &Path, qr_img: Option<&RgbaImage>) {
     );
     let _ = layout.draw(&mut pixmap, &tb_state, None, &mut text, SCALE);
 
-    // 8. Real Auto-QR Detection + Real QrPillLayout rendered by Scene!
+    // 8. Real Auto-QR Detection + Real 4-corner QR Scanner Brackets + Real QrPillLayout!
     let qr_hits = decode_qr_rgba(&crop_img);
     if let Some(primary) = qr_hits.first() {
+        let crop_size = (crop_img.width, crop_img.height);
+        draw_qr_brackets(&mut pixmap, &qr_hits, sel, crop_size, SCALE);
         let mut avoid = vec![(dim_x, dim_y, dim_w, dim_h)];
         if let Some(r) = layout.deck_rect {
             avoid.push(r);
@@ -689,7 +691,14 @@ fn render_mode(mode: ThemeMode, out_path: &Path, qr_img: Option<&RgbaImage>) {
         if let Some(r) = layout.attr_rect {
             avoid.push(r);
         }
-        let qr_pill = compute_qr_pill_layout(primary, sel, LOGICAL_W, LOGICAL_H, &avoid);
+        let qr_pill = compute_qr_pill_layout_for_crop(
+            primary,
+            sel,
+            Some(crop_size),
+            LOGICAL_W,
+            LOGICAL_H,
+            &avoid,
+        );
         qr_pill.draw(
             &mut pixmap,
             None,

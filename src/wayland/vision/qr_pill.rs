@@ -1,6 +1,6 @@
 //! Flat-minimal dual-theme floating QR action pill for the capture overlay.
 
-use tiny_skia::{FillRule, Paint, Pixmap, Rect, Transform};
+use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 use crate::{
     geometry::RectI,
@@ -157,6 +157,120 @@ impl QrPillLayout {
     }
 }
 
+/// Map a [`QrHit::px_rect`] from cropped physical pixels `(crop_w, crop_h)` into monitor logical coordinates.
+pub fn qr_hit_logical_rect(
+    hit: &QrHit,
+    sel_rect: RectI,
+    crop_size: (u32, u32),
+) -> Option<(f32, f32, f32, f32)> {
+    let (cw, ch) = crop_size;
+    if cw == 0 || ch == 0 || sel_rect.w == 0 || sel_rect.h == 0 {
+        return None;
+    }
+    let [x0, y0, x1, y1] = hit.px_rect;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let sx = sel_rect.w as f32 / cw as f32;
+    let sy = sel_rect.h as f32 / ch as f32;
+    Some((
+        sel_rect.x as f32 + x0 as f32 * sx,
+        sel_rect.y as f32 + y0 as f32 * sy,
+        (x1 - x0) as f32 * sx,
+        (y1 - y0) as f32 * sy,
+    ))
+}
+
+/// Draw crisp, restrained 4-corner scanner brackets around every detected QR code inside `sel_rect`.
+///
+/// Preview-only overlay chrome; never baked into copied or saved images.
+pub fn draw_qr_brackets(
+    pixmap: &mut Pixmap,
+    hits: &[QrHit],
+    sel_rect: RectI,
+    crop_size: (u32, u32),
+    scale: f32,
+) {
+    if hits.is_empty() {
+        return;
+    }
+    let pal = theme::palette();
+    let xf = Transform::from_scale(scale, scale);
+    let halo_stroke = Stroke {
+        width: 4.0,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    let fg_stroke = Stroke {
+        width: 2.2,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    let mut halo_paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    halo_paint.set_color_rgba8(
+        pal.selection_outer[0],
+        pal.selection_outer[1],
+        pal.selection_outer[2],
+        175,
+    );
+    let mut fg_paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    // Restrained emerald scanner bracket: clearly distinct from both white QR cards and red annotations.
+    fg_paint.set_color_rgba8(16, 185, 129, 245);
+
+    let min_x = sel_rect.x as f32 + 2.0;
+    let min_y = sel_rect.y as f32 + 2.0;
+    let max_x = sel_rect.right() as f32 - 2.0;
+    let max_y = sel_rect.bottom() as f32 - 2.0;
+
+    for hit in hits {
+        let Some((qx, qy, qw, qh)) = qr_hit_logical_rect(hit, sel_rect, crop_size) else {
+            continue;
+        };
+        let pad = 5.0_f32;
+        let x0 = (qx - pad).clamp(min_x, max_x);
+        let y0 = (qy - pad).clamp(min_y, max_y);
+        let x1 = (qx + qw + pad).clamp(min_x, max_x);
+        let y1 = (qy + qh + pad).clamp(min_y, max_y);
+        let bw = x1 - x0;
+        let bh = y1 - y0;
+        if bw < 10.0 || bh < 10.0 {
+            continue;
+        }
+        let arm = (bw.min(bh) * 0.22).clamp(10.0, 18.0);
+
+        let mut pb = PathBuilder::new();
+        // Top-left
+        pb.move_to(x0, y0 + arm);
+        pb.line_to(x0, y0);
+        pb.line_to(x0 + arm, y0);
+        // Top-right
+        pb.move_to(x1 - arm, y0);
+        pb.line_to(x1, y0);
+        pb.line_to(x1, y0 + arm);
+        // Bottom-right
+        pb.move_to(x1, y1 - arm);
+        pb.line_to(x1, y1);
+        pb.line_to(x1 - arm, y1);
+        // Bottom-left
+        pb.move_to(x0 + arm, y1);
+        pb.line_to(x0, y1);
+        pb.line_to(x0, y1 - arm);
+
+        if let Some(path) = pb.finish() {
+            pixmap.stroke_path(&path, &halo_paint, &halo_stroke, xf, None);
+            pixmap.stroke_path(&path, &fg_paint, &fg_stroke, xf, None);
+        }
+    }
+}
+
 /// Compute a non-overlapping position for the QR pill near `sel_rect` within `(bounds_w, bounds_h)`.
 ///
 /// `avoid_rects` typically contains `CaptureDeck`, `AnnotationPalette`, open popovers, and the
@@ -164,6 +278,19 @@ impl QrPillLayout {
 pub fn compute_qr_pill_layout(
     hit: &QrHit,
     sel_rect: RectI,
+    bounds_w: u32,
+    bounds_h: u32,
+    avoid_rects: &[(f32, f32, f32, f32)],
+) -> QrPillLayout {
+    compute_qr_pill_layout_for_crop(hit, sel_rect, None, bounds_w, bounds_h, avoid_rects)
+}
+
+/// Compute a non-overlapping QR pill position anchored closest to the detected QR code when
+/// `crop_size` is known, falling back cleanly to selection edges.
+pub fn compute_qr_pill_layout_for_crop(
+    hit: &QrHit,
+    sel_rect: RectI,
+    crop_size: Option<(u32, u32)>,
     bounds_w: u32,
     bounds_h: u32,
     avoid_rects: &[(f32, f32, f32, f32)],
@@ -185,18 +312,35 @@ pub fn compute_qr_pill_layout(
     let sr = sel_rect.right() as f32;
     let sb = sel_rect.bottom() as f32;
 
-    // Candidate anchors ordered to stay cleanly opposite CaptureDeck / AnnotationPalette and
-    // avoid the top-left dimension pill.
-    let candidates = [
-        (sr - pill_w, sy - pill_h - QR_GAP),
-        (sx + 116.0, sy - pill_h - QR_GAP),
-        (sx, sb + QR_GAP),
-        (sr - pill_w, sb + QR_GAP),
-        (sr - pill_w - QR_GAP, sy + QR_GAP),
-        (sx + QR_GAP, sy + QR_GAP),
-        (sx + QR_GAP, sb - pill_h - QR_GAP),
-        (sr - pill_w - QR_GAP, sb - pill_h - QR_GAP),
-    ];
+    let qr_on_right = crop_size
+        .and_then(|cs| qr_hit_logical_rect(hit, sel_rect, cs))
+        .is_some_and(|(qx, _, qw, _)| qx + qw * 0.5 >= sx + sel_rect.w as f32 * 0.5);
+
+    // Candidate anchors ordered to stay closest to the QR side while remaining cleanly outside
+    // CaptureDeck, AnnotationPalette, and the top-left dimension pill.
+    let candidates = if qr_on_right {
+        [
+            (sr - pill_w, sb + QR_GAP),
+            (sr - pill_w, sy - pill_h - QR_GAP),
+            (sx, sb + QR_GAP),
+            (sx + 116.0, sy - pill_h - QR_GAP),
+            (sr - pill_w - QR_GAP, sb - pill_h - QR_GAP),
+            (sr - pill_w - QR_GAP, sy + QR_GAP),
+            (sx + QR_GAP, sb - pill_h - QR_GAP),
+            (sx + QR_GAP, sy + QR_GAP),
+        ]
+    } else {
+        [
+            (sr - pill_w, sy - pill_h - QR_GAP),
+            (sx + 116.0, sy - pill_h - QR_GAP),
+            (sx, sb + QR_GAP),
+            (sr - pill_w, sb + QR_GAP),
+            (sr - pill_w - QR_GAP, sy + QR_GAP),
+            (sx + QR_GAP, sy + QR_GAP),
+            (sx + QR_GAP, sb - pill_h - QR_GAP),
+            (sr - pill_w - QR_GAP, sb - pill_h - QR_GAP),
+        ]
+    };
 
     let mut chosen = (
         candidates[0].0.clamp(QR_EDGE_MARGIN, max_x),
@@ -340,9 +484,15 @@ impl crate::wayland::overlay::CaptureOverlay {
             (rect.y as f32 + 8.0).min((mon.logical_h as f32 - 30.0).max(6.0))
         };
         avoid.push((rect.x as f32, dim_y, 112.0, 24.0));
-        Some(compute_qr_pill_layout(
+        let crop_size = self
+            .cached_crop
+            .as_ref()
+            .filter(|(m, r, _)| *m == monitor_idx && *r == rect)
+            .map(|(_, _, img)| (img.width, img.height));
+        Some(compute_qr_pill_layout_for_crop(
             primary,
             rect,
+            crop_size,
             mon.logical_w,
             mon.logical_h,
             &avoid,

@@ -16,7 +16,10 @@ use crate::{
     theme::{self, MAGNIFIER_CARD_H, MAGNIFIER_CARD_W, PANEL_RADIUS, rgba_tuple},
 };
 
-use super::super::{DaemonState, vision::draw_status_pill};
+use super::super::{
+    DaemonState,
+    vision::{draw_qr_brackets, draw_status_pill},
+};
 use super::{CaptureOverlay, OverlayPhase, state::sample_physical_coords};
 
 impl CaptureOverlay {
@@ -101,6 +104,17 @@ impl CaptureOverlay {
         };
         let toolbar_layout = selected_rect.map(|rect| self.toolbar_layout(monitor_idx, rect));
         let qr_pill_layout = selected_rect.and_then(|rect| self.qr_pill_layout(monitor_idx, rect));
+        let qr_hits_snapshot = if qr_pill_layout.is_some() {
+            self.qr_hits.clone()
+        } else {
+            Vec::new()
+        };
+        let qr_crop_size = selected_rect.and_then(|rect| {
+            self.cached_crop
+                .as_ref()
+                .filter(|(m, r, _)| *m == monitor_idx && *r == rect)
+                .map(|(_, _, img)| (img.width, img.height))
+        });
         let hovered_qr_pill = self.hovered_qr_pill;
         let ocr_status_msg = self.ocr_status.as_ref().map(|st| st.message.clone());
 
@@ -506,6 +520,9 @@ impl CaptureOverlay {
                 scale_f,
             );
             if let Some(qr_pill) = qr_pill_layout.as_ref() {
+                if let Some(crop_size) = qr_crop_size {
+                    draw_qr_brackets(pixmap, &qr_hits_snapshot, sel_rect, crop_size, scale_f);
+                }
                 qr_pill.draw(
                     pixmap,
                     hovered_qr_pill,

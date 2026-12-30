@@ -441,7 +441,7 @@ pub struct CaptureOverlay {
     pub active_ocr_job: Option<u64>,
     pub ocr_trigger_serial: Option<u32>,
     pub ocr_status: Option<TransientStatus>,
-    cached_crop: Option<(usize, RectI, RgbaImage)>,
+    pub(crate) cached_crop: Option<(usize, RectI, RgbaImage)>,
     last_click: Option<(Instant, usize, f64, f64)>,
 }
 
