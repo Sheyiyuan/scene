@@ -259,7 +259,8 @@ fn scroll_hud_dark_light_rendering_hit_tests_and_zero_parenthetical_tooltips() {
             pal.record_amber,
             "TooFast dot must use record_amber in {mode:?}"
         );
-        let border_px = pix.pixel(140, 79).unwrap();
+        let border_y = (80.0 - crate::wayland::record_hud::BORDER_OUTSET_GAP - 1.0) as u32;
+        let border_px = pix.pixel(140, border_y).unwrap();
         assert_eq!(
             [
                 border_px.red(),

@@ -49,8 +49,9 @@ use super::{
 
 pub use annotate::is_record_tool_supported;
 pub use layout::{
-    BORDER_THICKNESS, HUD_H, HUD_W, RecordHudLayout, compute_outer_border_strips,
-    format_badge_label, format_hud_timer, format_status_badge, tooltip_for_hud_hit,
+    BORDER_OUTSET_GAP, BORDER_THICKNESS, HUD_H, HUD_W, RecordHudLayout,
+    compute_outer_border_strips, format_badge_label, format_hud_timer, format_status_badge,
+    tooltip_for_hud_hit,
 };
 pub use render::{RecordHudChromeState, draw_clipped_annotations};
 

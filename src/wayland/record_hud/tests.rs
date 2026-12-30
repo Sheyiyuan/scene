@@ -22,7 +22,7 @@ use super::{
     BORDER_THICKNESS, HUD_H, HUD_W, RecordHudChromeState, RecordHudHit, RecordHudLayout,
     compute_outer_border_strips, draw_clipped_annotations, format_hud_timer, format_status_badge,
     is_record_tool_supported,
-    layout::{CAPSULE_EDGE_MARGIN, CAPSULE_RECT_GAP},
+    layout::{BORDER_OUTSET_GAP, CAPSULE_EDGE_MARGIN, CAPSULE_RECT_GAP},
     tooltip_for_hud_hit,
 };
 
@@ -58,8 +58,9 @@ fn outer_border_stays_strictly_outside_rect_and_zero_pixels_enter_interior() {
         assert!(strip.1 + strip.3 <= bh as f32 + 1e-4);
     }
 
-    // Render at both 1.0x and 1.5x scale and verify EVERY pixel inside `rect` is 100% transparent!
-    for scale in [1.0_f32, 1.5_f32] {
+    // Render at 1.0x, 1.3x (fractional HiDPI), and 1.5x scale and verify EVERY pixel inside
+    // `rect` AND inside the 1px transparent safety moat outside `rect` is 100% transparent!
+    for scale in [1.0_f32, 1.3_f32, 1.5_f32] {
         let (pw, ph) = physical_size(bw, bh, f64::from(scale));
         let mut pix = Pixmap::new(pw, ph).unwrap();
         let mut text = TextEngine::new();
@@ -99,9 +100,17 @@ fn outer_border_stays_strictly_outside_rect_and_zero_pixels_enter_interior() {
             }
         }
 
-        // Border pixel 1 logical px above top edge must be opaque coral red!
+        // Transparent safety moat 1 logical px above top edge must remain alpha == 0.
         let bx = ((rect.x as f32 + 20.0) * scale).round() as u32;
-        let by = ((rect.y as f32 - 1.0) * scale).round() as u32;
+        let moat_y = ((rect.y as f32 - 1.0) * scale).round() as u32;
+        assert_eq!(
+            pix.pixel(bx, moat_y).unwrap().alpha(),
+            0,
+            "transparent outset moat at scale {scale} must have alpha == 0"
+        );
+
+        // Border pixel 1 logical px beyond BORDER_OUTSET_GAP above top edge must be opaque coral red!
+        let by = ((rect.y as f32 - BORDER_OUTSET_GAP - 1.0) * scale).round() as u32;
         let bpx = pix.pixel(bx, by).unwrap();
         assert_eq!(bpx.alpha(), 255);
         assert!(
@@ -468,7 +477,8 @@ fn compact_hud_dimensions_dark_light_themes_and_snapshot_flash() {
             &mut text,
             1.0,
         );
-        let bpx = pix.pixel(120, 79).unwrap();
+        let border_y = (80.0 - BORDER_OUTSET_GAP - 1.0) as u32;
+        let bpx = pix.pixel(120, border_y).unwrap();
         assert_eq!(
             [bpx.red(), bpx.green(), bpx.blue(), bpx.alpha()],
             pal.record_coral,
@@ -511,7 +521,7 @@ fn compact_hud_dimensions_dark_light_themes_and_snapshot_flash() {
             &mut text,
             1.0,
         );
-        let paused_border = pix.pixel(120, 79).unwrap();
+        let paused_border = pix.pixel(120, border_y).unwrap();
         assert_eq!(
             [
                 paused_border.red(),
@@ -554,7 +564,7 @@ fn compact_hud_dimensions_dark_light_themes_and_snapshot_flash() {
             &mut text,
             1.0,
         );
-        let flash_border = pix.pixel(120, 79).unwrap();
+        let flash_border = pix.pixel(120, border_y).unwrap();
         assert_eq!(
             [
                 flash_border.red(),

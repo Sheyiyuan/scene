@@ -59,11 +59,17 @@ impl HudHitItem {
     }
 }
 
+/// Logical transparent safety gap between `rect` and the inner edge of the outer border so
+/// fractional Wayland scales (e.g. 1.3x) and compositor subpixel rounding can never bleed border
+/// pixels into the PipeWire crop region.
+pub const BORDER_OUTSET_GAP: f32 = 2.0;
+
 /// Compute the 4 outer-only border strips (`top`, `bottom`, `left`, `right`) strictly outside
-/// `rect`, clamped to `(bounds_w, bounds_h)`.
+/// `rect` with a [`BORDER_OUTSET_GAP`] transparent buffer, clamped to `(bounds_w, bounds_h)`.
 ///
-/// Every returned `(x, y, w, h)` lies strictly outside `[rect.x, rect.right()) × [rect.y, rect.bottom())`,
-/// guaranteeing zero border pixels ever enter the recorded crop area.
+/// Every returned `(x, y, w, h)` lies at least `BORDER_OUTSET_GAP` logical px outside
+/// `[rect.x, rect.right()) × [rect.y, rect.bottom())`, guaranteeing zero border pixels ever
+/// bleed into recorded video or stitched scroll captures even under fractional scaling.
 pub fn compute_outer_border_strips(
     rect: RectI,
     bounds_w: u32,
@@ -81,10 +87,16 @@ pub fn compute_outer_border_strips(
     let rx2 = (rect.right() as f32).clamp(rx, bw);
     let ry2 = (rect.bottom() as f32).clamp(ry, bh);
 
-    let outer_x0 = (rx - thickness).max(0.0);
-    let outer_x1 = (rx2 + thickness).min(bw);
-    let outer_y0 = (ry - thickness).max(0.0);
-    let outer_y1 = (ry2 + thickness).min(bh);
+    let gap = BORDER_OUTSET_GAP;
+    let inner_x0 = (rx - gap).max(0.0);
+    let inner_x1 = (rx2 + gap).min(bw);
+    let inner_y0 = (ry - gap).max(0.0);
+    let inner_y1 = (ry2 + gap).min(bh);
+
+    let outer_x0 = (inner_x0 - thickness).max(0.0);
+    let outer_x1 = (inner_x1 + thickness).min(bw);
+    let outer_y0 = (inner_y0 - thickness).max(0.0);
+    let outer_y1 = (inner_y1 + thickness).min(bh);
 
     let make_strip = |x0: f32, y0: f32, x1: f32, y1: f32| {
         let w = x1 - x0;
@@ -93,10 +105,10 @@ pub fn compute_outer_border_strips(
     };
 
     [
-        make_strip(outer_x0, outer_y0, outer_x1, ry),
-        make_strip(outer_x0, ry2, outer_x1, outer_y1),
-        make_strip(outer_x0, ry, rx, ry2),
-        make_strip(rx2, ry, outer_x1, ry2),
+        make_strip(outer_x0, outer_y0, outer_x1, inner_y0),
+        make_strip(outer_x0, inner_y1, outer_x1, outer_y1),
+        make_strip(outer_x0, inner_y0, inner_x0, inner_y1),
+        make_strip(inner_x1, inner_y0, outer_x1, inner_y1),
     ]
 }
 
