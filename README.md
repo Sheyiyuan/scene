@@ -8,7 +8,7 @@
   </p>
   <p>
     基于 Rust 与自绘 Wayland 栈构建，零 GTK / Qt / OpenCV 运行时依赖。<br>
-    支持 KDE Plasma 6、Hyprland、Niri、Sway、COSMIC、<del>GNOME</del> 等主流 Wayland 桌面与合成器。
+    支持 KDE Plasma 6、Hyprland、Niri、Sway、COSMIC、<del>GNOME</del> 等<b>除 GNOME 外</b>的主流 Wayland 桌面与合成器。
   </p>
 
   <p>
