@@ -520,3 +520,261 @@ fn ignores_mismatched_dimensions_and_handles_empty_or_wide_frames() {
     assert_eq!(stitched.height, 455);
     assert!(image_mean_abs_diff(&stitched, &viewport_slice(&doc, 0, 455)) < 1.0);
 }
+
+/// Deterministic dark-theme chat UI document with alternating message bubbles and light text.
+fn synthesize_dark_chat_document(width: u32, height: u32) -> RgbaImage {
+    let w = width as usize;
+    let h = height as usize;
+    let mut pixels = vec![0u8; w * h * 4];
+
+    for y in 0..h {
+        let msg = y / 64;
+        let ly = y % 64;
+        let is_mine = msg % 3 == 1;
+        let seed = (y as u32)
+            .wrapping_mul(2_246_822_519)
+            .wrapping_add((msg as u32).wrapping_mul(326_648_991));
+
+        let bubble_left = if is_mine { w / 3 } else { 52 };
+        let bubble_right = if is_mine {
+            w.saturating_sub(36)
+        } else {
+            (w * 3 / 4).min(w.saturating_sub(40))
+        };
+        let bubble_bg = if is_mine {
+            [32 + ((msg * 7) % 14) as u8, 56 + ((msg * 5) % 14) as u8, 82]
+        } else {
+            [
+                36 + ((msg * 9) % 12) as u8,
+                40 + ((msg * 11) % 12) as u8,
+                50 + ((msg * 7) % 14) as u8,
+            ]
+        };
+        let is_text_row =
+            (14..19).contains(&ly) || (26..31).contains(&ly) || (38..43).contains(&ly);
+        let text_len =
+            40 + ((seed as usize) % (bubble_right.saturating_sub(bubble_left + 48).max(1)));
+
+        for x in 0..w {
+            let mut rgb = [22u8, 24, 30];
+
+            if !is_mine && (16..42).contains(&x) && (10..36).contains(&ly) {
+                rgb = [
+                    (70 + (msg * 47) % 140) as u8,
+                    (90 + (msg * 61) % 120) as u8,
+                    (120 + (msg * 31) % 110) as u8,
+                ];
+            } else if (6..54).contains(&ly) && x >= bubble_left && x < bubble_right {
+                rgb = bubble_bg;
+                if is_text_row && x >= bubble_left + 12 && x < bubble_left + 12 + text_len {
+                    let word_pos = (x + ((seed as usize) & 15)) % 19;
+                    if word_pos < 14 && x % 4 != 3 {
+                        rgb = [218, 224, 236];
+                    }
+                }
+            }
+
+            let off = (y * w + x) * 4;
+            pixels[off] = rgb[0];
+            pixels[off + 1] = rgb[1];
+            pixels[off + 2] = rgb[2];
+            pixels[off + 3] = 255;
+        }
+    }
+
+    RgbaImage::new(width, height, pixels).unwrap()
+}
+
+/// Crop a viewport from `doc` and paint a bright right-edge scrollbar thumb moving downward
+/// (opposite to content scrolling upward) as `scroll_y` increases.
+fn viewport_with_opposite_scrollbar(doc: &RgbaImage, scroll_y: u32, viewport_h: u32) -> RgbaImage {
+    let mut frame = viewport_slice(doc, scroll_y, viewport_h);
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let track_left = w.saturating_sub(14);
+    let thumb_left = w.saturating_sub(12);
+    let thumb_right = w.saturating_sub(2);
+    let thumb_h = 56usize.min(h);
+    let max_scroll = doc.height.saturating_sub(viewport_h).max(1);
+    let thumb_top = ((u64::from(scroll_y) * (h.saturating_sub(thumb_h)) as u64)
+        / u64::from(max_scroll)) as usize;
+
+    for y in 0..h {
+        let in_thumb = y >= thumb_top && y < thumb_top + thumb_h;
+        for x in track_left..w {
+            let rgb = if in_thumb && x >= thumb_left && x < thumb_right {
+                [225, 232, 245]
+            } else {
+                [34, 38, 48]
+            };
+            let off = (y * w + x) * 4;
+            frame.pixels[off] = rgb[0];
+            frame.pixels[off + 1] = rgb[1];
+            frame.pixels[off + 2] = rgb[2];
+            frame.pixels[off + 3] = 255;
+        }
+    }
+
+    frame
+}
+
+#[test]
+fn fast_large_step_scroll_75_percent_viewport_stitches_accurately() {
+    let doc = synthesize_textured_document(480, 2200);
+    let viewport_h = 400u32;
+    let step = 300u32; // 75% of viewport height per frame
+
+    let mut stitcher = ScrollStitcher::new();
+    let mut scroll_y = 0u32;
+    assert_eq!(
+        stitcher.push_frame(viewport_slice(&doc, scroll_y, viewport_h)),
+        ScrollFrameStatus::Initial
+    );
+
+    while scroll_y + viewport_h < doc.height {
+        scroll_y = (scroll_y + step).min(doc.height - viewport_h);
+        assert_eq!(
+            stitcher.push_frame(viewport_slice(&doc, scroll_y, viewport_h)),
+            ScrollFrameStatus::Appended { delta_y: step },
+            "75% step failed at scroll_y={scroll_y}"
+        );
+    }
+
+    let stitched = stitcher.finish().expect("stitched 75% step image");
+    assert_eq!(stitched.width, 480);
+    assert_eq!(stitched.height, doc.height);
+    let mad = image_mean_abs_diff(&stitched, &doc);
+    assert!(mad < 1.0, "expected MAD < 1.0, got {mad}");
+}
+
+#[test]
+fn dark_chat_ui_with_opposite_moving_scrollbar_stitches_without_lost_sync() {
+    let width = 480u32;
+    let viewport_h = 400u32;
+    let doc = synthesize_dark_chat_document(width, 2400);
+    let steps = [140u32, 200, 180, 240, 160, 220, 200, 180, 240, 240];
+    assert_eq!(steps.iter().sum::<u32>(), doc.height - viewport_h);
+
+    let mut stitcher = ScrollStitcher::new();
+    let mut scroll_y = 0u32;
+    assert_eq!(
+        stitcher.push_frame(viewport_with_opposite_scrollbar(&doc, scroll_y, viewport_h)),
+        ScrollFrameStatus::Initial
+    );
+
+    for step in steps {
+        scroll_y += step;
+        let frame = viewport_with_opposite_scrollbar(&doc, scroll_y, viewport_h);
+        assert_eq!(
+            stitcher.push_frame(frame),
+            ScrollFrameStatus::Appended { delta_y: step },
+            "dark chat scrollbar frame failed at scroll_y={scroll_y}"
+        );
+    }
+
+    let stitched = stitcher.finish().expect("stitched dark chat image");
+    assert_eq!(stitched.width, width);
+    assert_eq!(stitched.height, doc.height);
+
+    // Interior content (excluding the 14px scrollbar gutter) must match ground truth exactly.
+    let w = width as usize;
+    let interior_w = w - 16;
+    let mut diff_sum: u64 = 0;
+    for y in 0..doc.height as usize {
+        for x in 0..interior_w {
+            let off = (y * w + x) * 4;
+            for c in 0..4 {
+                diff_sum += u64::from(stitched.pixels[off + c].abs_diff(doc.pixels[off + c]));
+            }
+        }
+    }
+    let interior_mad = diff_sum as f32 / ((doc.height as usize) * interior_w * 4) as f32;
+    assert!(
+        interior_mad < 1.0,
+        "expected interior MAD < 1.0, got {interior_mad}"
+    );
+}
+
+#[test]
+fn large_blank_gap_at_bottom_of_prev_with_large_step_matches_via_curr_top_fallback() {
+    use super::matcher::{
+        compute_luma_sampling, compute_sampled_luma, compute_strip_height, search_downward_match,
+        select_downward_strip,
+    };
+
+    let width = 360u32;
+    let viewport_h = 400u32;
+    let mut doc = synthesize_textured_document(width, 1200);
+    let w = width as usize;
+    let rb = w * 4;
+
+    // Rows 166..190: subtle low-contrast text band that does not clear CLEAR_STRIP_VERT_GRAD on
+    // prev's upward climb, followed by a large 210px blank gap across rows 190..400.
+    for y in 166..400usize {
+        let row = &mut doc.pixels[y * rb..(y + 1) * rb];
+        for px in row.as_chunks_mut::<4>().0 {
+            *px = [246, 246, 248, 255];
+        }
+    }
+    for y in [172usize, 173, 180, 181] {
+        for x in 28..(w - 36) {
+            if (x % 17) < 11 {
+                let off = (y * w + x) * 4;
+                doc.pixels[off] = 178;
+                doc.pixels[off + 1] = 182;
+                doc.pixels[off + 2] = 190;
+                doc.pixels[off + 3] = 255;
+            }
+        }
+    }
+
+    let f0 = viewport_slice(&doc, 0, viewport_h);
+    let delta1 = 166u32;
+    let f1 = viewport_slice(&doc, delta1, viewport_h);
+
+    // Confirm primary prev-bottom anchor climbs above `delta1` and cannot match `f1` on its own.
+    let sampling = compute_luma_sampling(width);
+    let prev_luma = compute_sampled_luma(&f0, sampling);
+    let curr_luma = compute_sampled_luma(&f1, sampling);
+    let strip_h = compute_strip_height(viewport_h);
+    let primary_strip_y =
+        select_downward_strip(&prev_luma, sampling.sampled_w, 0, viewport_h, strip_h)
+            .expect("prev should still have a textured strip");
+    assert!(
+        primary_strip_y < delta1,
+        "expected primary strip ({primary_strip_y}) to climb above delta1 ({delta1})"
+    );
+    let primary = search_downward_match(
+        &prev_luma,
+        &curr_luma,
+        sampling.sampled_w,
+        0,
+        viewport_h,
+        primary_strip_y,
+        strip_h,
+    );
+    assert!(
+        primary.is_none_or(|m| m.delta_y != delta1),
+        "expected primary anchor to miss delta1={delta1}, got {primary:?}"
+    );
+
+    // Symmetric curr-top fallback must recover the exact 166px displacement cleanly.
+    let mut stitcher = ScrollStitcher::new();
+    assert_eq!(stitcher.push_frame(f0), ScrollFrameStatus::Initial);
+    assert_eq!(
+        stitcher.push_frame(f1),
+        ScrollFrameStatus::Appended { delta_y: delta1 }
+    );
+    assert_eq!(
+        stitcher.push_frame(viewport_slice(&doc, 320, viewport_h)),
+        ScrollFrameStatus::Appended {
+            delta_y: 320 - delta1
+        }
+    );
+
+    let stitched = stitcher.finish().expect("stitched fallback image");
+    assert_eq!(stitched.width, width);
+    assert_eq!(stitched.height, 720);
+    let mad = image_mean_abs_diff(&stitched, &viewport_slice(&doc, 0, 720));
+    assert!(mad < 1.0, "expected fallback MAD < 1.0, got {mad}");
+}

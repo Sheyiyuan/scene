@@ -3,8 +3,9 @@
 use crate::image_io::RgbaImage;
 
 use super::matcher::{
-    compute_row_diffs, compute_sampled_luma, compute_strip_height, horizontal_stride, mean_slice,
-    search_downward_match, search_upward_match, select_downward_strip, strip_mad,
+    EXACT_MATCH_MAD, LumaSampling, MatchCandidate, compute_luma_sampling, compute_row_diffs,
+    compute_sampled_luma, compute_strip_height, mean_slice, search_downward_match,
+    search_downward_match_from_curr_top, search_upward_match, select_downward_strip, strip_mad,
 };
 
 /// Maximum vertical height (in physical pixels) of a stitched scroll screenshot.
@@ -26,7 +27,7 @@ const MIN_DYNAMIC_HEIGHT: u32 = 40;
 const MIN_MIDDLE_MOTION_DIFF: f32 = 3.0;
 
 /// Maximum acceptable grayscale mean absolute difference (0..=255) for an overlap match.
-const MATCH_MAD_THRESHOLD: f32 = 14.0;
+const MATCH_MAD_THRESHOLD: f32 = 14.5;
 
 /// Outcome of pushing a new video frame into [`ScrollStitcher`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,8 +54,7 @@ pub enum ScrollFrameStatus {
 pub struct ScrollStitcher {
     width: u32,
     frame_h: u32,
-    x_step: usize,
-    sampled_w: usize,
+    sampling: LumaSampling,
     max_height: u32,
     sticky_top: u32,
     sticky_bottom: u32,
@@ -79,8 +79,7 @@ impl ScrollStitcher {
         Self {
             width: 0,
             frame_h: 0,
-            x_step: 1,
-            sampled_w: 0,
+            sampling: LumaSampling::EMPTY,
             max_height: MAX_SCROLL_HEIGHT,
             sticky_top: 0,
             sticky_bottom: 0,
@@ -115,15 +114,13 @@ impl ScrollStitcher {
 
         // First frame establishes geometry and baseline content.
         if self.width == 0 {
-            let x_step = horizontal_stride(frame.width);
-            let sampled_w = (frame.width as usize).div_ceil(x_step);
+            let sampling = compute_luma_sampling(frame.width);
             let max_height = compute_max_height(frame.width);
-            let prev_luma = compute_sampled_luma(&frame, x_step, sampled_w);
+            let prev_luma = compute_sampled_luma(&frame, sampling);
 
             self.width = frame.width;
             self.frame_h = frame.height;
-            self.x_step = x_step;
-            self.sampled_w = sampled_w;
+            self.sampling = sampling;
             self.max_height = max_height;
             self.sticky_top = 0;
             self.sticky_bottom = 0;
@@ -146,8 +143,9 @@ impl ScrollStitcher {
             return ScrollFrameStatus::MaxHeightReached;
         }
 
-        let curr_luma = compute_sampled_luma(&frame, self.x_step, self.sampled_w);
-        let row_diff = compute_row_diffs(&self.prev_luma, &curr_luma, self.frame_h, self.sampled_w);
+        let curr_luma = compute_sampled_luma(&frame, self.sampling);
+        let sampled_w = self.sampling.sampled_w;
+        let row_diff = compute_row_diffs(&self.prev_luma, &curr_luma, self.frame_h, sampled_w);
         if mean_slice(&row_diff) < STATIC_MEAN_DIFF {
             return ScrollFrameStatus::NoMovement;
         }
@@ -162,57 +160,76 @@ impl ScrollStitcher {
 
         let strip_h = compute_strip_height(dynamic_h);
 
-        // Select a textured template band near the lower half of prev_luma's dynamic zone.
-        let Some(strip_y) = select_downward_strip(
+        // Primary downward search: anchor a textured band near the bottom of prev_luma's dynamic
+        // zone and search upward in curr_luma.
+        let primary_strip = select_downward_strip(
             &self.prev_luma,
-            self.sampled_w,
+            sampled_w,
             dynamic_top,
             dynamic_bottom,
             strip_h,
-        ) else {
-            return ScrollFrameStatus::LostSync;
-        };
-
-        let mad_at_zero = strip_mad(
-            &self.prev_luma,
-            &curr_luma,
-            self.sampled_w,
-            strip_y,
-            strip_y,
-            strip_h,
         );
-
-        let down_match = search_downward_match(
-            &self.prev_luma,
-            &curr_luma,
-            self.sampled_w,
-            dynamic_top,
-            dynamic_bottom,
-            strip_y,
-            strip_h,
-        );
-
-        let valid_down = down_match.filter(|m| {
-            m.delta_y > 0
-                && m.mad <= MATCH_MAD_THRESHOLD
-                && m.overlap_mad <= MATCH_MAD_THRESHOLD
-                && (m.mad + 0.5 < mad_at_zero || mad_at_zero > 2.5)
-        });
-
-        // If downward matching failed or was not crisp, check for upward scrolling.
-        let need_upward_check = valid_down.is_none_or(|m| m.mad > 3.0);
-        if need_upward_check
-            && let Some(up_match) = search_upward_match(
+        let mad_at_zero = primary_strip.map_or(f32::INFINITY, |strip_y| {
+            strip_mad(
                 &self.prev_luma,
                 &curr_luma,
-                self.sampled_w,
+                sampled_w,
+                strip_y,
+                strip_y,
+                strip_h,
+            )
+        });
+
+        let mut valid_down = primary_strip
+            .and_then(|strip_y| {
+                search_downward_match(
+                    &self.prev_luma,
+                    &curr_luma,
+                    sampled_w,
+                    dynamic_top,
+                    dynamic_bottom,
+                    strip_y,
+                    strip_h,
+                )
+            })
+            .filter(|&m| is_valid_match(m, mad_at_zero));
+
+        // Symmetric fallback: anchor a textured strip near the top of curr_luma's dynamic zone
+        // and search downward in prev_luma. Recovers large-displacement matches when prev_luma's
+        // bottom contains a large blank gap or low-texture margin.
+        if valid_down.is_none_or(|m| m.mad > EXACT_MATCH_MAD || m.overlap_mad > EXACT_MATCH_MAD)
+            && let Some((fb_match, fb_zero_mad)) = search_downward_match_from_curr_top(
+                &self.prev_luma,
+                &curr_luma,
+                sampled_w,
                 dynamic_top,
                 dynamic_bottom,
                 strip_h,
             )
-            && up_match.mad <= MATCH_MAD_THRESHOLD
-            && up_match.overlap_mad <= MATCH_MAD_THRESHOLD
-            && (up_match.mad + 0.5 < mad_at_zero || mad_at_zero > 2.5)
+            && is_valid_match(fb_match, fb_zero_mad)
+        {
+            let fb_wins = match valid_down {
+                None => true,
+                Some(dm) => (fb_match.mad + fb_match.overlap_mad) < (dm.mad + dm.overlap_mad),
+            };
+            if fb_wins {
+                valid_down = Some(fb_match);
+            }
+        }
+
+        // If downward matching failed or was not crisp, check for upward scrolling.
+        let need_upward_check =
+            valid_down.is_none_or(|m| m.mad > EXACT_MATCH_MAD || m.overlap_mad > EXACT_MATCH_MAD);
+        if need_upward_check
+            && let Some(up_match) = search_upward_match(
+                &self.prev_luma,
+                &curr_luma,
+                sampled_w,
+                dynamic_top,
+                dynamic_bottom,
+                strip_h,
+            )
+            && is_valid_match(up_match, mad_at_zero)
         {
             let up_wins = match valid_down {
                 None => true,
@@ -495,6 +512,13 @@ impl ScrollStitcher {
             }
         }
     }
+}
+
+fn is_valid_match(m: MatchCandidate, mad_at_zero: f32) -> bool {
+    m.delta_y > 0
+        && m.mad <= MATCH_MAD_THRESHOLD
+        && m.overlap_mad <= MATCH_MAD_THRESHOLD
+        && (m.mad + 0.5 < mad_at_zero || mad_at_zero > 2.5)
 }
 
 fn compute_max_height(width: u32) -> u32 {

@@ -1,11 +1,11 @@
 //! Background PipeWire frame ingestion engine for vertical scroll capture.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use skypath_core::{Frame, FrameSubscription};
+use skypath_core::{Frame, FrameSubscription, StreamRecvError};
 
 use crate::geometry::RectI;
 use crate::image_io::RgbaImage;
@@ -13,11 +13,14 @@ use crate::record::{RecordRegion, crop_frame_to_rgba};
 
 use super::stitcher::{ScrollFrameStatus, ScrollStitcher};
 
-/// Target frame ingestion cadence (~20 fps).
-const SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
+/// Timeout for blocking frame reception so stop/cancel signals are honored promptly.
+const RECV_TIMEOUT: Duration = Duration::from_millis(16);
+
+/// Maximum number of queued PipeWire frames processed in a single burst before thinning.
+const MAX_BACKLOG_FRAMES: usize = 6;
 
 /// Minimum interval between real-time HUD preview thumbnail regenerations.
-const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(120);
+const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(180);
 
 /// Default HUD preview thumbnail width in physical pixels.
 const PREVIEW_TARGET_W: u32 = 200;
@@ -55,25 +58,9 @@ struct ScrollShared {
     stop_requested: AtomicBool,
     cancel_requested: AtomicBool,
     status: Mutex<ScrollStatus>,
-    wake_mu: Mutex<u64>,
-    wake_cv: Condvar,
 }
 
 impl ScrollShared {
-    fn notify(&self) {
-        let mut seq = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
-        *seq = seq.wrapping_add(1);
-        self.wake_cv.notify_all();
-    }
-
-    fn wait_timeout(&self, dur: Duration) {
-        if dur.is_zero() {
-            return;
-        }
-        let guard = self.wake_mu.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.wake_cv.wait_timeout(guard, dur);
-    }
-
     fn status(&self) -> ScrollStatus {
         self.status
             .lock()
@@ -133,8 +120,6 @@ impl ScrollHandle {
             stop_requested: AtomicBool::new(false),
             cancel_requested: AtomicBool::new(false),
             status: Mutex::new(initial_status),
-            wake_mu: Mutex::new(0),
-            wake_cv: Condvar::new(),
         });
 
         let worker_shared = Arc::clone(&shared);
@@ -157,7 +142,6 @@ impl ScrollHandle {
     /// Signal the background thread to stop, join it, and assemble the final stitched RGBA8 image.
     pub fn finish(mut self) -> Result<RgbaImage, String> {
         self.shared.stop_requested.store(true, Ordering::Release);
-        self.shared.notify();
         match self.worker.take() {
             Some(handle) => match handle.join() {
                 Ok(Ok(Some(img))) => Ok(img),
@@ -172,7 +156,6 @@ impl ScrollHandle {
     /// Signal cancellation, join the background thread, and discard all stitched buffers.
     pub fn cancel(mut self) {
         self.shared.cancel_requested.store(true, Ordering::Release);
-        self.shared.notify();
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
@@ -183,10 +166,32 @@ impl Drop for ScrollHandle {
     fn drop(&mut self) {
         if let Some(handle) = self.worker.take() {
             self.shared.cancel_requested.store(true, Ordering::Release);
-            self.shared.notify();
             let _ = handle.join();
         }
     }
+}
+
+fn frame_covers_region(frame: &Frame, region: RecordRegion) -> bool {
+    region.x.saturating_add(region.width) <= frame.width()
+        && region.y.saturating_add(region.height) <= frame.height()
+}
+
+/// Thin an oversized backlog evenly across its arrival span, preserving the oldest and newest
+/// frames so fast-scroll overlap bridges remain intact without spiraling latency.
+fn thin_frame_backlog(frames: Vec<Arc<Frame>>, max_frames: usize) -> Vec<Arc<Frame>> {
+    if frames.len() <= max_frames || max_frames == 0 {
+        return frames;
+    }
+    if max_frames == 1 {
+        return frames.into_iter().last().into_iter().collect();
+    }
+    let len = frames.len();
+    let mut thinned = Vec::with_capacity(max_frames);
+    for i in 0..max_frames {
+        let idx = (i * (len - 1)) / (max_frames - 1);
+        thinned.push(Arc::clone(&frames[idx]));
+    }
+    thinned
 }
 
 fn run_scroll_loop(
@@ -197,9 +202,9 @@ fn run_scroll_loop(
 ) -> Result<Option<RgbaImage>, String> {
     let mut last_preview_at = Instant::now();
     let mut preview_dirty = false;
-    let mut next_tick = Instant::now();
+    let mut has_preview = shared.status().preview.is_some();
 
-    loop {
+    'ingest: loop {
         if shared.cancel_requested.load(Ordering::Acquire) {
             return Ok(None);
         }
@@ -207,33 +212,72 @@ fn run_scroll_loop(
             break;
         }
 
-        let now = Instant::now();
-        if now < next_tick {
-            shared.wait_timeout(next_tick.saturating_duration_since(now));
-            continue;
-        }
-
-        // Drain queued PipeWire frames without blocking, keeping the newest valid frame.
-        let mut latest_frame: Option<Arc<Frame>> = None;
-        while let Some(sf) = subscription.try_recv() {
-            if region.x.saturating_add(region.width) <= sf.frame.width()
-                && region.y.saturating_add(region.height) <= sf.frame.height()
-            {
-                latest_frame = Some(sf.frame);
+        let mut pending: Vec<Arc<Frame>> = Vec::new();
+        match subscription.recv_timeout(RECV_TIMEOUT) {
+            Ok(first_sf) => {
+                if frame_covers_region(&first_sf.frame, region) {
+                    pending.push(first_sf.frame);
+                }
+                while let Some(sf) = subscription.try_recv() {
+                    if frame_covers_region(&sf.frame, region) {
+                        pending.push(sf.frame);
+                    }
+                }
             }
+            Err(StreamRecvError::Timeout) => {
+                if preview_dirty && last_preview_at.elapsed() >= PREVIEW_MIN_INTERVAL {
+                    let preview = stitcher.render_tail_preview(PREVIEW_TARGET_W, PREVIEW_MAX_H);
+                    let mut status = shared.status.lock().unwrap_or_else(|e| e.into_inner());
+                    has_preview = preview.is_some();
+                    status.preview = preview;
+                    last_preview_at = Instant::now();
+                    preview_dirty = false;
+                }
+                continue;
+            }
+            Err(StreamRecvError::Closed) => break,
         }
 
-        if let Some(frame) = latest_frame
-            && let Some(cropped) = crop_frame_to_rgba(&frame, region, frame.format())
-        {
+        if pending.len() > MAX_BACKLOG_FRAMES {
+            pending = thin_frame_backlog(pending, MAX_BACKLOG_FRAMES);
+        }
+
+        for frame in pending {
+            if shared.cancel_requested.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            if shared.stop_requested.load(Ordering::Acquire) {
+                break 'ingest;
+            }
+
+            let Some(cropped) = crop_frame_to_rgba(&frame, region, frame.format()) else {
+                continue;
+            };
             let prev_height = stitcher.dimensions().1;
             let outcome = stitcher.push_frame(cropped);
             let (width, height) = stitcher.dimensions();
             let frames_stitched = stitcher.frames_stitched();
 
-            if height != prev_height {
+            if height != prev_height
+                || matches!(
+                    outcome,
+                    ScrollFrameStatus::Initial | ScrollFrameStatus::Appended { .. }
+                )
+            {
                 preview_dirty = true;
             }
+
+            let new_preview = if preview_dirty
+                && (!has_preview || last_preview_at.elapsed() >= PREVIEW_MIN_INTERVAL)
+            {
+                last_preview_at = Instant::now();
+                preview_dirty = false;
+                let preview = stitcher.render_tail_preview(PREVIEW_TARGET_W, PREVIEW_MAX_H);
+                has_preview = preview.is_some();
+                Some(preview)
+            } else {
+                None
+            };
 
             let mut status = shared.status.lock().unwrap_or_else(|e| e.into_inner());
             status.width = width;
@@ -244,12 +288,10 @@ fn run_scroll_loop(
                 ScrollFrameStatus::Initial => {
                     status.hint = ScrollHint::Ready;
                     status.lost_sync_active = false;
-                    preview_dirty = true;
                 }
                 ScrollFrameStatus::Appended { .. } => {
                     status.hint = ScrollHint::Scrolling;
                     status.lost_sync_active = false;
-                    preview_dirty = true;
                 }
                 ScrollFrameStatus::NoMovement => {}
                 ScrollFrameStatus::ScrolledUp => {
@@ -266,16 +308,15 @@ fn run_scroll_loop(
                 }
             }
 
-            let should_refresh_preview = preview_dirty
-                && (status.preview.is_none() || last_preview_at.elapsed() >= PREVIEW_MIN_INTERVAL);
-            if should_refresh_preview {
-                status.preview = stitcher.render_tail_preview(PREVIEW_TARGET_W, PREVIEW_MAX_H);
-                last_preview_at = Instant::now();
-                preview_dirty = false;
+            if let Some(preview) = new_preview {
+                status.preview = preview;
             }
-        } else if preview_dirty && last_preview_at.elapsed() >= PREVIEW_MIN_INTERVAL {
+        }
+
+        if preview_dirty && last_preview_at.elapsed() >= PREVIEW_MIN_INTERVAL {
             let preview = stitcher.render_tail_preview(PREVIEW_TARGET_W, PREVIEW_MAX_H);
             let mut status = shared.status.lock().unwrap_or_else(|e| e.into_inner());
+            has_preview = preview.is_some();
             status.preview = preview;
             last_preview_at = Instant::now();
             preview_dirty = false;
@@ -283,12 +324,6 @@ fn run_scroll_loop(
 
         if subscription.is_closed() {
             break;
-        }
-
-        next_tick += SAMPLE_INTERVAL;
-        let after = Instant::now();
-        if after > next_tick + SAMPLE_INTERVAL.saturating_mul(2) {
-            next_tick = after + SAMPLE_INTERVAL;
         }
     }
 
