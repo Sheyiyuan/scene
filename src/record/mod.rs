@@ -27,6 +27,7 @@ use crate::geometry::RectI;
 use crate::image_io::{local_timestamp_parts, logical_rect_to_physical_bounds};
 
 pub use engine::RecorderHandle;
+pub(crate) use engine::crop_frame_to_rgba;
 pub use ffmpeg::{
     build_concat_args, build_ffmpeg_args, build_gif_palette_args, crop_frame_into, ffmpeg_pix_fmt,
 };

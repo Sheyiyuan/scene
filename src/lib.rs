@@ -11,6 +11,7 @@ pub mod ime;
 pub mod portal_theme;
 pub mod protocol;
 pub mod record;
+pub mod scroll;
 pub mod session;
 pub mod shortcuts;
 pub mod text;
