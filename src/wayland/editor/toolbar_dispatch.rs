@@ -254,9 +254,11 @@ impl CanvasEditor {
                     ..ToolbarHitOutcome::default()
                 }
             }
-            ToolbarHit::DragHandle
+            ToolbarHit::DeckDragHandle
+            | ToolbarHit::DeckPanel
+            | ToolbarHit::DeckMode(_)
+            | ToolbarHit::DragHandle
             | ToolbarHit::Action(_)
-            | ToolbarHit::RecordPopoverPanel
             | ToolbarHit::RecordFormat(_)
             | ToolbarHit::RecordFps(_)
             | ToolbarHit::RecordSystemAudio

@@ -16,7 +16,7 @@ use crate::{
 
 use super::super::{
     editor::{CanvasEditor, EditorPointerEvent},
-    toolbar::{ToolbarAction, ToolbarHit, ToolbarLayout},
+    toolbar::{DeckMode, ToolbarAction, ToolbarHit, ToolbarLayout},
 };
 use super::{
     CaptureOverlay, HANDLE_HIT_RADIUS, OverlayPhase, OverlayPointerOutcome,
@@ -73,14 +73,33 @@ impl CaptureOverlay {
             rect,
         } = self.phase
             && sel_mon == monitor_idx
-            && self.toolbar_drag_ctrl.is_dragging()
+            && self.deck_drag.is_dragging()
+        {
+            let mon_w = self.monitors[monitor_idx].logical_w;
+            let mon_h = self.monitors[monitor_idx].logical_h;
+            let state = self.toolbar_state();
+            if self.deck_drag.on_motion(pos, |off| {
+                ToolbarLayout::clamp_deck_offset(rect, mon_w, mon_h, &state, off)
+            }) {
+                self.mark_dirty(monitor_idx);
+            }
+            return;
+        }
+
+        if let OverlayPhase::Selected {
+            monitor_idx: sel_mon,
+            rect,
+        } = self.phase
+            && sel_mon == monitor_idx
+            && self.toolbar_drag.is_dragging()
         {
             let mon_w = self.monitors[monitor_idx].logical_w;
             let mon_h = self.monitors[monitor_idx].logical_h;
             let mode = self.toolbar_mode();
             let state = self.toolbar_state();
-            if self.toolbar_drag_ctrl.on_motion(pos, |off| {
-                ToolbarLayout::clamp_overlay_offset(rect, mon_w, mon_h, mode, &state, off)
+            let deck_off = self.deck_drag.offset;
+            if self.toolbar_drag.on_motion(pos, |off| {
+                ToolbarLayout::clamp_palette_offset(rect, mon_w, mon_h, mode, &state, off, deck_off)
             }) {
                 self.mark_dirty(monitor_idx);
             }
@@ -222,7 +241,7 @@ impl CaptureOverlay {
         let ix = pos.0.round() as i32;
         let iy = pos.1.round() as i32;
 
-        // 1. Dual-capsule toolbar hit-test in Selected state.
+        // 1. CaptureDeck & unified AnnotationPalette hit-test in Selected state.
         if let OverlayPhase::Selected {
             monitor_idx: sel_mon,
             rect,
@@ -231,10 +250,11 @@ impl CaptureOverlay {
         {
             let layout = self.toolbar_layout(monitor_idx, rect);
             let hit = layout.hit_test(pos.0, pos.1);
-            let is_drag_zone = hit == Some(ToolbarHit::DragHandle)
-                || (hit.is_none() && layout.contains_primary_capsule(pos.0, pos.1));
-            if is_drag_zone {
-                let reset = self.toolbar_drag_ctrl.on_grip_press_at(pos, Instant::now());
+            let is_deck_drag_zone = hit == Some(ToolbarHit::DeckDragHandle)
+                || (hit == Some(ToolbarHit::DeckPanel)
+                    && layout.contains_deck_header(pos.0, pos.1));
+            if is_deck_drag_zone {
+                let reset = self.deck_drag.on_grip_press_at(pos, Instant::now());
                 if reset {
                     self.update_hover_state(monitor_idx, pos);
                 } else {
@@ -247,39 +267,47 @@ impl CaptureOverlay {
                     OverlayPointerOutcome::None
                 };
             }
+            let is_palette_drag_zone = hit == Some(ToolbarHit::DragHandle)
+                || (hit.is_none() && layout.contains_primary_capsule(pos.0, pos.1));
+            if is_palette_drag_zone {
+                let reset = self.toolbar_drag.on_grip_press_at(pos, Instant::now());
+                if reset {
+                    self.update_hover_state(monitor_idx, pos);
+                } else {
+                    self.hovered_toolbar = None;
+                }
+                self.mark_dirty(monitor_idx);
+                return OverlayPointerOutcome::None;
+            }
             if let Some(hit) = hit {
-                self.toolbar_drag_ctrl.clear_double_click_history();
+                self.deck_drag.clear_double_click_history();
+                self.toolbar_drag.clear_double_click_history();
                 match hit {
+                    ToolbarHit::DeckPanel => return OverlayPointerOutcome::None,
+                    ToolbarHit::DeckMode(mode) => {
+                        let out = self.set_deck_mode(mode);
+                        self.update_hover_state(monitor_idx, pos);
+                        return out;
+                    }
                     ToolbarHit::Action(ToolbarAction::LiveToggle) => {
-                        self.record_popover.open = false;
                         return OverlayPointerOutcome::ToggleLiveMode;
                     }
-                    ToolbarHit::Action(ToolbarAction::Record) => {
-                        if self.standalone || self.live_mode {
-                            return OverlayPointerOutcome::None;
-                        }
-                        let opening = !self.record_popover.open;
-                        self.record_popover.open = opening;
-                        let mut was_font_open = false;
-                        let mut ended_text = false;
-                        if opening {
-                            self.editor.color_picker_open = false;
-                            let _ = self.editor.cancel_eyedropper();
-                            was_font_open = self.editor.close_font_picker();
-                            ended_text = self.editor.commit_text_session();
-                        }
+                    ToolbarHit::Action(ToolbarAction::ToggleAnnotate) => {
+                        let out = self.toggle_annotate();
+                        self.update_hover_state(monitor_idx, pos);
+                        return out;
+                    }
+                    ToolbarHit::Action(ToolbarAction::ClearAll) => {
+                        let had_ime =
+                            self.editor.is_text_editing() || self.editor.is_font_picker_open();
+                        let _ = self.editor.clear_all();
                         self.update_hover_state(monitor_idx, pos);
                         self.mark_dirty(monitor_idx);
-                        return if was_font_open {
-                            OverlayPointerOutcome::ImeRetarget
-                        } else if ended_text {
+                        return if had_ime {
                             OverlayPointerOutcome::ImeDisable
                         } else {
                             OverlayPointerOutcome::None
                         };
-                    }
-                    ToolbarHit::RecordPopoverPanel => {
-                        return OverlayPointerOutcome::None;
                     }
                     ToolbarHit::RecordFormat(fmt) => {
                         self.record_popover.select_format(fmt);
@@ -312,7 +340,6 @@ impl CaptureOverlay {
                         return OverlayPointerOutcome::None;
                     }
                     ToolbarHit::RecordStart => {
-                        self.record_popover.open = false;
                         let _ = self.editor.close_font_picker();
                         let _ = self.editor.commit_text_session();
                         return OverlayPointerOutcome::StartRecording(
@@ -320,12 +347,11 @@ impl CaptureOverlay {
                         );
                     }
                     ToolbarHit::Action(act) => {
-                        self.record_popover.open = false;
                         let _ = self.editor.close_font_picker();
                         let _ = self.editor.commit_text_session();
                         let action = match act {
                             ToolbarAction::LiveToggle
-                            | ToolbarAction::Record
+                            | ToolbarAction::ToggleAnnotate
                             | ToolbarAction::ClearAll => unreachable!(),
                             ToolbarAction::Pin => Action::OverlayPin,
                             ToolbarAction::Save => Action::OverlaySave,
@@ -335,7 +361,6 @@ impl CaptureOverlay {
                         return OverlayPointerOutcome::TriggerAction(action);
                     }
                     ToolbarHit::Slider(_) | ToolbarHit::PickerSv | ToolbarHit::PickerHue => {
-                        self.record_popover.open = false;
                         if self.editor.begin_toolbar_drag(&layout, hit, pos) {
                             self.update_hover_state(monitor_idx, pos);
                             self.mark_dirty(monitor_idx);
@@ -343,8 +368,12 @@ impl CaptureOverlay {
                         return OverlayPointerOutcome::None;
                     }
                     other => {
-                        self.record_popover.open = false;
                         let out = self.editor.apply_toolbar_hit(other, text);
+                        if let Some(t) = self.editor.active_tool
+                            && t != AnnotationTool::Select
+                        {
+                            self.last_annotate_tool = t;
+                        }
                         self.update_hover_state(monitor_idx, pos);
                         self.mark_dirty(monitor_idx);
                         return if out.ime_retarget {
@@ -398,11 +427,6 @@ impl CaptureOverlay {
                 self.mark_dirty(monitor_idx);
                 return OverlayPointerOutcome::None;
             }
-            if self.close_record_popover() {
-                self.update_hover_state(monitor_idx, pos);
-                self.mark_dirty(monitor_idx);
-                return OverlayPointerOutcome::None;
-            }
             if self.editor.close_font_picker() {
                 self.update_hover_state(monitor_idx, pos);
                 self.mark_dirty(monitor_idx);
@@ -442,7 +466,7 @@ impl CaptureOverlay {
                     && handle != SelectionHandle::Move
                 {
                     self.hovered_toolbar = None;
-                    self.toolbar_drag_ctrl.reset();
+                    self.reset_panel_drags();
                     self.editor.selected_item = None;
                     self.phase = OverlayPhase::Adjusting {
                         monitor_idx,
@@ -490,7 +514,7 @@ impl CaptureOverlay {
                 && (pos.0 - px).hypot(pos.1 - py) <= DOUBLE_CLICK_MAX_DIST
             {
                 self.last_click = None;
-                if matches!(self.delivery, CaptureDelivery::Record(_)) {
+                if self.is_record_mode() || matches!(self.delivery, CaptureDelivery::Record(_)) {
                     return OverlayPointerOutcome::StartRecording(self.current_record_options());
                 }
                 return OverlayPointerOutcome::TriggerAction(Action::OverlayCopy);
@@ -509,7 +533,7 @@ impl CaptureOverlay {
             && let Some(handle) = hit_test_selection(rect, pos.0, pos.1, HANDLE_HIT_RADIUS)
         {
             self.hovered_toolbar = None;
-            self.toolbar_drag_ctrl.reset();
+            self.reset_panel_drags();
             self.phase = OverlayPhase::Adjusting {
                 monitor_idx,
                 handle,
@@ -528,7 +552,8 @@ impl CaptureOverlay {
         let clamped_x = ix.clamp(0, mon.logical_w as i32);
         let clamped_y = iy.clamp(0, mon.logical_h as i32);
         self.hovered_toolbar = None;
-        self.toolbar_drag_ctrl.reset();
+        self.reset_panel_drags();
+        self.annotate_open = false;
         let prev_style = self.editor.style.clone();
         let prev_recent = self.editor.recent_fonts.clone();
         self.editor = CanvasEditor::new_with_style_and_recent(true, None, prev_style, prev_recent);
@@ -557,7 +582,7 @@ impl CaptureOverlay {
         self.cursor_monitor = Some(monitor_idx);
         self.cursor_pos = pos;
 
-        if self.toolbar_drag_ctrl.on_release() {
+        if self.deck_drag.on_release() || self.toolbar_drag.on_release() {
             self.update_hover_state(monitor_idx, pos);
             self.mark_dirty(monitor_idx);
             return if self.live_mode {
@@ -610,6 +635,8 @@ impl CaptureOverlay {
                     };
                     self.cached_crop = None;
                     if matches!(self.delivery, CaptureDelivery::Record(_)) {
+                        self.deck_mode = DeckMode::Record;
+                        self.annotate_open = false;
                         self.record_popover.open = true;
                         self.editor.color_picker_open = false;
                         let _ = self.editor.close_font_picker();
@@ -653,7 +680,7 @@ impl CaptureOverlay {
         if self.live_mode {
             return OverlayPointerOutcome::None;
         }
-        if self.close_record_popover() {
+        if !matches!(self.delivery, CaptureDelivery::Record(_)) && self.close_record_mode() {
             self.mark_all_dirty();
             return OverlayPointerOutcome::None;
         }
@@ -688,9 +715,12 @@ impl CaptureOverlay {
             OverlayPhase::HoverSnap { .. } => {
                 OverlayPointerOutcome::TriggerAction(Action::OverlayCancel)
             }
-            OverlayPhase::Selected { .. } if self.editor.active_tool.is_some() => {
-                // First right-click while an annotation tool is active returns to selection mode
-                // without discarding the user's crop or annotations.
+            OverlayPhase::Selected { .. }
+                if self.annotate_open || self.editor.active_tool.is_some() =>
+            {
+                // First right-click while annotating closes AnnotationPalette and returns to
+                // selection mode without discarding the user's crop or drawn annotations.
+                self.annotate_open = false;
                 self.editor.active_tool = None;
                 self.editor.selected_item = None;
                 self.editor.draft = None;
@@ -704,7 +734,11 @@ impl CaptureOverlay {
                     hovered_window: None,
                 };
                 self.hovered_toolbar = None;
-                self.toolbar_drag_ctrl.reset();
+                self.annotate_open = false;
+                if !matches!(self.delivery, CaptureDelivery::Record(_)) {
+                    self.deck_mode = DeckMode::Photo;
+                }
+                self.reset_panel_drags();
                 let prev_style = self.editor.style.clone();
                 let prev_recent = self.editor.recent_fonts.clone();
                 self.editor =

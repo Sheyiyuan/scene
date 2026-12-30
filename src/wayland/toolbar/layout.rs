@@ -1,51 +1,39 @@
-//! Dual-capsule toolbar geometry layout, overlay anchor/clamping, and standalone surface sizing.
+//! Decoupled `CaptureDeck` + unified single-card `AnnotationPalette` geometry layout,
+//! non-overlapping overlay anchoring, drag clamping, and standalone floating surface sizing.
 
 use crate::geometry::RectI;
 
 use super::{
-    ACT_GAP, ATTR_GAP_Y, ATTR_H, BTN_CANCEL_W, BTN_CLEAR_W, BTN_COPY_W, BTN_DONE_W, BTN_LIVE_W,
-    BTN_PIN_W, BTN_RECORD_DONE_W, BTN_RECORD_W, BTN_SAVE_W, GRIP_GAP, GRIP_W, HitItem, MAIN_H,
-    MAIN_PAD, SEP_W, TOOLBAR_TOOLS, ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode,
-    ToolbarState,
+    ACT_GAP, ATTR_DIVIDER_H, ATTR_H, BTN_CANCEL_W, BTN_CLEAR_W, BTN_COPY_W, BTN_DONE_W, BTN_PIN_W,
+    BTN_RECORD_DONE_W, BTN_SAVE_W, GRIP_GAP, GRIP_W, HitItem, MAIN_PAD, MAIN_PAD_Y, POPOVER_GAP_Y,
+    SEP_W, TOOLS_ROW_H, ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState,
     attributes::{self, AttrBlueprint},
     color_picker::{self, PICKER_H, PICKER_W},
+    deck::{self, CAPTURE_DECK_W},
     font_picker::{self, FONT_PICKER_H, FONT_PICKER_W},
-    record_popover::{self, RECORD_POPOVER_H, RECORD_POPOVER_W},
     toolbar_tools_for_mode,
 };
 
-struct LayoutOrigins {
-    main: (f32, f32),
-    attr: Option<(f32, f32)>,
-    picker: Option<(f32, f32)>,
-    font_picker: Option<(f32, f32)>,
-    record_popover: Option<(f32, f32)>,
+const EDGE_MARGIN: f32 = 10.0;
+const PANEL_GAP: f32 = 8.0;
+
+struct LayoutSpec {
+    deck_origin: Option<(f32, f32)>,
+    palette_rect: Option<(f32, f32, f32, f32)>,
+    tools_row_rect: Option<(f32, f32, f32, f32)>,
+    attr_row_rect: Option<(f32, f32, f32, f32)>,
+    picker_origin: Option<(f32, f32)>,
+    font_picker_origin: Option<(f32, f32)>,
 }
 
 impl ToolbarLayout {
-    /// Horizontal offset of [`ToolbarAction::Record`] inside the main capsule in `Overlay` mode.
-    fn record_btn_offset_x() -> f32 {
-        let count = TOOLBAR_TOOLS.len() as f32;
-        let tools_w = count * super::TOOL_SIZE + (count - 1.0).max(0.0) * super::TOOL_GAP;
-        let undo_redo_w = 2.0 * super::TOOL_SIZE + super::TOOL_GAP;
-        MAIN_PAD + GRIP_W + GRIP_GAP + tools_w + SEP_W + undo_redo_w + SEP_W + BTN_LIVE_W + ACT_GAP
-    }
-
-    /// Main capsule logical dimensions `(width, height)` for `mode`.
-    pub fn main_size(mode: ToolbarMode) -> (f32, f32) {
+    /// Width of the top tools row inside `AnnotationPalette` for `mode`.
+    pub fn tools_row_size(mode: ToolbarMode) -> (f32, f32) {
         let count = toolbar_tools_for_mode(mode).len() as f32;
         let tools_w = count * super::TOOL_SIZE + (count - 1.0).max(0.0) * super::TOOL_GAP;
         let undo_redo_w = 2.0 * super::TOOL_SIZE + super::TOOL_GAP;
         let actions_w = match mode {
-            ToolbarMode::Overlay => {
-                BTN_LIVE_W
-                    + BTN_RECORD_W
-                    + BTN_PIN_W
-                    + BTN_SAVE_W
-                    + BTN_COPY_W
-                    + BTN_CANCEL_W
-                    + 5.0 * ACT_GAP
-            }
+            ToolbarMode::Overlay => BTN_CLEAR_W,
             ToolbarMode::Standalone => {
                 BTN_PIN_W + BTN_SAVE_W + BTN_COPY_W + BTN_CANCEL_W + 3.0 * ACT_GAP
             }
@@ -54,19 +42,34 @@ impl ToolbarLayout {
         };
         let w =
             MAIN_PAD * 2.0 + GRIP_W + GRIP_GAP + tools_w + SEP_W + undo_redo_w + SEP_W + actions_w;
-        (w, MAIN_H)
+        (w, TOOLS_ROW_H)
     }
 
-    /// Secondary attribute capsule logical dimensions `(width, height)`.
+    /// Logical dimensions `(width, height)` of the top tools row (compat alias).
+    pub fn main_size(mode: ToolbarMode) -> (f32, f32) {
+        Self::tools_row_size(mode)
+    }
+
+    /// Logical content dimensions `(width, height)` of the attached attributes row.
     pub fn attr_size(state: &ToolbarState) -> (f32, f32) {
-        let bp = AttrBlueprint::for_state(state, true);
-        (bp.width(), ATTR_H)
+        Self::attr_size_for_mode(ToolbarMode::Overlay, state)
     }
 
-    /// Secondary attribute capsule logical dimensions `(width, height)` for `mode`.
+    /// Logical content dimensions `(width, height)` of the attached attributes row for `mode`.
     pub fn attr_size_for_mode(mode: ToolbarMode, state: &ToolbarState) -> (f32, f32) {
         let bp = AttrBlueprint::for_state(state, mode != ToolbarMode::Record);
         (bp.width(), ATTR_H)
+    }
+
+    /// Unified single-card `AnnotationPalette` dimensions `(width, height)` for `mode` and `state`.
+    pub fn palette_size(mode: ToolbarMode, state: &ToolbarState) -> (f32, f32) {
+        let (tw, th) = Self::tools_row_size(mode);
+        if state.show_attributes() {
+            let (aw, ah) = Self::attr_size_for_mode(mode, state);
+            (tw.max(aw), th + ATTR_DIVIDER_H + ah)
+        } else {
+            (tw, th)
+        }
     }
 
     /// Total logical bounding size `(width, height)` needed for a standalone floating surface
@@ -87,26 +90,130 @@ impl ToolbarLayout {
         shadow_pad: u32,
         extra_top_pad: u32,
     ) -> (u32, u32) {
-        let (mw, mh) = Self::main_size(mode);
-        let (aw, ah) = if state.show_attributes() {
-            let (w, h) = Self::attr_size_for_mode(mode, state);
-            (w, ATTR_GAP_Y + h)
-        } else {
-            (0.0, 0.0)
-        };
-        let (pw, ph) = if state.show_color_picker() {
-            (PICKER_W, ATTR_GAP_Y + PICKER_H)
+        let (pw, ph) = Self::palette_size(mode, state);
+        let (pop_w, pop_h) = if state.show_color_picker() {
+            (PICKER_W, POPOVER_GAP_Y + PICKER_H)
         } else if state.show_font_picker() {
-            (FONT_PICKER_W, ATTR_GAP_Y + FONT_PICKER_H)
+            (FONT_PICKER_W, POPOVER_GAP_Y + FONT_PICKER_H)
         } else {
             (0.0, 0.0)
         };
-        let total_w = mw.max(aw).max(pw).ceil() as u32 + shadow_pad * 2;
-        let total_h = (mh + ah + ph).ceil() as u32 + shadow_pad * 2 + extra_top_pad;
+        let total_w = pw.max(pop_w).ceil() as u32 + shadow_pad * 2;
+        let total_h = (ph + pop_h).ceil() as u32 + shadow_pad * 2 + extra_top_pad;
         (total_w, total_h)
     }
 
-    /// Compute layout anchored near `selection` within monitor `(bounds_w, bounds_h)` at default offset `(0.0, 0.0)`.
+    /// Compute default `(x, y)` anchor for `CaptureDeck` relative to `selection` inside
+    /// `(bounds_w, bounds_h)`.
+    fn default_deck_anchor(
+        selection: RectI,
+        bounds_w: u32,
+        bounds_h: u32,
+        state: &ToolbarState,
+    ) -> (f32, f32) {
+        let (dw, dh) = state.deck_mode.deck_size();
+        let bw = bounds_w as f32;
+        let bh = bounds_h as f32;
+
+        // Horizontally centered on selection using constant 324px width -> zero horizontal shift.
+        let desired_x = selection.x as f32 + (selection.w as f32 - dw) * 0.5;
+        let base_x = desired_x.clamp(EDGE_MARGIN, (bw - dw - EDGE_MARGIN).max(EDGE_MARGIN));
+
+        let below_y = selection.bottom() as f32 + EDGE_MARGIN;
+        let above_y = selection.y as f32 - EDGE_MARGIN - dh;
+        let base_y = if below_y + dh + EDGE_MARGIN <= bh {
+            below_y
+        } else if above_y >= EDGE_MARGIN {
+            above_y
+        } else {
+            (selection.bottom() as f32 - EDGE_MARGIN - dh)
+                .clamp(EDGE_MARGIN, (bh - dh - EDGE_MARGIN).max(EDGE_MARGIN))
+        };
+        (base_x, base_y)
+    }
+
+    /// Clamp a user drag `offset` for `CaptureDeck` strictly within monitor bounds.
+    pub fn clamp_deck_offset(
+        selection: RectI,
+        bounds_w: u32,
+        bounds_h: u32,
+        state: &ToolbarState,
+        offset: (f32, f32),
+    ) -> (f32, f32) {
+        let (dw, dh) = state.deck_mode.deck_size();
+        let (base_x, base_y) = Self::default_deck_anchor(selection, bounds_w, bounds_h, state);
+        let bw = bounds_w as f32;
+        let bh = bounds_h as f32;
+        let clamped_x =
+            (base_x + offset.0).clamp(EDGE_MARGIN, (bw - dw - EDGE_MARGIN).max(EDGE_MARGIN));
+        let clamped_y =
+            (base_y + offset.1).clamp(EDGE_MARGIN, (bh - dh - EDGE_MARGIN).max(EDGE_MARGIN));
+        (clamped_x - base_x, clamped_y - base_y)
+    }
+
+    /// Compute default `(x, y)` anchor for `AnnotationPalette` in `Overlay` or `Standalone` mode,
+    /// avoiding overlap with `deck_rect` whenever `deck_rect` is present.
+    fn default_palette_anchor(
+        selection: RectI,
+        bounds_w: u32,
+        bounds_h: u32,
+        pw: f32,
+        ph: f32,
+        deck_rect: Option<(f32, f32, f32, f32)>,
+    ) -> (f32, f32) {
+        let bw = bounds_w as f32;
+        let bh = bounds_h as f32;
+        let max_x = (bw - pw - EDGE_MARGIN).max(EDGE_MARGIN);
+        let max_y = (bh - ph - EDGE_MARGIN).max(EDGE_MARGIN);
+
+        let base_x =
+            (selection.x as f32 + (selection.w as f32 - pw) * 0.5).clamp(EDGE_MARGIN, max_x);
+
+        let fits_y = |y: f32| y >= EDGE_MARGIN && y + ph + EDGE_MARGIN <= bh;
+        let overlaps_deck = |x: f32, y: f32| {
+            deck_rect.is_some_and(|(dx, dy, dw, dh)| {
+                x < dx + dw + PANEL_GAP
+                    && x + pw + PANEL_GAP > dx
+                    && y < dy + dh + PANEL_GAP
+                    && y + ph + PANEL_GAP > dy
+            })
+        };
+
+        let below_sel = selection.bottom() as f32 + EDGE_MARGIN;
+        let above_sel = selection.y as f32 - EDGE_MARGIN - ph;
+
+        let base_y = if let Some((_, dy, _, dh)) = deck_rect {
+            let deck_below_sel = dy >= selection.bottom() as f32 - 1.0;
+            let deck_above_sel = dy + dh <= selection.y as f32 + 1.0;
+            let below_deck = dy + dh + PANEL_GAP;
+            let above_deck = dy - PANEL_GAP - ph;
+
+            let candidates = if deck_below_sel {
+                [above_sel, below_deck, above_deck]
+            } else if deck_above_sel {
+                [below_sel, above_deck, below_deck]
+            } else {
+                // Deck is inside a large/fullscreen selection: stack palette right above deck.
+                [above_deck, below_deck, EDGE_MARGIN]
+            };
+
+            candidates
+                .into_iter()
+                .find(|&y| fits_y(y) && !overlaps_deck(base_x, y))
+                .or_else(|| candidates.into_iter().find(|&y| fits_y(y)))
+                .unwrap_or_else(|| (selection.y as f32 + EDGE_MARGIN).clamp(EDGE_MARGIN, max_y))
+        } else if fits_y(below_sel) {
+            below_sel
+        } else if fits_y(above_sel) {
+            above_sel
+        } else {
+            (selection.bottom() as f32 - EDGE_MARGIN - ph).clamp(EDGE_MARGIN, max_y)
+        };
+
+        (base_x, base_y)
+    }
+
+    /// Compute layout anchored near `selection` within monitor `(bounds_w, bounds_h)` at default offsets.
     pub fn compute_for_overlay(
         selection: RectI,
         bounds_w: u32,
@@ -114,78 +221,18 @@ impl ToolbarLayout {
         mode: ToolbarMode,
         state: &ToolbarState,
     ) -> Self {
-        Self::compute_for_overlay_with_offset(
+        Self::compute_for_overlay_with_offsets(
             selection,
             bounds_w,
             bounds_h,
             mode,
             state,
             (0.0, 0.0),
+            (0.0, 0.0),
         )
     }
 
-    /// Compute the default anchor `(base_x, base_y, default_attr_above)` for `selection` inside
-    /// `(bounds_w, bounds_h)`.
-    fn default_overlay_anchor(
-        selection: RectI,
-        bounds_w: u32,
-        bounds_h: u32,
-        mw: f32,
-        mh: f32,
-        show_attr: bool,
-        ah: f32,
-    ) -> (f32, f32, bool) {
-        let stack_h = if show_attr { mh + ATTR_GAP_Y + ah } else { mh };
-        let bw = bounds_w as f32;
-        let bh = bounds_h as f32;
-        let margin = 10.0_f32;
-
-        // Right-align to selection when it fits, else clamp inside monitor bounds.
-        let desired_x = (selection.right() as f32 - mw).max(selection.x as f32);
-        let base_x = desired_x.clamp(margin, (bw - mw - margin).max(margin));
-
-        let below_y = selection.bottom() as f32 + margin;
-        let above_y = selection.y as f32 - margin - stack_h;
-
-        let (base_y, attr_above) = if below_y + stack_h + margin <= bh {
-            (below_y, false)
-        } else if above_y >= margin {
-            (above_y, false)
-        } else if below_y + mh + margin <= bh {
-            (below_y, true)
-        } else {
-            let inside_y = (selection.bottom() as f32 - margin - stack_h)
-                .clamp(margin, (bh - stack_h - margin).max(margin));
-            (inside_y, false)
-        };
-        (base_x, base_y, attr_above)
-    }
-
-    /// Clamp a user drag `offset` so the primary capsule stays cleanly within monitor bounds
-    /// without accumulating dead-zone overrun past edges.
-    pub fn clamp_overlay_offset(
-        selection: RectI,
-        bounds_w: u32,
-        bounds_h: u32,
-        mode: ToolbarMode,
-        state: &ToolbarState,
-        offset: (f32, f32),
-    ) -> (f32, f32) {
-        let (mw, mh) = Self::main_size(mode);
-        let show_attr = state.show_attributes();
-        let ah = if show_attr { ATTR_H } else { 0.0 };
-        let (base_x, base_y, _) =
-            Self::default_overlay_anchor(selection, bounds_w, bounds_h, mw, mh, show_attr, ah);
-        let bw = bounds_w as f32;
-        let bh = bounds_h as f32;
-        let margin = 10.0_f32;
-        let clamped_x = (base_x + offset.0).clamp(margin, (bw - mw - margin).max(margin));
-        let clamped_y = (base_y + offset.1).clamp(margin, (bh - mh - margin).max(margin));
-        (clamped_x - base_x, clamped_y - base_y)
-    }
-
-    /// Compute layout anchored near `selection` within monitor `(bounds_w, bounds_h)`, shifted by
-    /// user drag `offset` and clamped strictly within monitor bounds.
+    /// Compute layout anchored near `selection` with palette drag `offset` and default deck offset.
     pub fn compute_for_overlay_with_offset(
         selection: RectI,
         bounds_w: u32,
@@ -194,51 +241,173 @@ impl ToolbarLayout {
         state: &ToolbarState,
         offset: (f32, f32),
     ) -> Self {
-        let (mw, mh) = Self::main_size(mode);
-        let show_attr = state.show_attributes();
-        let ah = if show_attr { ATTR_H } else { 0.0 };
-        let anchor =
-            Self::default_overlay_anchor(selection, bounds_w, bounds_h, mw, mh, show_attr, ah);
-        Self::compute_anchored(anchor, bounds_w, bounds_h, mode, state, offset)
+        Self::compute_for_overlay_with_offsets(
+            selection,
+            bounds_w,
+            bounds_h,
+            mode,
+            state,
+            offset,
+            (0.0, 0.0),
+        )
     }
 
-    /// Compute the default anchor `(base_x, base_y, default_attr_above)` below (or flipped above)
-    /// the recording HUD control capsule `capsule_rect`.
+    /// Clamp a user drag `offset` for `AnnotationPalette` so the unified card stays strictly
+    /// within monitor bounds.
+    pub fn clamp_overlay_offset(
+        selection: RectI,
+        bounds_w: u32,
+        bounds_h: u32,
+        mode: ToolbarMode,
+        state: &ToolbarState,
+        offset: (f32, f32),
+    ) -> (f32, f32) {
+        Self::clamp_palette_offset(
+            selection,
+            bounds_w,
+            bounds_h,
+            mode,
+            state,
+            offset,
+            (0.0, 0.0),
+        )
+    }
+
+    /// Clamp a user drag `offset` for `AnnotationPalette` given the current `deck_offset`.
+    pub fn clamp_palette_offset(
+        selection: RectI,
+        bounds_w: u32,
+        bounds_h: u32,
+        mode: ToolbarMode,
+        state: &ToolbarState,
+        palette_offset: (f32, f32),
+        deck_offset: (f32, f32),
+    ) -> (f32, f32) {
+        let (pw, ph) = Self::palette_size(mode, state);
+        let deck_rect = (mode == ToolbarMode::Overlay).then(|| {
+            let (base_dx, base_dy) =
+                Self::default_deck_anchor(selection, bounds_w, bounds_h, state);
+            let clamped =
+                Self::clamp_deck_offset(selection, bounds_w, bounds_h, state, deck_offset);
+            let (dw, dh) = state.deck_mode.deck_size();
+            (base_dx + clamped.0, base_dy + clamped.1, dw, dh)
+        });
+        let (base_x, base_y) =
+            Self::default_palette_anchor(selection, bounds_w, bounds_h, pw, ph, deck_rect);
+        let bw = bounds_w as f32;
+        let bh = bounds_h as f32;
+        let clamped_x = (base_x + palette_offset.0)
+            .clamp(EDGE_MARGIN, (bw - pw - EDGE_MARGIN).max(EDGE_MARGIN));
+        let clamped_y = (base_y + palette_offset.1)
+            .clamp(EDGE_MARGIN, (bh - ph - EDGE_MARGIN).max(EDGE_MARGIN));
+        (clamped_x - base_x, clamped_y - base_y)
+    }
+
+    /// Compute full overlay layout with independent `palette_offset` and `deck_offset`.
+    pub fn compute_for_overlay_with_offsets(
+        selection: RectI,
+        bounds_w: u32,
+        bounds_h: u32,
+        mode: ToolbarMode,
+        state: &ToolbarState,
+        palette_offset: (f32, f32),
+        deck_offset: (f32, f32),
+    ) -> Self {
+        let bw = bounds_w as f32;
+        let bh = bounds_h as f32;
+
+        // 1. Place decoupled CaptureDeck in Overlay mode.
+        let deck_rect = (mode == ToolbarMode::Overlay).then(|| {
+            let (base_dx, base_dy) =
+                Self::default_deck_anchor(selection, bounds_w, bounds_h, state);
+            let clamped =
+                Self::clamp_deck_offset(selection, bounds_w, bounds_h, state, deck_offset);
+            let (dw, dh) = state.deck_mode.deck_size();
+            (
+                (base_dx + clamped.0).clamp(
+                    EDGE_MARGIN,
+                    (bw - CAPTURE_DECK_W - EDGE_MARGIN).max(EDGE_MARGIN),
+                ),
+                (base_dy + clamped.1).clamp(EDGE_MARGIN, (bh - dh - EDGE_MARGIN).max(EDGE_MARGIN)),
+                dw,
+                dh,
+            )
+        });
+
+        // 2. Place unified single-card AnnotationPalette when visible.
+        let show_palette = state.show_palette(mode);
+        let (palette_rect, tools_row_rect, attr_row_rect, picker_origin, font_picker_origin) =
+            if show_palette {
+                let (pw, ph) = Self::palette_size(mode, state);
+                let (base_px, base_py) =
+                    Self::default_palette_anchor(selection, bounds_w, bounds_h, pw, ph, deck_rect);
+                let px = (base_px + palette_offset.0)
+                    .clamp(EDGE_MARGIN, (bw - pw - EDGE_MARGIN).max(EDGE_MARGIN));
+                let py = (base_py + palette_offset.1)
+                    .clamp(EDGE_MARGIN, (bh - ph - EDGE_MARGIN).max(EDGE_MARGIN));
+
+                let (tools_r, attr_r, picker_o, font_o) = Self::place_palette_subregions(
+                    (px, py, pw, ph),
+                    bw,
+                    bh,
+                    mode,
+                    state,
+                    deck_rect,
+                );
+                (
+                    Some((px, py, pw, ph)),
+                    Some(tools_r),
+                    attr_r,
+                    picker_o,
+                    font_o,
+                )
+            } else {
+                (None, None, None, None, None)
+            };
+
+        Self::build(
+            LayoutSpec {
+                deck_origin: deck_rect.map(|(x, y, _, _)| (x, y)),
+                palette_rect,
+                tools_row_rect,
+                attr_row_rect,
+                picker_origin,
+                font_picker_origin,
+            },
+            mode,
+            state,
+        )
+    }
+
+    /// Compute default `(x, y)` anchor for `ToolbarMode::Record` palette relative to `capsule_rect`.
     fn default_record_hud_anchor(
         capsule_rect: (f32, f32, f32, f32),
         bounds_w: u32,
         bounds_h: u32,
-        mw: f32,
-        mh: f32,
-        show_attr: bool,
-        ah: f32,
-    ) -> (f32, f32, bool) {
-        let stack_h = if show_attr { mh + ATTR_GAP_Y + ah } else { mh };
+        pw: f32,
+        ph: f32,
+    ) -> (f32, f32) {
         let bw = bounds_w as f32;
         let bh = bounds_h as f32;
-        let margin = 10.0_f32;
         let gap = 10.0_f32;
         let (cx, cy, cw, ch) = capsule_rect;
 
-        let base_x = (cx + (cw - mw) * 0.5).clamp(margin, (bw - mw - margin).max(margin));
+        let base_x =
+            (cx + (cw - pw) * 0.5).clamp(EDGE_MARGIN, (bw - pw - EDGE_MARGIN).max(EDGE_MARGIN));
         let below_y = cy + ch + gap;
-        let above_main_y = cy - gap - mh;
+        let above_y = cy - gap - ph;
 
-        let (base_y, attr_above) = if below_y + stack_h + margin <= bh {
-            (below_y, false)
-        } else if cy - gap - stack_h >= margin {
-            (above_main_y, true)
-        } else if below_y + mh + margin <= bh {
-            (below_y, true)
-        } else if above_main_y >= margin {
-            (above_main_y, false)
+        let base_y = if below_y + ph + EDGE_MARGIN <= bh {
+            below_y
+        } else if above_y >= EDGE_MARGIN {
+            above_y
         } else {
-            ((bh - mh - margin).max(margin), true)
+            (bh - ph - EDGE_MARGIN).max(EDGE_MARGIN)
         };
-        (base_x, base_y, attr_above)
+        (base_x, base_y)
     }
 
-    /// Clamp a user drag `offset` for the recording HUD annotation toolbar within monitor bounds.
+    /// Clamp a user drag `offset` for the recording HUD annotation palette within monitor bounds.
     pub fn clamp_record_hud_offset(
         capsule_rect: (f32, f32, f32, f32),
         bounds_w: u32,
@@ -246,27 +415,19 @@ impl ToolbarLayout {
         state: &ToolbarState,
         offset: (f32, f32),
     ) -> (f32, f32) {
-        let (mw, mh) = Self::main_size(ToolbarMode::Record);
-        let show_attr = state.show_attributes();
-        let ah = if show_attr { ATTR_H } else { 0.0 };
-        let (base_x, base_y, _) = Self::default_record_hud_anchor(
-            capsule_rect,
-            bounds_w,
-            bounds_h,
-            mw,
-            mh,
-            show_attr,
-            ah,
-        );
+        let (pw, ph) = Self::palette_size(ToolbarMode::Record, state);
+        let (base_x, base_y) =
+            Self::default_record_hud_anchor(capsule_rect, bounds_w, bounds_h, pw, ph);
         let bw = bounds_w as f32;
         let bh = bounds_h as f32;
-        let margin = 10.0_f32;
-        let clamped_x = (base_x + offset.0).clamp(margin, (bw - mw - margin).max(margin));
-        let clamped_y = (base_y + offset.1).clamp(margin, (bh - mh - margin).max(margin));
+        let clamped_x =
+            (base_x + offset.0).clamp(EDGE_MARGIN, (bw - pw - EDGE_MARGIN).max(EDGE_MARGIN));
+        let clamped_y =
+            (base_y + offset.1).clamp(EDGE_MARGIN, (bh - ph - EDGE_MARGIN).max(EDGE_MARGIN));
         (clamped_x - base_x, clamped_y - base_y)
     }
 
-    /// Compute [`ToolbarMode::Record`] layout anchored to `capsule_rect` with drag `offset`.
+    /// Compute [`ToolbarMode::Record`] unified palette layout anchored to `capsule_rect`.
     pub fn compute_for_record_hud(
         capsule_rect: (f32, f32, f32, f32),
         bounds_w: u32,
@@ -274,139 +435,97 @@ impl ToolbarLayout {
         state: &ToolbarState,
         offset: (f32, f32),
     ) -> Self {
-        let (mw, mh) = Self::main_size(ToolbarMode::Record);
-        let show_attr = state.show_attributes();
-        let ah = if show_attr { ATTR_H } else { 0.0 };
-        let anchor = Self::default_record_hud_anchor(
-            capsule_rect,
-            bounds_w,
-            bounds_h,
-            mw,
-            mh,
-            show_attr,
-            ah,
-        );
-        Self::compute_anchored(
-            anchor,
-            bounds_w,
-            bounds_h,
+        let bw = bounds_w as f32;
+        let bh = bounds_h as f32;
+        let (pw, ph) = Self::palette_size(ToolbarMode::Record, state);
+        let (base_x, base_y) =
+            Self::default_record_hud_anchor(capsule_rect, bounds_w, bounds_h, pw, ph);
+        let px = (base_x + offset.0).clamp(EDGE_MARGIN, (bw - pw - EDGE_MARGIN).max(EDGE_MARGIN));
+        let py = (base_y + offset.1).clamp(EDGE_MARGIN, (bh - ph - EDGE_MARGIN).max(EDGE_MARGIN));
+
+        let (tools_r, attr_r, picker_o, font_o) = Self::place_palette_subregions(
+            (px, py, pw, ph),
+            bw,
+            bh,
             ToolbarMode::Record,
             state,
-            offset,
+            Some(capsule_rect),
+        );
+
+        Self::build(
+            LayoutSpec {
+                deck_origin: None,
+                palette_rect: Some((px, py, pw, ph)),
+                tools_row_rect: Some(tools_r),
+                attr_row_rect: attr_r,
+                picker_origin: picker_o,
+                font_picker_origin: font_o,
+            },
+            ToolbarMode::Record,
+            state,
         )
     }
 
-    fn compute_anchored(
-        anchor: (f32, f32, bool),
-        bounds_w: u32,
-        bounds_h: u32,
+    /// Place tools row, attached attributes row, and auto-flipping HSV/font popovers inside/around
+    /// the unified palette card `palette`.
+    #[allow(clippy::type_complexity)]
+    fn place_palette_subregions(
+        palette: (f32, f32, f32, f32),
+        bw: f32,
+        bh: f32,
         mode: ToolbarMode,
         state: &ToolbarState,
-        offset: (f32, f32),
-    ) -> Self {
-        let (mw, mh) = Self::main_size(mode);
+        avoid_rect: Option<(f32, f32, f32, f32)>,
+    ) -> (
+        (f32, f32, f32, f32),
+        Option<(f32, f32, f32, f32)>,
+        Option<(f32, f32)>,
+        Option<(f32, f32)>,
+    ) {
+        let (px, py, pw, ph) = palette;
+        let tools_r = (px, py, pw, TOOLS_ROW_H);
         let show_attr = state.show_attributes();
+        let attr_r = show_attr.then_some((px, py + TOOLS_ROW_H + ATTR_DIVIDER_H, pw, ATTR_H));
+
         let bp = AttrBlueprint::for_state(state, mode != ToolbarMode::Record);
-        let (aw, ah) = if show_attr {
-            (bp.width(), ATTR_H)
-        } else {
-            (0.0, 0.0)
-        };
+        let attr_content_x = px + ((pw - bp.width()) * 0.5).max(0.0);
 
-        let bw = bounds_w as f32;
-        let bh = bounds_h as f32;
-        let margin = 10.0_f32;
-        let (base_x, base_y, default_attr_above) = anchor;
-
-        let has_offset = offset.0.abs() > 1e-4 || offset.1.abs() > 1e-4;
-        let main_x = (base_x + offset.0).clamp(margin, (bw - mw - margin).max(margin));
-        let main_y = (base_y + offset.1).clamp(margin, (bh - mh - margin).max(margin));
-
-        let attr_above = if !has_offset {
-            default_attr_above
-        } else if main_y + mh + ATTR_GAP_Y + ah + margin <= bh {
-            false
-        } else if main_y - ATTR_GAP_Y - ah >= margin {
-            true
-        } else {
-            default_attr_above
-        };
-
-        let attr_origin = if show_attr {
-            let ax = (main_x + (mw - aw) * 0.5).clamp(margin, (bw - aw - margin).max(margin));
-            let ay = if attr_above {
-                (main_y - ATTR_GAP_Y - ah).max(margin)
-            } else {
-                (main_y + mh + ATTR_GAP_Y).min((bh - ah - margin).max(margin))
+        let place_popover = |anchor_x: f32, pop_w: f32, pop_h: f32| {
+            let ox = anchor_x.clamp(EDGE_MARGIN, (bw - pop_w - EDGE_MARGIN).max(EDGE_MARGIN));
+            let below_y = py + ph + POPOVER_GAP_Y;
+            let above_y = py - POPOVER_GAP_Y - pop_h;
+            let hits_avoid = |y: f32| {
+                avoid_rect.is_some_and(|(ax, ay, aw, ah)| {
+                    ox < ax + aw + 4.0
+                        && ox + pop_w + 4.0 > ax
+                        && y < ay + ah + 4.0
+                        && y + pop_h + 4.0 > ay
+                })
             };
-            Some((ax, ay))
-        } else {
-            None
-        };
-
-        let place_popover = |anchor_x: f32, ay: f32, pop_w: f32, pop_h: f32| {
-            let px = anchor_x.clamp(margin, (bw - pop_w - margin).max(margin));
-            let below_attr = ay + ah + ATTR_GAP_Y;
-            let top_most = main_y.min(ay);
-            let py = if !attr_above && below_attr + pop_h + margin <= bh {
-                below_attr
-            } else if top_most - ATTR_GAP_Y - pop_h >= margin {
-                top_most - ATTR_GAP_Y - pop_h
-            } else if below_attr + pop_h + margin <= bh {
-                below_attr
-            } else {
-                (bh - pop_h - margin).max(margin)
-            };
-            (px, py)
-        };
-
-        let picker_origin = if let Some((ax, ay)) = attr_origin
-            && state.show_color_picker()
-        {
-            Some(place_popover(ax, ay, PICKER_W, PICKER_H))
-        } else {
-            None
-        };
-
-        let font_picker_origin = if let Some((ax, ay)) = attr_origin
-            && state.show_font_picker()
-        {
-            let anchor_x = ax + bp.font_btn_offset_x().unwrap_or(0.0);
-            Some(place_popover(anchor_x, ay, FONT_PICKER_W, FONT_PICKER_H))
-        } else {
-            None
-        };
-
-        let record_popover_origin = if mode == ToolbarMode::Overlay && state.show_record_popover() {
-            let rec_center_x = main_x + Self::record_btn_offset_x() + BTN_RECORD_W * 0.5;
-            let px = (rec_center_x - RECORD_POPOVER_W * 0.5)
-                .clamp(margin, (bw - RECORD_POPOVER_W - margin).max(margin));
-            let bottom_most = attr_origin.map_or(main_y + mh, |(_, ay)| (ay + ah).max(main_y + mh));
-            let top_most = attr_origin.map_or(main_y, |(_, ay)| main_y.min(ay));
-            let below_y = bottom_most + ATTR_GAP_Y;
-            let py = if below_y + RECORD_POPOVER_H + margin <= bh {
+            let below_fits = below_y + pop_h + EDGE_MARGIN <= bh;
+            let above_fits = above_y >= EDGE_MARGIN;
+            let oy = if below_fits && !hits_avoid(below_y) {
                 below_y
-            } else if top_most - ATTR_GAP_Y - RECORD_POPOVER_H >= margin {
-                top_most - ATTR_GAP_Y - RECORD_POPOVER_H
+            } else if above_fits && !hits_avoid(above_y) {
+                above_y
+            } else if below_fits {
+                below_y
+            } else if above_fits {
+                above_y
             } else {
-                (bh - RECORD_POPOVER_H - margin).max(margin)
+                (bh - pop_h - EDGE_MARGIN).max(EDGE_MARGIN)
             };
-            Some((px, py))
-        } else {
-            None
+            (ox, oy)
         };
 
-        Self::build(
-            LayoutOrigins {
-                main: (main_x, main_y),
-                attr: attr_origin,
-                picker: picker_origin,
-                font_picker: font_picker_origin,
-                record_popover: record_popover_origin,
-            },
-            mode,
-            state,
-        )
+        let picker_o = (show_attr && state.show_color_picker())
+            .then(|| place_popover(attr_content_x, PICKER_W, PICKER_H));
+        let font_o = (show_attr && state.show_font_picker()).then(|| {
+            let anchor_x = attr_content_x + bp.font_btn_offset_x().unwrap_or(0.0);
+            place_popover(anchor_x, FONT_PICKER_W, FONT_PICKER_H)
+        });
+
+        (tools_r, attr_r, picker_o, font_o)
     }
 
     /// Compute layout inside a standalone floating surface starting at `(pad, pad)`.
@@ -414,9 +533,9 @@ impl ToolbarLayout {
         pad: f32,
         mode: ToolbarMode,
         state: &ToolbarState,
-        attr_above: bool,
+        pop_above: bool,
     ) -> Self {
-        Self::compute_standalone_with_top_pad(pad, pad, mode, state, attr_above)
+        Self::compute_standalone_with_top_pad(pad, pad, mode, state, pop_above)
     }
 
     /// Compute layout inside a standalone floating surface starting at `(pad_x, pad_top)`.
@@ -425,18 +544,14 @@ impl ToolbarLayout {
         pad_top: f32,
         mode: ToolbarMode,
         state: &ToolbarState,
-        attr_above: bool,
+        pop_above: bool,
     ) -> Self {
-        let (mw, mh) = Self::main_size(mode);
+        let (pw, ph) = Self::palette_size(mode, state);
         let show_attr = state.show_attributes();
         let show_color = state.show_color_picker();
         let show_font = state.show_font_picker();
         let bp = AttrBlueprint::for_state(state, mode != ToolbarMode::Record);
-        let (aw, ah) = if show_attr {
-            (bp.width(), ATTR_H)
-        } else {
-            (0.0, 0.0)
-        };
+
         let pop_w = if show_color {
             PICKER_W
         } else if show_font {
@@ -444,82 +559,84 @@ impl ToolbarLayout {
         } else {
             0.0
         };
-        let outer_w = mw.max(aw).max(pop_w);
-        let main_x = pad_x + (outer_w - mw) * 0.5;
-        let ax = pad_x + (outer_w - aw) * 0.5;
-        let px = ax.clamp(pad_x, (pad_x + outer_w - PICKER_W).max(pad_x));
-        let fx = (ax + bp.font_btn_offset_x().unwrap_or(0.0))
+        let outer_w = pw.max(pop_w);
+        let pal_x = pad_x + (outer_w - pw) * 0.5;
+        let attr_content_x = pal_x + ((pw - bp.width()) * 0.5).max(0.0);
+        let color_x = attr_content_x.clamp(pad_x, (pad_x + outer_w - PICKER_W).max(pad_x));
+        let font_x = (attr_content_x + bp.font_btn_offset_x().unwrap_or(0.0))
             .clamp(pad_x, (pad_x + outer_w - FONT_PICKER_W).max(pad_x));
 
-        let (main_y, attr_origin, picker_origin, font_picker_origin) = if show_attr {
-            if attr_above {
-                if show_color {
-                    let py = pad_top;
-                    let ay = py + PICKER_H + ATTR_GAP_Y;
-                    let my = ay + ah + ATTR_GAP_Y;
-                    (my, Some((ax, ay)), Some((px, py)), None)
-                } else if show_font {
-                    let fy = pad_top;
-                    let ay = fy + FONT_PICKER_H + ATTR_GAP_Y;
-                    let my = ay + ah + ATTR_GAP_Y;
-                    (my, Some((ax, ay)), None, Some((fx, fy)))
-                } else {
-                    let ay = pad_top;
-                    let my = ay + ah + ATTR_GAP_Y;
-                    (my, Some((ax, ay)), None, None)
-                }
+        let (pal_y, picker_origin, font_picker_origin) = if pop_above {
+            if show_color {
+                (
+                    pad_top + PICKER_H + POPOVER_GAP_Y,
+                    Some((color_x, pad_top)),
+                    None,
+                )
+            } else if show_font {
+                (
+                    pad_top + FONT_PICKER_H + POPOVER_GAP_Y,
+                    None,
+                    Some((font_x, pad_top)),
+                )
             } else {
-                let my = pad_top;
-                let ay = my + mh + ATTR_GAP_Y;
-                let picker = if show_color {
-                    Some((px, ay + ah + ATTR_GAP_Y))
-                } else {
-                    None
-                };
-                let font_picker = if show_font {
-                    Some((fx, ay + ah + ATTR_GAP_Y))
-                } else {
-                    None
-                };
-                (my, Some((ax, ay)), picker, font_picker)
+                (pad_top, None, None)
             }
         } else {
-            (pad_top, None, None, None)
+            let pop_y = pad_top + ph + POPOVER_GAP_Y;
+            let picker = show_color.then_some((color_x, pop_y));
+            let font = show_font.then_some((font_x, pop_y));
+            (pad_top, picker, font)
         };
 
+        let tools_r = (pal_x, pal_y, pw, TOOLS_ROW_H);
+        let attr_r = show_attr.then_some((pal_x, pal_y + TOOLS_ROW_H + ATTR_DIVIDER_H, pw, ATTR_H));
+
         Self::build(
-            LayoutOrigins {
-                main: (main_x, main_y),
-                attr: attr_origin,
-                picker: picker_origin,
-                font_picker: font_picker_origin,
-                record_popover: None,
+            LayoutSpec {
+                deck_origin: None,
+                palette_rect: Some((pal_x, pal_y, pw, ph)),
+                tools_row_rect: Some(tools_r),
+                attr_row_rect: attr_r,
+                picker_origin,
+                font_picker_origin,
             },
             mode,
             state,
         )
     }
 
-    fn build(origins: LayoutOrigins, mode: ToolbarMode, state: &ToolbarState) -> Self {
-        let (main_x, main_y) = origins.main;
-        let (mw, mh) = Self::main_size(mode);
-        let mut items = Vec::with_capacity(36);
+    fn build(spec: LayoutSpec, mode: ToolbarMode, state: &ToolbarState) -> Self {
+        let mut items = Vec::with_capacity(48);
 
-        let main_seps = build_main_capsule_items(main_x, main_y, mode, &mut items);
-        let attr = attributes::build_attr_capsule(origins.attr, mode, state, &mut items);
-        let picker = color_picker::build_layout(origins.picker, &mut items);
-        let font_picker = font_picker::build_layout(origins.font_picker, state, &mut items);
-        let record_popover_rect = record_popover::build_layout(origins.record_popover, &mut items);
+        let deck_data = deck::build_layout(spec.deck_origin, state, &mut items);
+        let main_seps = if let Some(tools_r) = spec.tools_row_rect {
+            build_tools_row_items(tools_r, mode, &mut items)
+        } else {
+            [0.0, 0.0]
+        };
+        let attr = attributes::build_attr_capsule(spec.attr_row_rect, mode, state, &mut items);
+        let picker = color_picker::build_layout(spec.picker_origin, &mut items);
+        let font_picker = font_picker::build_layout(spec.font_picker_origin, state, &mut items);
+
+        let main_rect = spec
+            .tools_row_rect
+            .or(deck_data.rect)
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
 
         Self {
-            main_rect: (main_x, main_y, mw, mh),
+            palette_rect: spec.palette_rect,
+            main_rect,
             attr_rect: attr.rect,
+            deck_rect: deck_data.rect,
             picker_rect: picker.panel_rect,
             font_picker_rect: font_picker.panel_rect,
-            record_popover_rect,
             mode,
             live_mode: state.live_mode,
+            deck_mode: state.deck_mode,
+            has_annotations: state.has_annotations,
             record_audio_supported: state.record.format.supports_audio(),
+            deck_photo_sep_x: deck_data.photo_sep_x,
             main_seps,
             attr_seps: attr.seps,
             sliders: attr.sliders,
@@ -532,16 +649,19 @@ impl ToolbarLayout {
     }
 }
 
-fn build_main_capsule_items(
-    main_x: f32,
-    main_y: f32,
+fn build_tools_row_items(
+    tools_row: (f32, f32, f32, f32),
     mode: ToolbarMode,
     items: &mut Vec<HitItem>,
 ) -> [f32; 2] {
+    let (row_x, row_y, row_w, _) = tools_row;
+    let (content_w, _) = ToolbarLayout::tools_row_size(mode);
+    let offset_x = ((row_w - content_w) * 0.5).max(0.0);
+
     let tool_size = super::TOOL_SIZE;
     let tool_gap = super::TOOL_GAP;
-    let mut cx = main_x + MAIN_PAD;
-    let cy = main_y + MAIN_PAD;
+    let mut cx = row_x + offset_x + MAIN_PAD;
+    let cy = row_y + MAIN_PAD_Y;
 
     items.push(HitItem {
         hit: ToolbarHit::DragHandle,
@@ -591,14 +711,7 @@ fn build_main_capsule_items(
     cx += SEP_W;
 
     let actions: &[(ToolbarAction, f32)] = match mode {
-        ToolbarMode::Overlay => &[
-            (ToolbarAction::LiveToggle, BTN_LIVE_W),
-            (ToolbarAction::Record, BTN_RECORD_W),
-            (ToolbarAction::Pin, BTN_PIN_W),
-            (ToolbarAction::Save, BTN_SAVE_W),
-            (ToolbarAction::Copy, BTN_COPY_W),
-            (ToolbarAction::Cancel, BTN_CANCEL_W),
-        ],
+        ToolbarMode::Overlay => &[(ToolbarAction::ClearAll, BTN_CLEAR_W)],
         ToolbarMode::Standalone => &[
             (ToolbarAction::Pin, BTN_PIN_W),
             (ToolbarAction::Save, BTN_SAVE_W),

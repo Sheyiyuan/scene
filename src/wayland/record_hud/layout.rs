@@ -361,9 +361,8 @@ impl RecordHud {
                 region.add(rx, ry, rw, rh);
 
                 let tb = self.toolbar_layout();
-                add_padded_rect(&region, tb.main_rect, 4.0);
-                if let Some(attr) = tb.attr_rect {
-                    add_padded_rect(&region, attr, 4.0);
+                if let Some(pal) = tb.palette_rect {
+                    add_padded_rect(&region, pal, 4.0);
                 }
                 if let Some(picker) = tb.picker_rect {
                     add_padded_rect(&region, picker, 4.0);

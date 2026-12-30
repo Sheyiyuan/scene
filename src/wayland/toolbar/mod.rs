@@ -1,11 +1,13 @@
-//! Shared dual-capsule annotation toolbar (`Main` + secondary `Attributes` capsule +
-//! collapsible HSV free-color picker popover + magnetic [`SnapSlider`] controls).
+//! Decoupled GNOME-style `CaptureDeck` (Photo/Record inline switch) + unified single-card
+//! `AnnotationPalette` (merged Tools row + 1px divider + Attributes row + collapsible HSV color
+//! picker and searchable font picker popovers + magnetic [`SnapSlider`] controls).
 //!
-//! Used uniformly by [`super::overlay::CaptureOverlay`] (screen capture & standalone `scene annotate`)
-//! and [`super::pin::PinToolbarSurface`] (in-place second-pass pin annotation).
+//! Used uniformly by [`super::overlay::CaptureOverlay`] (screen capture & standalone `scene annotate`),
+//! [`super::pin::PinToolbarSurface`] (in-place second-pass pin annotation), and [`super::record_hud`].
 
 mod attributes;
 mod color_picker;
+mod deck;
 mod draw;
 mod font_picker;
 mod hit_test;
@@ -26,30 +28,34 @@ pub use attributes::{
     SNAP_THRESHOLD_PX, SNAPS_FONT, SNAPS_LOUPE_ZOOM, SNAPS_MOSAIC, SNAPS_OPACITY,
     SNAPS_STROKE_CLOSED, SNAPS_STROKE_OPEN, SnapSlider,
 };
+pub use deck::{
+    CAPTURE_DECK_PHOTO_H, CAPTURE_DECK_RADIUS, CAPTURE_DECK_RECORD_H, CAPTURE_DECK_W,
+    DECK_HEADER_H, DeckMode,
+};
 pub use hit_test::{
     cursor_shape_for_toolbar_drag, cursor_shape_for_toolbar_hit, draw_tooltip, place_tooltip_rect,
     tooltip_for_hit,
 };
 pub use record_popover::{RECORD_FORMATS, RECORD_FPS_OPTIONS, RecordPopoverState};
 
-/// Toolbar action-cluster layout variant.
+/// Toolbar layout variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarMode {
-    /// Capture overlay: `[播放/定格]`, `[贴图]`, `[保存]`, `[复制 ✓]`, `[取消 ×]`.
+    /// Capture overlay: decoupled `CaptureDeck` + on-demand `AnnotationPalette`.
     Overlay,
-    /// Standalone `scene annotate`: `[贴图]`, `[保存]`, `[复制 ✓]`, `[取消 ×]`.
+    /// Standalone `scene annotate`: unified `AnnotationPalette` with `[贴图]`, `[保存]`, `[复制]`, `[取消]`.
     Standalone,
-    /// Pin in-place annotation: `[保存]`, `[复制 ✓]`, `[完成]`.
+    /// Pin in-place annotation: unified `AnnotationPalette` with `[保存]`, `[复制]`, `[完成]`.
     Pin,
-    /// Recording HUD live screen annotation: `[清空]`, `[完成 ✓]`.
+    /// Recording HUD live screen annotation: unified `AnnotationPalette` with `[清空]`, `[完成]`.
     Record,
 }
 
-/// Action button inside the right-hand cluster of the main capsule.
+/// Action button inside `CaptureDeck` or the right-hand cluster of `AnnotationPalette`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarAction {
     LiveToggle,
-    Record,
+    ToggleAnnotate,
     Pin,
     Save,
     Copy,
@@ -100,10 +106,13 @@ pub struct FontPickerEntry {
     pub is_recent: bool,
 }
 
-/// Interactive hit-test result across main capsule, secondary attribute capsule, HSV picker,
-/// font picker, and pre-record setup popover.
+/// Interactive hit-test result across `CaptureDeck`, unified `AnnotationPalette`, HSV picker,
+/// and searchable font picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolbarHit {
+    DeckDragHandle,
+    DeckPanel,
+    DeckMode(DeckMode),
     DragHandle,
     Tool(AnnotationTool),
     Undo,
@@ -123,7 +132,6 @@ pub enum ToolbarHit {
     PickerSv,
     PickerHue,
     PickerPreset(usize),
-    RecordPopoverPanel,
     RecordFormat(RecordFormat),
     RecordFps(u32),
     RecordSystemAudio,
@@ -132,7 +140,7 @@ pub enum ToolbarHit {
     RecordStart,
 }
 
-/// Read-only snapshot of editor state driving toolbar layout, slider readouts, and popovers.
+/// Read-only snapshot of editor & overlay state driving `CaptureDeck` and `AnnotationPalette`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolbarState {
     pub active_tool: Option<AnnotationTool>,
@@ -140,6 +148,7 @@ pub struct ToolbarState {
     pub style: AnnotationStyle,
     pub can_undo: bool,
     pub can_redo: bool,
+    pub has_annotations: bool,
     pub active_color_channel: ColorChannel,
     pub color_picker_open: bool,
     pub font_picker_open: bool,
@@ -151,18 +160,34 @@ pub struct ToolbarState {
     pub eyedropper_active: bool,
     pub picker_hsv: (f32, f32, f32),
     pub live_mode: bool,
+    pub deck_mode: DeckMode,
+    pub annotate_open: bool,
     pub record: RecordPopoverState,
 }
 
 impl ToolbarState {
-    /// Effective tool driving the secondary attribute capsule (selected item takes priority).
+    /// Whether the unified `AnnotationPalette` card should be shown for `mode`.
+    pub fn show_palette(&self, mode: ToolbarMode) -> bool {
+        match mode {
+            ToolbarMode::Overlay => {
+                !self.live_mode && self.deck_mode == DeckMode::Photo && self.annotate_open
+            }
+            ToolbarMode::Standalone | ToolbarMode::Pin | ToolbarMode::Record => true,
+        }
+    }
+
+    /// Effective tool driving the attached attributes row (selected item takes priority).
     pub fn effective_tool(&self) -> Option<AnnotationTool> {
         self.selected_item_tool.or(self.active_tool)
     }
 
-    /// Show the secondary attribute capsule when a drawing tool is active or an item is selected.
+    /// Show the attached attributes row inside `AnnotationPalette` when a drawing tool is active
+    /// or an annotation item is selected.
     pub fn show_attributes(&self) -> bool {
-        !self.live_mode && matches!(self.effective_tool(), Some(t) if t != AnnotationTool::Select)
+        !self.live_mode
+            && self.deck_mode == DeckMode::Photo
+            && self.annotate_open
+            && matches!(self.effective_tool(), Some(t) if t != AnnotationTool::Select)
     }
 
     /// Show dual `Stroke` + `Fill` color slots (for `Rect` and `Ellipse`).
@@ -178,25 +203,30 @@ impl ToolbarState {
         self.show_attributes() && self.effective_tool() != Some(AnnotationTool::Mosaic)
     }
 
-    /// Show the font selector pill in the secondary attribute capsule (for `Text`).
+    /// Show the font selector pill in the attached attributes row (for `Text`).
     pub fn has_font_control(&self) -> bool {
         self.effective_tool() == Some(AnnotationTool::Text)
     }
 
-    /// Whether the Pre-Record Setup Popover should currently be rendered.
-    pub fn show_record_popover(&self) -> bool {
-        !self.live_mode && self.record.open
+    /// Whether `CaptureDeck` is currently displaying inline Record settings.
+    pub fn show_record_controls(&self) -> bool {
+        !self.live_mode && self.deck_mode == DeckMode::Record
     }
 
     /// Whether the searchable font picker popover should currently be rendered.
     pub fn show_font_picker(&self) -> bool {
-        !self.live_mode && !self.record.open && self.font_picker_open && self.has_font_control()
+        !self.live_mode
+            && self.deck_mode == DeckMode::Photo
+            && self.annotate_open
+            && self.font_picker_open
+            && self.has_font_control()
     }
 
     /// Whether the collapsible HSV color picker popover should currently be rendered.
     pub fn show_color_picker(&self) -> bool {
         !self.live_mode
-            && !self.record.open
+            && self.deck_mode == DeckMode::Photo
+            && self.annotate_open
             && self.color_picker_open
             && self.has_color_control()
             && !self.show_font_picker()
@@ -293,16 +323,16 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
 }
 
 const MAIN_PAD: f32 = 6.0;
-const MAIN_H: f32 = 40.0;
+const MAIN_PAD_Y: f32 = 5.0;
+const TOOLS_ROW_H: f32 = 38.0;
+const ATTR_DIVIDER_H: f32 = 1.0;
 const GRIP_W: f32 = 18.0;
 const GRIP_GAP: f32 = 2.0;
 const TOOL_SIZE: f32 = 28.0;
-const TOOL_GAP: f32 = 3.0;
+const TOOL_GAP: f32 = 2.0;
 const SEP_W: f32 = 9.0;
 const ACT_GAP: f32 = 5.0;
 
-const BTN_LIVE_W: f32 = 28.0;
-const BTN_RECORD_W: f32 = 28.0;
 const BTN_PIN_W: f32 = 58.0;
 const BTN_SAVE_W: f32 = 58.0;
 const BTN_COPY_W: f32 = 64.0;
@@ -311,9 +341,9 @@ const BTN_CLEAR_W: f32 = 28.0;
 const BTN_DONE_W: f32 = 58.0;
 const BTN_RECORD_DONE_W: f32 = 64.0;
 
-const ATTR_GAP_Y: f32 = 8.0;
+const POPOVER_GAP_Y: f32 = 8.0;
 const ATTR_PAD_X: f32 = 10.0;
-const ATTR_H: f32 = 36.0;
+const ATTR_H: f32 = 34.0;
 const COLOR_SLOT_SIZE: f32 = 24.0;
 const LINK_BTN_SIZE: f32 = 20.0;
 const COLOR_SLOT_GAP: f32 = 4.0;
@@ -323,8 +353,8 @@ const LOUPE_SHAPE_W: f32 = 40.0;
 const LOUPE_BADGE_W: f32 = 48.0;
 const PILL_H: f32 = 22.0;
 
-const SLIDER_TRACK_COMPACT: f32 = 62.0;
 const SLIDER_TRACK_STD: f32 = 84.0;
+const SLIDER_TRACK_COMFORT: f32 = 100.0;
 const SLIDER_TRACK_WIDE: f32 = 122.0;
 const SLIDER_TRACK_LOUPE: f32 = 96.0;
 const SLIDER_VAL_W: f32 = 32.0;
@@ -384,18 +414,27 @@ impl HitItem {
     }
 }
 
-/// Computed logical geometry for main capsule, secondary attribute capsule, HSV picker,
-/// font picker, and pre-record setup popover.
+/// Computed logical geometry for `CaptureDeck`, unified `AnnotationPalette` (tools row +
+/// optional attached attributes row), HSV color picker popover, and searchable font picker.
 #[derive(Debug, Clone)]
 pub struct ToolbarLayout {
+    /// Unified `AnnotationPalette` card bounding rect `(x, y, w, h)` when visible.
+    pub palette_rect: Option<(f32, f32, f32, f32)>,
+    /// Top tools row rect `(x, y, w, h)` inside `AnnotationPalette` (or `deck_rect` when palette
+    /// is hidden in `Overlay` mode).
     pub main_rect: (f32, f32, f32, f32),
+    /// Attached attributes row rect `(x, y, w, h)` inside the unified `AnnotationPalette` card.
     pub attr_rect: Option<(f32, f32, f32, f32)>,
+    /// GNOME-style `CaptureDeck` card bounding rect `(x, y, w, h)` (`Overlay` mode only).
+    pub deck_rect: Option<(f32, f32, f32, f32)>,
     pub picker_rect: Option<(f32, f32, f32, f32)>,
     pub font_picker_rect: Option<(f32, f32, f32, f32)>,
-    pub record_popover_rect: Option<(f32, f32, f32, f32)>,
     mode: ToolbarMode,
     live_mode: bool,
+    deck_mode: DeckMode,
+    has_annotations: bool,
     record_audio_supported: bool,
+    deck_photo_sep_x: Option<f32>,
     main_seps: [f32; 2],
     attr_seps: Vec<f32>,
     sliders: Vec<SnapSlider>,

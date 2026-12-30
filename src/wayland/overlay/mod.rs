@@ -47,7 +47,7 @@ use crate::{
 use super::{
     DaemonState, ScaleTarget,
     editor::CanvasEditor,
-    toolbar::{RecordPopoverState, ToolbarHit},
+    toolbar::{DeckMode, RecordPopoverState, ToolbarHit},
 };
 
 pub(crate) use state::ToolbarDragController;
@@ -346,11 +346,15 @@ pub struct CaptureOverlay {
     pub editor: CanvasEditor,
     pub live_mode: bool,
     pub capturing_live_frame: bool,
+    pub deck_mode: DeckMode,
+    pub annotate_open: bool,
+    last_annotate_tool: AnnotationTool,
     pub record_popover: RecordPopoverState,
     record_out_path: Option<PathBuf>,
     record_encoder: Option<String>,
     pub capture_show_cursor: bool,
-    toolbar_drag_ctrl: ToolbarDragController,
+    pub(super) deck_drag: ToolbarDragController,
+    pub(super) toolbar_drag: ToolbarDragController,
     cached_crop: Option<(usize, RectI, RgbaImage)>,
     last_click: Option<(Instant, usize, f64, f64)>,
 }
@@ -406,8 +410,9 @@ impl CaptureOverlay {
                     .min(monitors.len() - 1),
             )
         };
-        let (record_popover, record_out_path, record_encoder) = match &delivery {
+        let (deck_mode, record_popover, record_out_path, record_encoder) = match &delivery {
             CaptureDelivery::Record(opts) => (
+                DeckMode::Record,
                 RecordPopoverState::from_options(
                     opts,
                     matches!(phase, OverlayPhase::Selected { .. }),
@@ -418,6 +423,7 @@ impl CaptureOverlay {
                     .or_else(|| record_config.encoder_str().map(str::to_owned)),
             ),
             _ => (
+                DeckMode::Photo,
                 RecordPopoverState::from_config(record_config),
                 None,
                 record_config.encoder_str().map(str::to_owned),
@@ -444,11 +450,15 @@ impl CaptureOverlay {
             ),
             live_mode: false,
             capturing_live_frame: false,
+            deck_mode,
+            annotate_open: false,
+            last_annotate_tool: AnnotationTool::Rect,
             record_popover,
             record_out_path,
             record_encoder,
             capture_show_cursor,
-            toolbar_drag_ctrl: ToolbarDragController::default(),
+            deck_drag: ToolbarDragController::default(),
+            toolbar_drag: ToolbarDragController::default(),
             cached_crop: None,
             last_click: None,
         }
@@ -496,11 +506,15 @@ impl CaptureOverlay {
             ),
             live_mode: false,
             capturing_live_frame: false,
+            deck_mode: DeckMode::Photo,
+            annotate_open: true,
+            last_annotate_tool: AnnotationTool::Arrow,
             record_popover: RecordPopoverState::default(),
             record_out_path: None,
             record_encoder: None,
             capture_show_cursor: false,
-            toolbar_drag_ctrl: ToolbarDragController::default(),
+            deck_drag: ToolbarDragController::default(),
+            toolbar_drag: ToolbarDragController::default(),
             cached_crop: None,
             last_click: None,
         }

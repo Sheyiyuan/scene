@@ -15,10 +15,12 @@ use crate::{
 };
 
 use super::super::toolbar::{
-    RecordPopoverState, ToolbarLayout, ToolbarMode, ToolbarState, cursor_shape_for_toolbar_drag,
-    cursor_shape_for_toolbar_hit,
+    DeckMode, RecordPopoverState, ToolbarLayout, ToolbarMode, ToolbarState,
+    cursor_shape_for_toolbar_drag, cursor_shape_for_toolbar_hit,
 };
-use super::{CaptureOverlay, HANDLE_HIT_RADIUS, OverlayPhase, OverlaySelection};
+use super::{
+    CaptureOverlay, HANDLE_HIT_RADIUS, OverlayPhase, OverlayPointerOutcome, OverlaySelection,
+};
 
 const GRIP_DOUBLE_CLICK_MAX_MS: u64 = 400;
 const GRIP_DOUBLE_CLICK_MAX_DIST: f64 = 8.0;
@@ -109,14 +111,24 @@ impl ToolbarDragController {
 }
 
 impl CaptureOverlay {
-    /// Return the current user drag offset `(dx, dy)` applied to the toolbar.
+    /// Return the current user drag offset `(dx, dy)` applied to the `AnnotationPalette`.
     pub fn toolbar_offset(&self) -> (f32, f32) {
-        self.toolbar_drag_ctrl.offset
+        self.toolbar_drag.offset
     }
 
-    /// Return `true` when the user is currently dragging the toolbar capsule.
+    /// Return the current user drag offset `(dx, dy)` applied to the `CaptureDeck`.
+    pub fn deck_offset(&self) -> (f32, f32) {
+        self.deck_drag.offset
+    }
+
+    /// Return `true` when the user is currently dragging either `CaptureDeck` or `AnnotationPalette`.
     pub fn is_toolbar_dragging(&self) -> bool {
-        self.toolbar_drag_ctrl.is_dragging()
+        self.deck_drag.is_dragging() || self.toolbar_drag.is_dragging()
+    }
+
+    pub(super) fn reset_panel_drags(&mut self) {
+        self.deck_drag.reset();
+        self.toolbar_drag.reset();
     }
 
     /// Replace a monitor's captured image and invalidate all backing & cropped caches.
@@ -243,14 +255,15 @@ impl CaptureOverlay {
         }
     }
 
-    /// Return `true` when the Pre-Record Setup Popover is currently open.
-    pub fn is_record_popover_open(&self) -> bool {
-        !self.standalone && !self.live_mode && self.record_popover.open
+    /// Return `true` when the `CaptureDeck` is currently in inline Record mode.
+    pub fn is_record_mode(&self) -> bool {
+        !self.standalone && !self.live_mode && self.deck_mode == DeckMode::Record
     }
 
-    /// Close the Pre-Record Setup Popover if open. Returns `true` if it was open.
-    pub fn close_record_popover(&mut self) -> bool {
-        if self.record_popover.open {
+    /// Close inline Record mode back to Photo mode if active. Returns `true` if mode changed.
+    pub fn close_record_mode(&mut self) -> bool {
+        if self.deck_mode == DeckMode::Record {
+            self.deck_mode = DeckMode::Photo;
             self.record_popover.open = false;
             true
         } else {
@@ -258,18 +271,114 @@ impl CaptureOverlay {
         }
     }
 
-    /// Build [`RecordOptions`] reflecting the current Pre-Record Setup Popover settings.
+    /// Switch `CaptureDeck` to `mode`, cleanly closing annotation/popovers/live-mode when entering
+    /// `DeckMode::Record`.
+    pub fn set_deck_mode(&mut self, mode: DeckMode) -> OverlayPointerOutcome {
+        if self.standalone || self.deck_mode == mode {
+            return OverlayPointerOutcome::None;
+        }
+        match mode {
+            DeckMode::Photo => {
+                self.deck_mode = DeckMode::Photo;
+                self.record_popover.open = false;
+                if let Some(idx) = self.selected_monitor_idx() {
+                    self.mark_dirty(idx);
+                }
+                OverlayPointerOutcome::None
+            }
+            DeckMode::Record => {
+                if let Some(t) = self.editor.active_tool
+                    && t != AnnotationTool::Select
+                {
+                    self.last_annotate_tool = t;
+                }
+                let was_live = self.live_mode;
+                self.live_mode = false;
+                self.deck_mode = DeckMode::Record;
+                self.record_popover.open = true;
+                self.annotate_open = false;
+                self.editor.color_picker_open = false;
+                let _ = self.editor.cancel_eyedropper();
+                let was_font_open = self.editor.close_font_picker();
+                let ended_text = self.editor.commit_text_session();
+                self.editor.active_tool = None;
+                self.editor.selected_item = None;
+                self.editor.draft = None;
+                self.mark_all_dirty();
+                if was_live {
+                    OverlayPointerOutcome::SyncLiveInputRegion
+                } else if was_font_open {
+                    OverlayPointerOutcome::ImeRetarget
+                } else if ended_text {
+                    OverlayPointerOutcome::ImeDisable
+                } else {
+                    OverlayPointerOutcome::None
+                }
+            }
+        }
+    }
+
+    /// Toggle the on-demand `AnnotationPalette` in `Overlay` photo mode.
+    pub fn toggle_annotate(&mut self) -> OverlayPointerOutcome {
+        if self.standalone || self.live_mode || self.deck_mode != DeckMode::Photo {
+            return OverlayPointerOutcome::None;
+        }
+        if !self.annotate_open {
+            self.annotate_open = true;
+            if self.editor.active_tool.is_none() {
+                let _ = self.editor.select_tool(self.last_annotate_tool, false);
+            }
+            if let Some(idx) = self.selected_monitor_idx() {
+                self.mark_dirty(idx);
+            }
+            OverlayPointerOutcome::None
+        } else {
+            if let Some(t) = self.editor.active_tool
+                && t != AnnotationTool::Select
+            {
+                self.last_annotate_tool = t;
+            }
+            self.annotate_open = false;
+            self.editor.color_picker_open = false;
+            let _ = self.editor.cancel_eyedropper();
+            let was_font_open = self.editor.close_font_picker();
+            let ended_text = self.editor.commit_text_session();
+            self.editor.active_tool = None;
+            self.editor.selected_item = None;
+            self.editor.draft = None;
+            if let Some(idx) = self.selected_monitor_idx() {
+                self.mark_dirty(idx);
+            }
+            if was_font_open {
+                OverlayPointerOutcome::ImeRetarget
+            } else if ended_text {
+                OverlayPointerOutcome::ImeDisable
+            } else {
+                OverlayPointerOutcome::None
+            }
+        }
+    }
+
+    /// Build [`RecordOptions`] reflecting the current inline Record settings.
     pub fn current_record_options(&self) -> RecordOptions {
         self.record_popover
             .to_options(self.record_out_path.clone(), self.record_encoder.clone())
     }
 
-    /// Select an annotation tool via keyboard shortcut; returns `true` if IME should be disabled.
+    /// Select an annotation tool via keyboard shortcut; auto-opens `AnnotationPalette` in `Overlay`
+    /// Photo mode and returns `true` if IME should be disabled.
     pub fn select_tool(&mut self, tool: AnnotationTool) -> bool {
         if !matches!(self.phase, OverlayPhase::Selected { .. }) {
             return false;
         }
-        self.record_popover.open = false;
+        if !self.standalone {
+            self.deck_mode = DeckMode::Photo;
+            self.record_popover.open = false;
+            self.annotate_open = true;
+        }
+        if tool != AnnotationTool::Select {
+            self.last_annotate_tool = tool;
+        }
         let was_font_open = self.editor.is_font_picker_open();
         let ended = self.editor.select_tool(tool, false);
         if let Some(idx) = self.selected_monitor_idx() {
@@ -318,6 +427,12 @@ impl CaptureOverlay {
     pub(crate) fn toolbar_state(&self) -> ToolbarState {
         let mut state = self.editor.toolbar_state();
         state.live_mode = self.live_mode && !self.standalone;
+        state.deck_mode = if self.standalone {
+            DeckMode::Photo
+        } else {
+            self.deck_mode
+        };
+        state.annotate_open = self.standalone || self.annotate_open;
         state.record = if self.standalone {
             RecordPopoverState::default()
         } else {
@@ -329,13 +444,14 @@ impl CaptureOverlay {
     pub(crate) fn toolbar_layout(&self, monitor_idx: usize, rect: RectI) -> ToolbarLayout {
         let mon = &self.monitors[monitor_idx];
         let state = self.toolbar_state();
-        ToolbarLayout::compute_for_overlay_with_offset(
+        ToolbarLayout::compute_for_overlay_with_offsets(
             rect,
             mon.logical_w,
             mon.logical_h,
             self.toolbar_mode(),
             &state,
-            self.toolbar_drag_ctrl.offset,
+            self.toolbar_drag.offset,
+            self.deck_drag.offset,
         )
     }
 
@@ -371,7 +487,7 @@ impl CaptureOverlay {
                 if sel_mon != monitor_idx {
                     return Shape::Default;
                 }
-                if self.toolbar_drag_ctrl.is_dragging() {
+                if self.is_toolbar_dragging() {
                     return Shape::Grabbing;
                 }
                 if let Some(td) = self.editor.toolbar_drag {

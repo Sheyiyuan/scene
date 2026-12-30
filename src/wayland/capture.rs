@@ -485,7 +485,7 @@ impl DaemonState {
 
     pub(super) fn deliver_overlay_selection(&mut self, serial: Option<u32>) {
         if let Some(opts) = self.overlay.as_ref().and_then(|ov| {
-            (ov.is_record_popover_open() || matches!(ov.delivery, CaptureDelivery::Record(_)))
+            (ov.is_record_mode() || matches!(ov.delivery, CaptureDelivery::Record(_)))
                 .then(|| ov.current_record_options())
         }) {
             if let Err(err) = self.start_recording_from_overlay(opts) {

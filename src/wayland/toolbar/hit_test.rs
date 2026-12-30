@@ -11,22 +11,38 @@ use crate::{
 };
 
 use super::{
-    ColorChannel, SliderKind, SnapSlider, ToolbarAction, ToolbarDrag, ToolbarHit, ToolbarLayout,
-    ToolbarMode,
+    ColorChannel, DECK_HEADER_H, DeckMode, SliderKind, SnapSlider, ToolbarAction, ToolbarDrag,
+    ToolbarHit, ToolbarLayout, ToolbarMode,
 };
 
 impl ToolbarLayout {
-    /// Logical bounding rect `(x, y, w, h)` of the primary toolbar capsule.
+    /// Logical bounding rect `(x, y, w, h)` of the primary interactive card (`AnnotationPalette`
+    /// when visible, otherwise `CaptureDeck`).
     pub fn primary_rect(&self) -> (f32, f32, f32, f32) {
-        self.main_rect
+        self.palette_rect
+            .or(self.deck_rect)
+            .unwrap_or(self.main_rect)
     }
 
-    /// Return `true` when `(px, py)` lies inside the primary toolbar capsule.
+    /// Return `true` when `(px, py)` lies inside the top tools row of `AnnotationPalette`.
     pub fn contains_primary_capsule(&self, px: f64, py: f64) -> bool {
+        if self.palette_rect.is_none() {
+            return false;
+        }
         let px = px as f32;
         let py = py as f32;
         let (x, y, w, h) = self.main_rect;
         px >= x && px <= x + w && py >= y && py <= y + h
+    }
+
+    /// Return `true` when `(px, py)` lies inside the `36px` draggable header of `CaptureDeck`.
+    pub fn contains_deck_header(&self, px: f64, py: f64) -> bool {
+        let Some((x, y, w, _)) = self.deck_rect else {
+            return false;
+        };
+        let px = px as f32;
+        let py = py as f32;
+        px >= x && px <= x + w && py >= y && py <= y + DECK_HEADER_H
     }
 
     /// Look up a laid-out [`SnapSlider`] by kind.
@@ -66,9 +82,17 @@ impl ToolbarLayout {
                     ToolbarHit::Tool(_)
                         | ToolbarHit::Undo
                         | ToolbarHit::Redo
-                        | ToolbarHit::Action(ToolbarAction::Record)
+                        | ToolbarHit::Action(ToolbarAction::ToggleAnnotate)
                 )
             {
+                continue;
+            }
+            if self.deck_mode == DeckMode::Record
+                && item.hit == ToolbarHit::Action(ToolbarAction::LiveToggle)
+            {
+                continue;
+            }
+            if !self.has_annotations && item.hit == ToolbarHit::Action(ToolbarAction::ClearAll) {
                 continue;
             }
             if !self.record_audio_supported
@@ -94,18 +118,17 @@ impl ToolbarLayout {
             .map(|item| (item.x, item.y, item.w, item.h))
     }
 
-    /// Return `true` when `(px, py)` lies inside the main capsule, secondary attribute capsule,
+    /// Return `true` when `(px, py)` lies inside `CaptureDeck`, `AnnotationPalette`,
     /// open HSV color picker popover, or open font picker popover.
     pub fn contains_any_capsule(&self, px: f64, py: f64) -> bool {
         let px = px as f32;
         let py = py as f32;
         let in_rect =
             |(x, y, w, h): (f32, f32, f32, f32)| px >= x && px <= x + w && py >= y && py <= y + h;
-        in_rect(self.main_rect)
-            || self.attr_rect.is_some_and(in_rect)
+        self.deck_rect.is_some_and(in_rect)
+            || self.palette_rect.is_some_and(in_rect)
             || self.picker_rect.is_some_and(in_rect)
             || self.font_picker_rect.is_some_and(in_rect)
-            || self.record_popover_rect.is_some_and(in_rect)
     }
 
     /// Draw a floating hover tooltip bubble for `hovered` clamped within `(bounds_w, bounds_h)`.
@@ -150,12 +173,12 @@ impl ToolbarLayout {
 /// Return the appropriate Wayland cursor [`Shape`] when hovering `hit`.
 pub fn cursor_shape_for_toolbar_hit(hit: ToolbarHit, can_undo: bool, can_redo: bool) -> Shape {
     match hit {
-        ToolbarHit::DragHandle => Shape::Grab,
+        ToolbarHit::DeckDragHandle | ToolbarHit::DragHandle => Shape::Grab,
         ToolbarHit::Undo if !can_undo => Shape::Default,
         ToolbarHit::Redo if !can_redo => Shape::Default,
         ToolbarHit::PickerSv => Shape::Crosshair,
         ToolbarHit::FontSearchInput => Shape::Text,
-        ToolbarHit::FontPickerPanel | ToolbarHit::RecordPopoverPanel => Shape::Default,
+        ToolbarHit::DeckPanel | ToolbarHit::FontPickerPanel => Shape::Default,
         _ => Shape::Pointer,
     }
 }
@@ -176,6 +199,13 @@ pub fn tooltip_for_hit(
     keymap: &Keymap,
 ) -> Option<(String, Option<String>)> {
     match hit {
+        ToolbarHit::DeckDragHandle => Some(("拖动面板".to_owned(), None)),
+        ToolbarHit::DeckPanel => None,
+        ToolbarHit::DeckMode(DeckMode::Photo) => Some(("拍照".to_owned(), None)),
+        ToolbarHit::DeckMode(DeckMode::Record) => Some((
+            "录屏".to_owned(),
+            keymap.display_shortcut(Action::RecordRegion),
+        )),
         ToolbarHit::DragHandle => Some(("拖动工具栏".to_owned(), None)),
         ToolbarHit::Tool(tool) => {
             let (label, action) = match tool {
@@ -206,10 +236,7 @@ pub fn tooltip_for_hit(
                 let label = if live_mode { "定格" } else { "播放" };
                 Some((label.to_owned(), None))
             }
-            ToolbarAction::Record => Some((
-                "录屏".to_owned(),
-                keymap.display_shortcut(Action::RecordRegion),
-            )),
+            ToolbarAction::ToggleAnnotate => Some(("批注".to_owned(), None)),
             ToolbarAction::Pin => Some((
                 "贴图".to_owned(),
                 keymap.display_shortcut(Action::OverlayPin),
@@ -254,18 +281,17 @@ pub fn tooltip_for_hit(
         ToolbarHit::FontPickerPanel
         | ToolbarHit::FontSearchInput
         | ToolbarHit::FontListItem(_)
-        | ToolbarHit::RecordPopoverPanel
         | ToolbarHit::RecordFormat(_)
         | ToolbarHit::RecordFps(_) => None,
-        ToolbarHit::RecordSystemAudio => Some(("系统音".to_owned(), None)),
+        ToolbarHit::RecordSystemAudio => Some(("系统音频".to_owned(), None)),
         ToolbarHit::RecordMicAudio => Some(("麦克风".to_owned(), None)),
         ToolbarHit::RecordCursor => Some(("录制光标".to_owned(), None)),
         ToolbarHit::RecordStart => Some(("开始录制".to_owned(), None)),
         ToolbarHit::Slider(kind) => {
             let label = match kind {
                 SliderKind::StrokeWidth => "粗细",
-                SliderKind::StrokeOpacity => "边透",
-                SliderKind::FillOpacity => "填透",
+                SliderKind::StrokeOpacity => "描边透明",
+                SliderKind::FillOpacity => "填充透明",
                 SliderKind::FontSize => "字号",
                 SliderKind::MosaicBlock => "块度",
                 SliderKind::LoupeZoom => "倍率",

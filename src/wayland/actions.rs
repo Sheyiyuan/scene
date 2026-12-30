@@ -86,6 +86,15 @@ impl DaemonState {
                 self.sync_tray();
             }
             Action::RecordRegion => {
+                if let Some(ov) = &mut self.overlay
+                    && !ov.standalone
+                    && ov.selected_monitor_idx().is_some()
+                {
+                    let outcome = ov.set_deck_mode(super::toolbar::DeckMode::Record);
+                    self.handle_overlay_pointer_outcome(outcome, serial);
+                    self.refresh_cursor_at_last_pointer();
+                    return;
+                }
                 if let Err(err) = self.start_record_command(RecordCommand {
                     mode: CaptureMode::Region,
                     ..RecordCommand::default()
@@ -294,13 +303,6 @@ impl DaemonState {
             }
             Action::OverlayCancel => {
                 if let Some(ov) = &mut self.overlay
-                    && ov.close_record_popover()
-                {
-                    ov.mark_all_dirty();
-                    self.refresh_cursor_at_last_pointer();
-                    return;
-                }
-                if let Some(ov) = &mut self.overlay
                     && ov.editor.close_font_picker()
                 {
                     ov.mark_all_dirty();
@@ -310,6 +312,22 @@ impl DaemonState {
                 }
                 if let Some(ov) = &mut self.overlay
                     && ov.editor.cancel_eyedropper()
+                {
+                    ov.mark_all_dirty();
+                    self.refresh_cursor_at_last_pointer();
+                    return;
+                }
+                if let Some(ov) = &mut self.overlay
+                    && ov.editor.color_picker_open
+                {
+                    ov.editor.color_picker_open = false;
+                    ov.mark_all_dirty();
+                    self.refresh_cursor_at_last_pointer();
+                    return;
+                }
+                if let Some(ov) = &mut self.overlay
+                    && !matches!(ov.delivery, CaptureDelivery::Record(_))
+                    && ov.close_record_mode()
                 {
                     ov.mark_all_dirty();
                     self.refresh_cursor_at_last_pointer();

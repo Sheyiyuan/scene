@@ -153,7 +153,7 @@ impl DaemonState {
                 }
                 ToolbarAction::Pin
                 | ToolbarAction::LiveToggle
-                | ToolbarAction::Record
+                | ToolbarAction::ToggleAnnotate
                 | ToolbarAction::ClearAll => {}
             },
             other => {

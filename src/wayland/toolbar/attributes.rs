@@ -9,9 +9,9 @@ use crate::{
 };
 
 use super::{
-    ATTR_H, ATTR_PAD_X, COLOR_SLOT_GAP, COLOR_SLOT_SIZE, ColorChannel, FONT_BTN_W, HitItem,
-    LINK_BTN_SIZE, LOUPE_BADGE_W, LOUPE_SHAPE_W, PICKER_BTN_SIZE, PILL_H, SEP_W, SLIDER_HIT_H,
-    SLIDER_TRACK_COMPACT, SLIDER_TRACK_LOUPE, SLIDER_TRACK_STD, SLIDER_TRACK_WIDE, SLIDER_VAL_W,
+    ATTR_PAD_X, COLOR_SLOT_GAP, COLOR_SLOT_SIZE, ColorChannel, FONT_BTN_W, HitItem, LINK_BTN_SIZE,
+    LOUPE_BADGE_W, LOUPE_SHAPE_W, PICKER_BTN_SIZE, PILL_H, SEP_W, SLIDER_HIT_H,
+    SLIDER_TRACK_COMFORT, SLIDER_TRACK_LOUPE, SLIDER_TRACK_STD, SLIDER_TRACK_WIDE, SLIDER_VAL_W,
     SliderKind, ToolbarHit, ToolbarMode, ToolbarState,
 };
 
@@ -145,43 +145,40 @@ pub(super) struct SliderBlueprint {
 impl AttrBlueprint {
     pub(super) fn for_state(state: &ToolbarState, allow_eyedropper: bool) -> Self {
         let mut bp = match state.effective_tool() {
-            Some(AnnotationTool::Rect | AnnotationTool::Ellipse) => Self {
-                has_stroke_slot: true,
-                has_fill_slot: true,
-                has_picker_btn: true,
-                has_font_picker: false,
-                has_loupe_shapes: false,
-                has_loupe_badge_toggle: false,
-                sliders: vec![
-                    SliderBlueprint {
-                        kind: SliderKind::StrokeWidth,
-                        label: "粗细",
-                        label_w: 24.0,
-                        track_w: SLIDER_TRACK_COMPACT,
-                        min: 0.0,
-                        max: 24.0,
-                        snaps: SNAPS_STROKE_CLOSED,
-                    },
-                    SliderBlueprint {
-                        kind: SliderKind::StrokeOpacity,
-                        label: "边透",
-                        label_w: 24.0,
-                        track_w: SLIDER_TRACK_COMPACT,
-                        min: 0.0,
-                        max: 100.0,
-                        snaps: SNAPS_OPACITY,
-                    },
-                    SliderBlueprint {
-                        kind: SliderKind::FillOpacity,
-                        label: "填透",
-                        label_w: 24.0,
-                        track_w: SLIDER_TRACK_COMPACT,
-                        min: 0.0,
-                        max: 100.0,
-                        snaps: SNAPS_OPACITY,
-                    },
-                ],
-            },
+            Some(AnnotationTool::Rect | AnnotationTool::Ellipse) => {
+                let opacity_kind = match state.active_channel() {
+                    ColorChannel::Stroke => SliderKind::StrokeOpacity,
+                    ColorChannel::Fill => SliderKind::FillOpacity,
+                };
+                Self {
+                    has_stroke_slot: true,
+                    has_fill_slot: true,
+                    has_picker_btn: true,
+                    has_font_picker: false,
+                    has_loupe_shapes: false,
+                    has_loupe_badge_toggle: false,
+                    sliders: vec![
+                        SliderBlueprint {
+                            kind: SliderKind::StrokeWidth,
+                            label: "粗细",
+                            label_w: 26.0,
+                            track_w: SLIDER_TRACK_COMFORT,
+                            min: 0.0,
+                            max: 24.0,
+                            snaps: SNAPS_STROKE_CLOSED,
+                        },
+                        SliderBlueprint {
+                            kind: opacity_kind,
+                            label: "透明",
+                            label_w: 26.0,
+                            track_w: SLIDER_TRACK_COMFORT,
+                            min: 0.0,
+                            max: 100.0,
+                            snaps: SNAPS_OPACITY,
+                        },
+                    ],
+                }
+            }
             Some(
                 AnnotationTool::Line
                 | AnnotationTool::Arrow
@@ -199,7 +196,7 @@ impl AttrBlueprint {
                         kind: SliderKind::StrokeWidth,
                         label: "粗细",
                         label_w: 26.0,
-                        track_w: SLIDER_TRACK_STD,
+                        track_w: SLIDER_TRACK_COMFORT,
                         min: 1.0,
                         max: 24.0,
                         snaps: SNAPS_STROKE_OPEN,
@@ -208,7 +205,7 @@ impl AttrBlueprint {
                         kind: SliderKind::StrokeOpacity,
                         label: "透明",
                         label_w: 26.0,
-                        track_w: SLIDER_TRACK_STD,
+                        track_w: SLIDER_TRACK_COMFORT,
                         min: 0.0,
                         max: 100.0,
                         snaps: SNAPS_OPACITY,
@@ -551,12 +548,12 @@ pub(super) struct AttrCapsuleLayout {
 }
 
 pub(super) fn build_attr_capsule(
-    attr_origin: Option<(f32, f32)>,
+    attr_row_rect: Option<(f32, f32, f32, f32)>,
     mode: ToolbarMode,
     state: &ToolbarState,
     items: &mut Vec<HitItem>,
 ) -> AttrCapsuleLayout {
-    let Some((ax, ay)) = attr_origin else {
+    let Some((row_x, ay, row_w, ah)) = attr_row_rect else {
         return AttrCapsuleLayout {
             rect: None,
             seps: Vec::new(),
@@ -565,8 +562,8 @@ pub(super) fn build_attr_capsule(
     };
 
     let bp = AttrBlueprint::for_state(state, mode != ToolbarMode::Record);
-    let aw = bp.width();
-    let ah = ATTR_H;
+    let content_w = bp.width();
+    let ax = row_x + ((row_w - content_w) * 0.5).max(0.0);
     let mut attr_seps = Vec::new();
     let mut sliders = Vec::new();
 
@@ -718,7 +715,7 @@ pub(super) fn build_attr_capsule(
     }
 
     AttrCapsuleLayout {
-        rect: Some((ax, ay, aw, ah)),
+        rect: Some((row_x, ay, row_w, ah)),
         seps: attr_seps,
         sliders,
     }

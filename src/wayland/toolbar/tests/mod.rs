@@ -30,6 +30,7 @@ pub(super) fn sample_state(tool: Option<AnnotationTool>, picker_open: bool) -> T
         style: AnnotationStyle::default(),
         can_undo: true,
         can_redo: false,
+        has_annotations: true,
         active_color_channel: ColorChannel::Stroke,
         color_picker_open: picker_open,
         font_picker_open: false,
@@ -41,6 +42,8 @@ pub(super) fn sample_state(tool: Option<AnnotationTool>, picker_open: bool) -> T
         eyedropper_active: false,
         picker_hsv: rgb_to_hsv(239, 68, 68),
         live_mode: false,
+        deck_mode: DeckMode::Photo,
+        annotate_open: true,
         record: RecordPopoverState::default(),
     }
 }
@@ -126,7 +129,8 @@ fn snap_slider_magnetically_snaps_and_smoothly_interpolates() {
 
 #[test]
 fn overlay_and_pin_layouts_render_all_controls_and_hsv_picker() {
-    // Rect with HSV picker open exposes dual color slots, stroke/opacity sliders, SV/Hue/presets.
+    // Rect with HSV picker open exposes dual color slots, StrokeWidth + active-channel opacity
+    // slider (merged into ONE comfortable "透明" slider), SV/Hue/presets, and unified palette card.
     let rect_state = sample_state(Some(AnnotationTool::Rect), true);
     assert!(rect_state.show_attributes());
     assert!(rect_state.has_dual_color_slots());
@@ -139,17 +143,58 @@ fn overlay_and_pin_layouts_render_all_controls_and_hsv_picker() {
         ToolbarMode::Overlay,
         &rect_state,
     );
-    assert!(layout.attr_rect.is_some());
+    let pal_r = layout.palette_rect.expect("unified palette rect");
+    let attr_r = layout.attr_rect.expect("attached attributes row");
+    // Unified single-card geometry: attr row is attached directly below tools row with 1px divider
+    // and exact same width.
+    assert!((pal_r.2 - attr_r.2).abs() < 0.01);
+    assert!((attr_r.1 - (pal_r.1 + TOOLS_ROW_H + ATTR_DIVIDER_H)).abs() < 0.01);
+    assert!((pal_r.3 - (TOOLS_ROW_H + ATTR_DIVIDER_H + ATTR_H)).abs() < 0.01);
+
+    assert!(layout.deck_rect.is_some());
     assert!(layout.picker_rect.is_some());
     assert!(layout.item_rect(ToolbarHit::LinkFillColor).is_some());
     assert!(layout.item_rect(ToolbarHit::Eyedropper).is_some());
     assert!(layout.slider(SliderKind::StrokeWidth).is_some());
-    assert!(layout.slider(SliderKind::StrokeOpacity).is_some());
-    assert!(layout.slider(SliderKind::FillOpacity).is_some());
+    // Active channel is Stroke -> single opacity slider is StrokeOpacity (FillOpacity not shown simultaneously).
+    let stroke_op = layout.slider(SliderKind::StrokeOpacity).unwrap();
+    assert_eq!(stroke_op.label, "透明");
+    assert!(stroke_op.track_w >= 96.0);
+    assert!(layout.slider(SliderKind::FillOpacity).is_none());
     assert!(layout.sv_rect().is_some());
     assert!(layout.hue_rect().is_some());
 
+    // Switching active channel to Fill dynamically switches the merged opacity slider to FillOpacity!
+    let mut fill_state = rect_state.clone();
+    fill_state.active_color_channel = ColorChannel::Fill;
+    let fill_layout = ToolbarLayout::compute_for_overlay(
+        RectI::new(200, 150, 600, 400),
+        1920,
+        1080,
+        ToolbarMode::Overlay,
+        &fill_state,
+    );
+    let fill_op = fill_layout.slider(SliderKind::FillOpacity).unwrap();
+    assert_eq!(fill_op.label, "透明");
+    assert!(fill_op.track_w >= 96.0);
+    assert!(fill_layout.slider(SliderKind::StrokeOpacity).is_none());
+    // Same holds for Ellipse.
+    let mut ellipse_fill = fill_state.clone();
+    ellipse_fill.active_tool = Some(AnnotationTool::Ellipse);
+    let ellipse_layout = ToolbarLayout::compute_for_overlay(
+        RectI::new(200, 150, 600, 400),
+        1920,
+        1080,
+        ToolbarMode::Overlay,
+        &ellipse_fill,
+    );
+    assert!(ellipse_layout.slider(SliderKind::FillOpacity).is_some());
+    assert!(ellipse_layout.slider(SliderKind::StrokeOpacity).is_none());
+
     for item in &layout.items {
+        if item.hit == ToolbarHit::DeckPanel {
+            continue;
+        }
         let cx = (item.x + item.w * 0.5) as f64;
         let cy = (item.y + item.h * 0.5) as f64;
         assert_eq!(layout.hit_test(cx, cy), Some(item.hit));
@@ -217,6 +262,9 @@ fn secondary_capsule_hides_when_no_drawing_tool_and_no_selection() {
 fn tooltip_covers_all_hits_and_clamps_within_bounds() {
     let km = Keymap::default_map();
     let all_hits = [
+        ToolbarHit::DeckDragHandle,
+        ToolbarHit::DeckMode(DeckMode::Photo),
+        ToolbarHit::DeckMode(DeckMode::Record),
         ToolbarHit::DragHandle,
         ToolbarHit::Tool(AnnotationTool::Select),
         ToolbarHit::Tool(AnnotationTool::Rect),
@@ -232,6 +280,7 @@ fn tooltip_covers_all_hits_and_clamps_within_bounds() {
         ToolbarHit::Undo,
         ToolbarHit::Redo,
         ToolbarHit::Action(ToolbarAction::LiveToggle),
+        ToolbarHit::Action(ToolbarAction::ToggleAnnotate),
         ToolbarHit::Action(ToolbarAction::Pin),
         ToolbarHit::Action(ToolbarAction::Save),
         ToolbarHit::Action(ToolbarAction::Copy),
@@ -387,6 +436,7 @@ fn stroke_and_fill_color_slots_render_independent_channel_colors_accurately() {
         style,
         can_undo: false,
         can_redo: false,
+        has_annotations: false,
         active_color_channel: ColorChannel::Fill,
         color_picker_open: true,
         font_picker_open: false,
@@ -398,6 +448,8 @@ fn stroke_and_fill_color_slots_render_independent_channel_colors_accurately() {
         eyedropper_active: false,
         picker_hsv: rgb_to_hsv(0xF5, 0xB8, 0x2E),
         live_mode: false,
+        deck_mode: DeckMode::Photo,
+        annotate_open: true,
         record: RecordPopoverState::default(),
     };
     assert_eq!(state.active_channel_rgba(), [0xF5, 0xB8, 0x2E, 128]);
@@ -434,11 +486,11 @@ fn stroke_and_fill_color_slots_render_independent_channel_colors_accurately() {
 }
 
 #[test]
-fn toolbar_offset_clamps_to_bounds_and_flips_secondary_capsule() {
+fn toolbar_offset_clamps_to_bounds_and_flips_popover_above_unified_card() {
     let state = sample_state(Some(AnnotationTool::Rect), true);
     let sel = RectI::new(300, 200, 500, 300);
 
-    // Huge negative offset clamps primary capsule cleanly to top-left margin (10, 10).
+    // Huge negative offset clamps unified palette card cleanly to top-left margin (10, 10).
     let clamped_tl = ToolbarLayout::clamp_overlay_offset(
         sel,
         1280,
@@ -455,12 +507,14 @@ fn toolbar_offset_clamps_to_bounds_and_flips_secondary_capsule() {
         &state,
         clamped_tl,
     );
-    assert!((top_left.primary_rect().0 - 10.0).abs() < 0.01);
-    assert!((top_left.primary_rect().1 - 10.0).abs() < 0.01);
-    let attr_tl = top_left.attr_rect.expect("attr rect below near top edge");
-    assert!(attr_tl.1 > top_left.primary_rect().1);
+    let pal_tl = top_left.palette_rect.expect("unified palette rect");
+    assert!((pal_tl.0 - 10.0).abs() < 0.01);
+    assert!((pal_tl.1 - 10.0).abs() < 0.01);
+    let picker_tl = top_left.picker_rect.expect("picker below near top edge");
+    assert!(picker_tl.1 > pal_tl.1 + pal_tl.3);
 
-    // Huge positive offset clamps primary capsule cleanly to bottom-right margin and flips attr above.
+    // Huge positive offset clamps entire unified palette card cleanly to bottom-right margin
+    // and flips HSV picker popover above the unified card.
     let clamped_br = ToolbarLayout::clamp_overlay_offset(
         sel,
         1280,
@@ -477,13 +531,13 @@ fn toolbar_offset_clamps_to_bounds_and_flips_secondary_capsule() {
         &state,
         clamped_br,
     );
-    let (mx, my, mw, mh) = bot_right.primary_rect();
-    assert!((mx + mw - (1280.0 - 10.0)).abs() < 0.01);
-    assert!((my + mh - (720.0 - 10.0)).abs() < 0.01);
-    let attr_br = bot_right
-        .attr_rect
-        .expect("attr rect flips above near bottom edge");
-    assert!(attr_br.1 + attr_br.3 < my);
+    let pal_br = bot_right.palette_rect.expect("unified palette rect");
+    assert!((pal_br.0 + pal_br.2 - (1280.0 - 10.0)).abs() < 0.01);
+    assert!((pal_br.1 + pal_br.3 - (720.0 - 10.0)).abs() < 0.01);
+    let picker_br = bot_right
+        .picker_rect
+        .expect("picker flips above near bottom edge");
+    assert!(picker_br.1 + picker_br.3 < pal_br.1);
 }
 
 #[test]
@@ -558,13 +612,16 @@ fn record_mode_toolbar_filters_tools_hides_eyedropper_and_anchors_to_hud_capsule
         Some(("退出批注".to_owned(), Some("Esc".to_owned())))
     );
 
-    // 4. Near bottom of screen -> flips cleanly above capsule with attr above main.
+    // 4. Near bottom of screen -> entire unified card flips cleanly above capsule.
     let capsule_bottom = (600.0_f32, 1020.0_f32, 353.0_f32, 38.0_f32);
     let above =
         ToolbarLayout::compute_for_record_hud(capsule_bottom, 1920, 1080, &rect_state, (0.0, 0.0));
-    assert!(above.main_rect.1 + above.main_rect.3 <= capsule_bottom.1 - 10.0 + 0.01);
-    let attr_above = above.attr_rect.expect("attr rect above main");
-    assert!(attr_above.1 + attr_above.3 < above.main_rect.1);
+    let pal_above = above.palette_rect.expect("unified palette rect");
+    assert!(pal_above.1 + pal_above.3 <= capsule_bottom.1 - 10.0 + 0.01);
+    let attr_above = above
+        .attr_rect
+        .expect("attached attr row inside unified card");
+    assert!((attr_above.1 - (pal_above.1 + TOOLS_ROW_H + ATTR_DIVIDER_H)).abs() < 0.01);
 
     // 5. Drag offset clamps strictly within monitor bounds and renders cleanly at 1.25x.
     let clamped = ToolbarLayout::clamp_record_hud_offset(

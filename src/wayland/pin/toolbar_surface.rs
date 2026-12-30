@@ -195,26 +195,19 @@ impl PinToolbarSurface {
         f64::from(self.integer_scale.max(1))
     }
 
-    /// Restrict pointer input strictly to the visible main/attribute capsules and open popovers so
+    /// Restrict pointer input strictly to the unified palette card and open popovers so
     /// the transparent 36px top tooltip headroom and outer shadow margins stay click-through.
     pub fn apply_input_region(&self, state: &ToolbarState, compositor: &CompositorState) {
         let Ok(region) = Region::new(compositor) else {
             return;
         };
         let layout = self.layout(state);
-        let (mx, my, mw, mh) = layout.main_rect;
-        region.add(
-            mx.floor() as i32,
-            my.floor() as i32,
-            mw.ceil() as i32,
-            mh.ceil() as i32,
-        );
-        if let Some((ax, ay, aw, ah)) = layout.attr_rect {
+        if let Some((px, py, pw, ph)) = layout.palette_rect {
             region.add(
-                ax.floor() as i32,
-                ay.floor() as i32,
-                aw.ceil() as i32,
-                ah.ceil() as i32,
+                px.floor() as i32,
+                py.floor() as i32,
+                pw.ceil() as i32,
+                ph.ceil() as i32,
             );
         }
         if let Some((px, py, pw, ph)) = layout.picker_rect {

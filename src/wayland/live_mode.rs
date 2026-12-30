@@ -115,6 +115,11 @@ impl DaemonState {
             ov.editor.color_picker_open = false;
             let _ = ov.editor.cancel_eyedropper();
             ov.editor.draft = None;
+            ov.editor.active_tool = None;
+            ov.editor.selected_item = None;
+            ov.deck_mode = super::toolbar::DeckMode::Photo;
+            ov.record_popover.open = false;
+            ov.annotate_open = false;
             ov.live_mode = true;
             ov.hovered_toolbar = None;
         }

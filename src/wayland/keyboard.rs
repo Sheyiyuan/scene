@@ -141,6 +141,23 @@ impl DaemonState {
             }
 
             if let Some(stroke) = key_event_to_stroke(event, &self.modifiers) {
+                if !standalone
+                    && in_selected
+                    && (self.keymap.resolve(ActionScope::Global, &stroke, false)
+                        == Some(Action::RecordRegion)
+                        || (!stroke.ctrl
+                            && !stroke.alt
+                            && !stroke.shift
+                            && !stroke.logo
+                            && stroke.key == "R"))
+                {
+                    if let Some(ov) = &mut self.overlay {
+                        let outcome = ov.set_deck_mode(super::toolbar::DeckMode::Record);
+                        self.handle_overlay_pointer_outcome(outcome, Some(serial));
+                        self.refresh_cursor_at_last_pointer();
+                    }
+                    return;
+                }
                 if in_selected
                     && let Some(action) = self.keymap.resolve(ActionScope::Annotate, &stroke, false)
                 {

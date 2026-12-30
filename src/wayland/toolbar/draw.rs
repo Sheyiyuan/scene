@@ -1,4 +1,5 @@
-//! Main capsule, secondary attribute capsule, and compact pill rendering.
+//! Rendering for `CaptureDeck`, unified single-card `AnnotationPalette` (merged Tools +
+//! 1px divider + Attributes row), and floating popovers.
 
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, Rect, Transform};
 
@@ -10,12 +11,12 @@ use crate::{
 };
 
 use super::{
-    ColorChannel, HitItem, TOOLBAR_TOOLS, ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode,
-    ToolbarState, attributes, color_picker, font_picker, record_popover,
+    ColorChannel, HitItem, TOOLBAR_TOOLS, TOOLS_ROW_H, ToolbarAction, ToolbarHit, ToolbarLayout,
+    ToolbarMode, ToolbarState, attributes, color_picker, deck, font_picker,
 };
 
 impl ToolbarLayout {
-    /// Render main capsule, attribute capsule (color slots, font selector, sliders, shape pills),
+    /// Render `CaptureDeck` (in `Overlay` mode), unified single-card `AnnotationPalette`,
     /// and optional HSV color picker or searchable font picker popover onto `pixmap`.
     ///
     /// Returns the surface-logical [`CaretRectLogical`] of the font search input box when the font
@@ -29,41 +30,68 @@ impl ToolbarLayout {
         scale: f32,
     ) -> Option<CaretRectLogical> {
         let pal = theme::palette();
-        let (mx, my, mw, mh) = self.main_rect;
-        theme::draw_capsule(pixmap, mx, my, mw, mh, PANEL_RADIUS, true, scale);
-
         let xf = Transform::from_scale(scale, scale);
-        let sep_w = (1.0 / scale).max(0.8);
-        let mut sep_paint = Paint::default();
-        sep_paint.set_color_rgba8(pal.sep[0], pal.sep[1], pal.sep[2], pal.sep[3]);
-        for sx in self.main_seps {
-            if let Some(r) = Rect::from_xywh(sx - sep_w * 0.5, my + 9.0, sep_w, mh - 18.0) {
-                pixmap.fill_rect(r, &sep_paint, xf, None);
-            }
+        let px = (1.0 / scale.max(0.5)).max(0.8);
+
+        // 1. GNOME-style CaptureDeck (`Overlay` mode).
+        if let Some(deck_rect) = self.deck_rect {
+            deck::draw_capture_deck(
+                pixmap,
+                deck_rect,
+                self.deck_photo_sep_x,
+                state,
+                hovered,
+                &self.items,
+                text,
+                scale,
+            );
         }
 
-        if let Some((ax, ay, aw, ah)) = self.attr_rect {
-            theme::draw_capsule(pixmap, ax, ay, aw, ah, PANEL_RADIUS, true, scale);
-            for &sx in &self.attr_seps {
-                if let Some(r) = Rect::from_xywh(sx - sep_w * 0.5, ay + 8.0, sep_w, ah - 16.0) {
+        // 2. Unified single-card AnnotationPalette (Tools row + optional 1px divider + Attributes).
+        if let Some((px_x, px_y, pw, ph)) = self.palette_rect {
+            theme::draw_capsule(pixmap, px_x, px_y, pw, ph, PANEL_RADIUS, true, scale);
+
+            let mut sep_paint = Paint::default();
+            sep_paint.set_color_rgba8(pal.sep[0], pal.sep[1], pal.sep[2], pal.sep[3]);
+            for sx in self.main_seps {
+                if let Some(r) = Rect::from_xywh(sx - px * 0.5, px_y + 9.0, px, TOOLS_ROW_H - 18.0)
+                {
                     pixmap.fill_rect(r, &sep_paint, xf, None);
                 }
             }
+
+            if let Some((_, ay, _, ah)) = self.attr_rect {
+                // 1px horizontal divider inside the unified palette card.
+                if let Some(div) = Rect::from_xywh(px_x + 1.0, px_y + TOOLS_ROW_H, pw - 2.0, px) {
+                    let mut div_paint = Paint::default();
+                    div_paint.set_color_rgba8(
+                        pal.border_subtle[0],
+                        pal.border_subtle[1],
+                        pal.border_subtle[2],
+                        pal.border_subtle[3],
+                    );
+                    pixmap.fill_rect(div, &div_paint, xf, None);
+                }
+                for &sx in &self.attr_seps {
+                    if let Some(r) = Rect::from_xywh(sx - px * 0.5, ay + 8.0, px, ah - 16.0) {
+                        pixmap.fill_rect(r, &sep_paint, xf, None);
+                    }
+                }
+            }
+
+            for item in &self.items {
+                let is_hovered = hovered == Some(item.hit);
+                draw_palette_item(pixmap, *item, self.mode, state, is_hovered, text, scale);
+            }
+
+            for slider in &self.sliders {
+                let val = state.slider_value(slider.kind);
+                let is_hovered = hovered == Some(ToolbarHit::Slider(slider.kind));
+                attributes::draw_snap_slider(pixmap, *slider, val, is_hovered, text, scale);
+            }
         }
 
-        for item in &self.items {
-            let is_hovered = hovered == Some(item.hit);
-            draw_capsule_item(pixmap, *item, self.mode, state, is_hovered, text, scale);
-        }
-
-        // Draw magnetic snap sliders inside the attribute capsule.
-        for slider in &self.sliders {
-            let val = state.slider_value(slider.kind);
-            let is_hovered = hovered == Some(ToolbarHit::Slider(slider.kind));
-            attributes::draw_snap_slider(pixmap, *slider, val, is_hovered, text, scale);
-        }
-
-        // Draw collapsible HSV color picker popover on top.
+        // 3. Collapsible HSV color picker popover on top.
         if let (Some(pr), Some(sv), Some(hue)) = (self.picker_rect, self.sv_rect, self.hue_rect) {
             color_picker::draw_hsv_picker_popover(
                 pixmap,
@@ -78,20 +106,7 @@ impl ToolbarLayout {
             );
         }
 
-        // Draw Pre-Record Setup Popover on top when open.
-        if let Some(rr) = self.record_popover_rect {
-            record_popover::draw_record_popover(
-                pixmap,
-                rr,
-                state,
-                hovered,
-                &self.items,
-                text,
-                scale,
-            );
-        }
-
-        // Draw searchable system font picker popover on top.
+        // 4. Searchable system font picker popover on top.
         if let (Some(fr), Some(sr), Some(lr)) = (
             self.font_picker_rect,
             self.font_search_rect,
@@ -105,7 +120,7 @@ impl ToolbarLayout {
     }
 }
 
-fn draw_capsule_item(
+fn draw_palette_item(
     pixmap: &mut Pixmap,
     item: HitItem,
     mode: ToolbarMode,
@@ -115,12 +130,14 @@ fn draw_capsule_item(
     scale: f32,
 ) {
     match item.hit {
-        ToolbarHit::DragHandle
-        | ToolbarHit::Tool(_)
-        | ToolbarHit::Undo
-        | ToolbarHit::Redo
-        | ToolbarHit::Action(_) => {
+        ToolbarHit::DragHandle | ToolbarHit::Tool(_) | ToolbarHit::Undo | ToolbarHit::Redo => {
             draw_main_item(pixmap, item, mode, state, is_hovered, text, scale);
+        }
+        ToolbarHit::Action(act) => {
+            // In Overlay mode, only ClearAll lives inside AnnotationPalette; CaptureDeck owns the rest.
+            if mode != ToolbarMode::Overlay || act == ToolbarAction::ClearAll {
+                draw_main_item(pixmap, item, mode, state, is_hovered, text, scale);
+            }
         }
         ToolbarHit::ColorSlot(_)
         | ToolbarHit::LinkFillColor
@@ -130,21 +147,7 @@ fn draw_capsule_item(
         | ToolbarHit::LoupeBadgeToggle => {
             draw_attr_item(pixmap, item, state, is_hovered, text, scale);
         }
-        ToolbarHit::Slider(_)
-        | ToolbarHit::PickerSv
-        | ToolbarHit::PickerHue
-        | ToolbarHit::PickerPreset(_)
-        | ToolbarHit::FontPickerPanel
-        | ToolbarHit::FontSearchInput
-        | ToolbarHit::FontSearchClear
-        | ToolbarHit::FontListItem(_)
-        | ToolbarHit::RecordPopoverPanel
-        | ToolbarHit::RecordFormat(_)
-        | ToolbarHit::RecordFps(_)
-        | ToolbarHit::RecordSystemAudio
-        | ToolbarHit::RecordMicAudio
-        | ToolbarHit::RecordCursor
-        | ToolbarHit::RecordStart => {}
+        _ => {}
     }
 }
 
@@ -197,149 +200,46 @@ fn draw_main_item(
                 .iter()
                 .find(|(t, _)| *t == tool)
                 .map_or(IconKind::Select, |(_, ic)| *ic);
-            if state.live_mode {
-                theme::draw_icon(
-                    pixmap,
-                    icon,
-                    item.x + item.w * 0.5,
-                    item.y + item.h * 0.5,
-                    item.w * 0.54,
-                    rgba_tuple(pal.icon_disabled),
-                    scale,
-                );
-            } else {
-                let active = state.active_tool == Some(tool);
-                theme::draw_tool_button(
-                    pixmap, item.x, item.y, item.w, icon, active, is_hovered, false, scale,
-                );
-            }
+            let active = state.active_tool == Some(tool);
+            theme::draw_tool_button(
+                pixmap, item.x, item.y, item.w, icon, active, is_hovered, false, scale,
+            );
         }
         ToolbarHit::Undo => {
-            if state.live_mode {
-                theme::draw_icon(
-                    pixmap,
-                    IconKind::Undo,
-                    item.x + item.w * 0.5,
-                    item.y + item.h * 0.5,
-                    item.w * 0.54,
-                    rgba_tuple(pal.icon_disabled),
-                    scale,
-                );
-            } else {
-                theme::draw_tool_button(
-                    pixmap,
-                    item.x,
-                    item.y,
-                    item.w,
-                    IconKind::Undo,
-                    false,
-                    is_hovered,
-                    !state.can_undo,
-                    scale,
-                );
-            }
+            theme::draw_tool_button(
+                pixmap,
+                item.x,
+                item.y,
+                item.w,
+                IconKind::Undo,
+                false,
+                is_hovered,
+                !state.can_undo,
+                scale,
+            );
         }
         ToolbarHit::Redo => {
-            if state.live_mode {
-                theme::draw_icon(
-                    pixmap,
-                    IconKind::Redo,
-                    item.x + item.w * 0.5,
-                    item.y + item.h * 0.5,
-                    item.w * 0.54,
-                    rgba_tuple(pal.icon_disabled),
-                    scale,
-                );
-            } else {
-                theme::draw_tool_button(
-                    pixmap,
-                    item.x,
-                    item.y,
-                    item.w,
-                    IconKind::Redo,
-                    false,
-                    is_hovered,
-                    !state.can_redo,
-                    scale,
-                );
-            }
-        }
-        ToolbarHit::Action(ToolbarAction::Record) => {
-            draw_record_action_button(pixmap, item, state, is_hovered, scale);
+            theme::draw_tool_button(
+                pixmap,
+                item.x,
+                item.y,
+                item.w,
+                IconKind::Redo,
+                false,
+                is_hovered,
+                !state.can_redo,
+                scale,
+            );
         }
         ToolbarHit::Action(act) => {
-            draw_standard_action_button(pixmap, item, act, mode, state, is_hovered, text, scale);
+            draw_palette_action_button(pixmap, item, act, mode, state, is_hovered, text, scale);
         }
         _ => {}
     }
 }
 
-fn draw_record_action_button(
-    pixmap: &mut Pixmap,
-    item: HitItem,
-    state: &ToolbarState,
-    is_hovered: bool,
-    scale: f32,
-) {
-    let pal = theme::palette();
-    let xf = Transform::from_scale(scale, scale);
-    if state.live_mode {
-        theme::draw_icon(
-            pixmap,
-            IconKind::Record,
-            item.x + item.w * 0.5,
-            item.y + item.h * 0.5,
-            13.0,
-            rgba_tuple(pal.icon_disabled),
-            scale,
-        );
-    } else if state.record.open {
-        let r = CONTROL_RADIUS.min(item.h * 0.5);
-        if let Some(path) = theme::rounded_rect_path(item.x, item.y, item.w, item.h, r) {
-            let mut fill = Paint {
-                anti_alias: true,
-                ..Paint::default()
-            };
-            let c = if is_hovered {
-                pal.record_coral_hover
-            } else {
-                pal.record_coral
-            };
-            fill.set_color_rgba8(c[0], c[1], c[2], c[3]);
-            pixmap.fill_path(&path, &fill, FillRule::Winding, xf, None);
-        }
-        theme::draw_icon(
-            pixmap,
-            IconKind::Record,
-            item.x + item.w * 0.5,
-            item.y + item.h * 0.5,
-            13.0,
-            (255, 255, 255, 255),
-            scale,
-        );
-    } else {
-        theme::draw_pill_button(
-            pixmap, item.x, item.y, item.w, item.h, is_hovered, false, false, scale,
-        );
-        let fg = if is_hovered {
-            rgba_tuple(pal.record_coral)
-        } else {
-            rgba_tuple(pal.text_primary)
-        };
-        theme::draw_icon(
-            pixmap,
-            IconKind::Record,
-            item.x + item.w * 0.5,
-            item.y + item.h * 0.5,
-            13.0,
-            fg,
-            scale,
-        );
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-fn draw_standard_action_button(
+fn draw_palette_action_button(
     pixmap: &mut Pixmap,
     item: HitItem,
     act: ToolbarAction,
@@ -350,31 +250,28 @@ fn draw_standard_action_button(
     scale: f32,
 ) {
     let pal = theme::palette();
-    let primary = act == ToolbarAction::Copy
-        || (act == ToolbarAction::LiveToggle && state.live_mode)
-        || (act == ToolbarAction::Done && mode == ToolbarMode::Record);
+    if act == ToolbarAction::ClearAll {
+        theme::draw_tool_button(
+            pixmap,
+            item.x,
+            item.y,
+            item.w,
+            IconKind::ResetZoom,
+            false,
+            is_hovered,
+            !state.has_annotations,
+            scale,
+        );
+        return;
+    }
+
+    let primary =
+        act == ToolbarAction::Copy || (act == ToolbarAction::Done && mode == ToolbarMode::Record);
     let danger = act == ToolbarAction::Cancel;
     theme::draw_pill_button(
         pixmap, item.x, item.y, item.w, item.h, is_hovered, primary, danger, scale,
     );
     match act {
-        ToolbarAction::Record => unreachable!(),
-        ToolbarAction::LiveToggle => {
-            let (icon, fg) = if state.live_mode {
-                (IconKind::Pause, rgba_tuple(pal.on_accent))
-            } else {
-                (IconKind::Play, rgba_tuple(pal.text_primary))
-            };
-            theme::draw_icon(
-                pixmap,
-                icon,
-                item.x + item.w * 0.5,
-                item.y + item.h * 0.5,
-                13.0,
-                fg,
-                scale,
-            );
-        }
         ToolbarAction::Pin => {
             theme::draw_icon(
                 pixmap,
@@ -460,17 +357,6 @@ fn draw_standard_action_button(
                 scale,
             );
         }
-        ToolbarAction::ClearAll => {
-            theme::draw_icon(
-                pixmap,
-                IconKind::ResetZoom,
-                item.x + item.w * 0.5,
-                item.y + item.h * 0.5,
-                13.0,
-                rgba_tuple(pal.text_primary),
-                scale,
-            );
-        }
         ToolbarAction::Done => {
             if mode == ToolbarMode::Record {
                 theme::draw_icon(
@@ -509,6 +395,7 @@ fn draw_standard_action_button(
                 );
             }
         }
+        ToolbarAction::LiveToggle | ToolbarAction::ToggleAnnotate | ToolbarAction::ClearAll => {}
     }
 }
 

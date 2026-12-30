@@ -1,4 +1,4 @@
-//! Pre-Record Setup Popover state, layout, and rendering (format, FPS, audio, cursor, CTA).
+//! Pre-record settings state and Record-mode body rendering helpers for [`super::deck`].
 
 use std::path::PathBuf;
 
@@ -8,17 +8,12 @@ use crate::{
     config::RecordConfig,
     record::{AudioMode, RecordFormat, RecordOptions},
     text::TextEngine,
-    theme::{self, CONTROL_RADIUS, IconKind, PANEL_RADIUS, rgba_tuple},
-    wayland::record_hud::format_badge_label,
+    theme::{self, CONTROL_RADIUS, IconKind, rgba_tuple},
 };
 
-use super::{HitItem, ToolbarHit, ToolbarState, draw::draw_compact_pill};
+use super::HitItem;
 
-pub(super) const RECORD_POPOVER_W: f32 = 256.0;
-pub(super) const RECORD_POPOVER_H: f32 = 188.0;
-const RECORD_POPOVER_PAD: f32 = 12.0;
-
-/// Ordered format pills displayed in Row 1 of the Pre-Record Setup Popover.
+/// Ordered format presets displayed in the Record mode of `CaptureDeck`.
 pub const RECORD_FORMATS: [RecordFormat; 4] = [
     RecordFormat::Mp4,
     RecordFormat::Gif,
@@ -26,10 +21,10 @@ pub const RECORD_FORMATS: [RecordFormat; 4] = [
     RecordFormat::Webm,
 ];
 
-/// Ordered frame-rate presets displayed in Row 2 of the Pre-Record Setup Popover.
+/// Ordered frame-rate presets displayed in the Record mode of `CaptureDeck`.
 pub const RECORD_FPS_OPTIONS: [u32; 4] = [15, 24, 30, 60];
 
-/// Interactive state for the Pre-Record Setup Popover anchored to [`super::ToolbarAction::Record`].
+/// Interactive pre-record configuration state rendered inline inside `CaptureDeck` in Record mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordPopoverState {
     pub open: bool,
@@ -54,13 +49,13 @@ impl Default for RecordPopoverState {
 }
 
 impl RecordPopoverState {
-    /// Seed popover defaults from [`RecordConfig`] (initially closed).
+    /// Seed pre-record defaults from [`RecordConfig`] (initially closed).
     pub fn from_config(cfg: &RecordConfig) -> Self {
         let opts = RecordOptions::from_config(cfg);
         Self::from_options(&opts, false)
     }
 
-    /// Seed popover state from an explicit [`RecordOptions`] payload.
+    /// Seed pre-record state from an explicit [`RecordOptions`] payload.
     pub fn from_options(opts: &RecordOptions, open: bool) -> Self {
         Self {
             open,
@@ -79,7 +74,7 @@ impl RecordPopoverState {
         self.fps = format.default_fps();
     }
 
-    /// Materialize [`RecordOptions`] from the current popover toggles.
+    /// Materialize [`RecordOptions`] from the current pre-record toggles.
     pub fn to_options(&self, out_path: Option<PathBuf>, encoder: Option<String>) -> RecordOptions {
         let audio = if self.format.supports_audio() {
             AudioMode::from_flags(self.system_audio, self.mic_audio)
@@ -97,266 +92,142 @@ impl RecordPopoverState {
     }
 }
 
-pub(super) fn build_layout(
-    record_popover_origin: Option<(f32, f32)>,
-    items: &mut Vec<HitItem>,
-) -> Option<(f32, f32, f32, f32)> {
-    let (rx, ry) = record_popover_origin?;
+pub(super) fn draw_segmented_track(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    scale: f32,
+) {
+    let pal = theme::palette();
+    let xf = Transform::from_scale(scale, scale);
+    let Some(path) = theme::rounded_rect_path(x, y, w, h, radius) else {
+        return;
+    };
+    let mut fill = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    fill.set_color_rgba8(
+        pal.surface_inner[0],
+        pal.surface_inner[1],
+        pal.surface_inner[2],
+        pal.surface_inner[3],
+    );
+    pixmap.fill_path(&path, &fill, FillRule::Winding, xf, None);
 
-    items.push(HitItem {
-        hit: ToolbarHit::RecordPopoverPanel,
-        x: rx,
-        y: ry,
-        w: RECORD_POPOVER_W,
-        h: RECORD_POPOVER_H,
-    });
-
-    let inner_x = rx + RECORD_POPOVER_PAD;
-    let inner_w = RECORD_POPOVER_W - RECORD_POPOVER_PAD * 2.0; // 232.0
-    let label_w = 34.0_f32;
-    let seg_x0 = inner_x + label_w + 4.0;
-    let seg_total_w = inner_w - label_w - 4.0; // 194.0
-    let seg_gap = 4.0_f32;
-    let seg_w = (seg_total_w - seg_gap * 3.0) / 4.0; // 45.5
-
-    // Row 1: Format segmented pills (MP4, GIF, WebP, WebM).
-    let row1_y = ry + 14.0;
-    let seg_h = 26.0_f32;
-    for (i, &fmt) in RECORD_FORMATS.iter().enumerate() {
-        items.push(HitItem {
-            hit: ToolbarHit::RecordFormat(fmt),
-            x: seg_x0 + i as f32 * (seg_w + seg_gap),
-            y: row1_y,
-            w: seg_w,
-            h: seg_h,
-        });
-    }
-
-    // Row 2: FPS pills (15, 24, 30, 60).
-    let row2_y = ry + 48.0;
-    for (i, &fps) in RECORD_FPS_OPTIONS.iter().enumerate() {
-        items.push(HitItem {
-            hit: ToolbarHit::RecordFps(fps),
-            x: seg_x0 + i as f32 * (seg_w + seg_gap),
-            y: row2_y,
-            w: seg_w,
-            h: seg_h,
-        });
-    }
-
-    // Row 3: Option toggles (系统音, 麦克风, 光标).
-    let row3_y = ry + 86.0;
-    let opt_h = 34.0_f32;
-    let opt_gap = 6.0_f32;
-    let opt_w = (inner_w - opt_gap * 2.0) / 3.0;
-    for (i, hit) in [
-        ToolbarHit::RecordSystemAudio,
-        ToolbarHit::RecordMicAudio,
-        ToolbarHit::RecordCursor,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        items.push(HitItem {
-            hit,
-            x: inner_x + i as f32 * (opt_w + opt_gap),
-            y: row3_y,
-            w: opt_w,
-            h: opt_h,
-        });
-    }
-
-    // Row 4: Primary CTA ("开始录制").
-    items.push(HitItem {
-        hit: ToolbarHit::RecordStart,
-        x: inner_x,
-        y: ry + 136.0,
-        w: inner_w,
-        h: 36.0,
-    });
-
-    Some((rx, ry, RECORD_POPOVER_W, RECORD_POPOVER_H))
+    let mut border = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    border.set_color_rgba8(
+        pal.border_subtle[0],
+        pal.border_subtle[1],
+        pal.border_subtle[2],
+        pal.border_subtle[3],
+    );
+    let st = Stroke {
+        width: (1.0 / scale.max(0.5)).max(0.75),
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&path, &border, &st, xf, None);
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn draw_record_popover(
+pub(super) fn draw_record_body_chrome(
     pixmap: &mut Pixmap,
-    panel_rect: (f32, f32, f32, f32),
-    state: &ToolbarState,
-    hovered: Option<ToolbarHit>,
-    items: &[HitItem],
+    dx: f32,
+    dy: f32,
+    dw: f32,
+    pad_x: f32,
+    px: f32,
     text: &mut TextEngine,
     scale: f32,
 ) {
     let pal = theme::palette();
-    let (rx, ry, rw, rh) = panel_rect;
     let xf = Transform::from_scale(scale, scale);
+    let inner_x = dx + pad_x;
+    let inner_w = dw - pad_x * 2.0;
+    let seg_x0 = inner_x + 38.0;
+    let seg_box_w = inner_w - 38.0;
 
-    // 1. Flat-minimal floating popover card.
-    theme::draw_capsule(pixmap, rx, ry, rw, rh, PANEL_RADIUS, true, scale);
-
-    let inner_x = rx + RECORD_POPOVER_PAD;
-    let inner_w = rw - RECORD_POPOVER_PAD * 2.0;
-
-    // Row 1 & Row 2 section labels.
-    text.draw_label(
+    text.draw_label_centered(
         pixmap,
         "格式",
         inner_x,
-        ry + 19.0,
+        dy + 47.0,
         34.0,
+        26.0,
         11.5,
         false,
         rgba_tuple(pal.text_secondary),
         scale,
     );
-    text.draw_label(
+    draw_segmented_track(pixmap, seg_x0, dy + 47.0, seg_box_w, 26.0, 7.0, scale);
+
+    text.draw_label_centered(
         pixmap,
         "帧率",
         inner_x,
-        ry + 53.0,
+        dy + 81.0,
         34.0,
+        26.0,
         11.5,
         false,
         rgba_tuple(pal.text_secondary),
         scale,
     );
+    draw_segmented_track(pixmap, seg_x0, dy + 81.0, seg_box_w, 26.0, 7.0, scale);
 
-    // Subtle divider before Row 3 options.
-    let px = 1.0 / scale.max(0.5);
-    if let Some(div) = Rect::from_xywh(inner_x, ry + 79.0, inner_w, px.max(0.75)) {
-        let mut dp = Paint::default();
-        dp.set_color_rgba8(pal.sep[0], pal.sep[1], pal.sep[2], pal.sep[3]);
-        pixmap.fill_rect(div, &dp, xf, None);
-    }
-
-    let audio_supported = state.record.format.supports_audio();
-
-    for item in items {
-        let is_hov = hovered == Some(item.hit);
-        match item.hit {
-            ToolbarHit::RecordFormat(fmt) => {
-                let selected = state.record.format == fmt;
-                draw_compact_pill(
-                    pixmap, item.x, item.y, item.w, item.h, selected, is_hov, scale,
-                );
-                let fg = if selected {
-                    rgba_tuple(pal.on_accent)
-                } else {
-                    rgba_tuple(pal.text_primary)
-                };
-                text.draw_label_centered(
-                    pixmap,
-                    format_badge_label(fmt),
-                    item.x,
-                    item.y,
-                    item.w,
-                    item.h,
-                    10.5,
-                    true,
-                    fg,
-                    scale,
-                );
-            }
-            ToolbarHit::RecordFps(fps) => {
-                let selected = state.record.fps == fps;
-                draw_compact_pill(
-                    pixmap, item.x, item.y, item.w, item.h, selected, is_hov, scale,
-                );
-                let fg = if selected {
-                    rgba_tuple(pal.on_accent)
-                } else {
-                    rgba_tuple(pal.text_primary)
-                };
-                let label = format!("{fps}");
-                text.draw_label_centered(
-                    pixmap, &label, item.x, item.y, item.w, item.h, 10.5, true, fg, scale,
-                );
-            }
-            ToolbarHit::RecordSystemAudio => {
-                draw_record_option_pill(
-                    pixmap,
-                    item,
-                    if state.record.system_audio && audio_supported {
-                        IconKind::VolumeOn
-                    } else {
-                        IconKind::VolumeOff
-                    },
-                    "系统音",
-                    state.record.system_audio && audio_supported,
-                    is_hov,
-                    !audio_supported,
-                    text,
-                    scale,
-                );
-            }
-            ToolbarHit::RecordMicAudio => {
-                draw_record_option_pill(
-                    pixmap,
-                    item,
-                    if state.record.mic_audio && audio_supported {
-                        IconKind::MicOn
-                    } else {
-                        IconKind::MicOff
-                    },
-                    "麦克风",
-                    state.record.mic_audio && audio_supported,
-                    is_hov,
-                    !audio_supported,
-                    text,
-                    scale,
-                );
-            }
-            ToolbarHit::RecordCursor => {
-                draw_record_option_pill(
-                    pixmap,
-                    item,
-                    IconKind::CursorToggle,
-                    "光标",
-                    state.record.show_cursor,
-                    is_hov,
-                    false,
-                    text,
-                    scale,
-                );
-            }
-            ToolbarHit::RecordStart => {
-                theme::draw_pill_button(
-                    pixmap, item.x, item.y, item.w, item.h, is_hov, true, false, scale,
-                );
-                let icon_x = item.x + item.w * 0.5 - 32.0;
-                let center_y = item.y + item.h * 0.5;
-                theme::draw_icon(
-                    pixmap,
-                    IconKind::Record,
-                    icon_x,
-                    center_y,
-                    14.0,
-                    rgba_tuple(pal.on_accent),
-                    scale,
-                );
-                text.draw_label_centered(
-                    pixmap,
-                    "开始录制",
-                    item.x + 14.0,
-                    item.y,
-                    item.w - 14.0,
-                    item.h,
-                    12.5,
-                    false,
-                    rgba_tuple(pal.on_accent),
-                    scale,
-                );
-            }
-            _ => {}
-        }
+    if let Some(div) = Rect::from_xywh(inner_x, dy + 115.0, inner_w, px) {
+        let mut p = Paint::default();
+        p.set_color_rgba8(pal.sep[0], pal.sep[1], pal.sep[2], pal.sep[3]);
+        pixmap.fill_rect(div, &p, xf, None);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_record_option_pill(
+pub(super) fn draw_segment_pill(
     pixmap: &mut Pixmap,
-    item: &HitItem,
+    item: HitItem,
+    label: &str,
+    selected: bool,
+    is_hovered: bool,
+    text: &mut TextEngine,
+    scale: f32,
+) {
+    let pal = theme::palette();
+    let xf = Transform::from_scale(scale, scale);
+    if (selected || is_hovered)
+        && let Some(path) = theme::rounded_rect_path(item.x, item.y, item.w, item.h, 5.0)
+    {
+        let mut p = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        let c = if selected {
+            pal.accent
+        } else {
+            pal.surface_hover
+        };
+        p.set_color_rgba8(c[0], c[1], c[2], c[3]);
+        pixmap.fill_path(&path, &p, FillRule::Winding, xf, None);
+    }
+    let fg = if selected {
+        rgba_tuple(pal.on_accent)
+    } else {
+        rgba_tuple(pal.text_primary)
+    };
+    text.draw_label_centered(
+        pixmap, label, item.x, item.y, item.w, item.h, 10.5, true, fg, scale,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_record_option_pill(
+    pixmap: &mut Pixmap,
+    item: HitItem,
     icon: IconKind,
     label: &str,
     active: bool,
@@ -367,34 +238,33 @@ fn draw_record_option_pill(
 ) {
     let pal = theme::palette();
     let xf = Transform::from_scale(scale, scale);
-    let r = CONTROL_RADIUS;
     let (fill, border, fg) = if disabled {
         (
             pal.surface_inner,
-            Some(pal.border_subtle),
+            pal.border_subtle,
             rgba_tuple(pal.icon_disabled),
         )
     } else if active {
         (
             pal.surface_active,
-            Some(pal.border_strong),
+            pal.border_strong,
             rgba_tuple(pal.text_primary),
         )
     } else if hovered {
         (
             pal.surface_hover,
-            Some(pal.border_strong),
+            pal.border_strong,
             rgba_tuple(pal.text_primary),
         )
     } else {
         (
             pal.surface_inner,
-            Some(pal.border_subtle),
+            pal.border_subtle,
             rgba_tuple(pal.text_secondary),
         )
     };
 
-    if let Some(path) = theme::rounded_rect_path(item.x, item.y, item.w, item.h, r) {
+    if let Some(path) = theme::rounded_rect_path(item.x, item.y, item.w, item.h, CONTROL_RADIUS) {
         let mut p = Paint {
             anti_alias: true,
             ..Paint::default()
@@ -402,18 +272,16 @@ fn draw_record_option_pill(
         p.set_color_rgba8(fill[0], fill[1], fill[2], fill[3]);
         pixmap.fill_path(&path, &p, FillRule::Winding, xf, None);
 
-        if let Some(b_rgba) = border {
-            let mut bp = Paint {
-                anti_alias: true,
-                ..Paint::default()
-            };
-            bp.set_color_rgba8(b_rgba[0], b_rgba[1], b_rgba[2], b_rgba[3]);
-            let st = Stroke {
-                width: (1.0 / scale.max(0.5)).max(0.75),
-                ..Stroke::default()
-            };
-            pixmap.stroke_path(&path, &bp, &st, xf, None);
-        }
+        let mut b = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        b.set_color_rgba8(border[0], border[1], border[2], border[3]);
+        let st = Stroke {
+            width: (1.0 / scale.max(0.5)).max(0.75),
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &b, &st, xf, None);
     }
 
     theme::draw_icon(
@@ -435,6 +303,53 @@ fn draw_record_option_pill(
         10.5,
         false,
         fg,
+        scale,
+    );
+}
+
+pub(super) fn draw_record_start_cta(
+    pixmap: &mut Pixmap,
+    item: HitItem,
+    is_hovered: bool,
+    text: &mut TextEngine,
+    scale: f32,
+) {
+    let pal = theme::palette();
+    let xf = Transform::from_scale(scale, scale);
+    let fill_rgba = if is_hovered {
+        pal.record_coral_hover
+    } else {
+        pal.record_coral
+    };
+    if let Some(path) = theme::rounded_rect_path(item.x, item.y, item.w, item.h, 8.0) {
+        let mut fill = Paint {
+            anti_alias: true,
+            ..Paint::default()
+        };
+        fill.set_color_rgba8(fill_rgba[0], fill_rgba[1], fill_rgba[2], fill_rgba[3]);
+        pixmap.fill_path(&path, &fill, FillRule::Winding, xf, None);
+    }
+
+    let white = (255, 255, 255, 255);
+    theme::draw_icon(
+        pixmap,
+        IconKind::Record,
+        item.x + item.w * 0.5 - 32.0,
+        item.y + item.h * 0.5,
+        14.0,
+        white,
+        scale,
+    );
+    text.draw_label_centered(
+        pixmap,
+        "开始录制",
+        item.x + 14.0,
+        item.y,
+        item.w - 14.0,
+        item.h,
+        12.5,
+        false,
+        white,
         scale,
     );
 }

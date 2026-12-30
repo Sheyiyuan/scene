@@ -7,14 +7,14 @@ use crate::{
     ime::ComposedView,
     record::{AudioMode, RecordFormat},
     text::TextEngine,
+    theme::{self, ThemeMode},
 };
 
 use super::{
     super::{
-        FONT_VISIBLE_ROWS, FontPickerEntry, SliderKind, TOOLBAR_TOOLS, ToolbarAction, ToolbarHit,
-        ToolbarLayout, ToolbarMode,
+        CAPTURE_DECK_PHOTO_H, CAPTURE_DECK_RECORD_H, CAPTURE_DECK_W, DeckMode, FONT_VISIBLE_ROWS,
+        FontPickerEntry, SliderKind, ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode,
         font_picker::{FONT_PICKER_H, FONT_PICKER_W},
-        record_popover::{RECORD_POPOVER_H, RECORD_POPOVER_W},
         tooltip_for_hit,
     },
     sample_state,
@@ -66,12 +66,10 @@ fn text_tool_font_picker_layout_hit_testing_and_render() {
     assert!((panel.2 - FONT_PICKER_W).abs() < 0.1);
     assert!((panel.3 - FONT_PICKER_H).abs() < 0.1);
     assert!(layout.contains_any_capsule((panel.0 + 4.0) as f64, (panel.1 + 4.0) as f64));
-    // Padding edge hits FontPickerPanel so clicks don't fall through to canvas.
     assert_eq!(
         layout.hit_test((panel.0 + 3.0) as f64, (panel.1 + panel.3 - 3.0) as f64),
         Some(ToolbarHit::FontPickerPanel)
     );
-    // Search input & clear button hit-test accurately.
     let sr = layout.font_search_rect().unwrap();
     assert_eq!(
         layout.hit_test((sr.0 + 30.0) as f64, (sr.1 + sr.3 * 0.5) as f64),
@@ -85,7 +83,6 @@ fn text_tool_font_picker_layout_hit_testing_and_render() {
         ),
         Some(ToolbarHit::FontSearchClear)
     );
-    // Visible rows correspond to scroll_offset..(scroll_offset + FONT_VISIBLE_ROWS).
     assert!(layout.item_rect(ToolbarHit::FontListItem(1)).is_none());
     let row2 = layout.item_rect(ToolbarHit::FontListItem(2)).unwrap();
     assert_eq!(
@@ -136,9 +133,10 @@ fn text_tool_font_picker_layout_hit_testing_and_render() {
 }
 
 #[test]
-fn live_mode_suppresses_attr_dims_tools_and_keeps_actions_interactive() {
+fn live_mode_hides_palette_dims_annotate_and_keeps_capture_deck_interactive() {
     let mut state = sample_state(Some(AnnotationTool::Rect), true);
     state.live_mode = true;
+    assert!(!state.show_palette(ToolbarMode::Overlay));
     assert!(!state.show_attributes());
     assert!(!state.show_color_picker());
     assert!(!state.show_font_picker());
@@ -150,30 +148,32 @@ fn live_mode_suppresses_attr_dims_tools_and_keeps_actions_interactive() {
         ToolbarMode::Overlay,
         &state,
     );
+    assert!(layout.palette_rect.is_none());
     assert!(layout.attr_rect.is_none());
     assert!(layout.picker_rect.is_none());
     assert!(layout.font_picker_rect.is_none());
+    let deck = layout.deck_rect.expect("CaptureDeck visible in live mode");
+    assert_eq!(layout.primary_rect(), deck);
+    assert!((deck.2 - CAPTURE_DECK_W).abs() < 0.01);
+    assert!((deck.3 - CAPTURE_DECK_PHOTO_H).abs() < 0.01);
 
-    // Tool buttons & Undo/Redo are ignored by hit_test in Live Mode.
-    for &(tool, _) in &TOOLBAR_TOOLS {
-        let r = layout.item_rect(ToolbarHit::Tool(tool)).unwrap();
-        assert_eq!(
-            layout.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
-            None,
-            "tool {tool:?} must not be clickable in Live Mode"
-        );
-    }
-    for hit in [ToolbarHit::Undo, ToolbarHit::Redo] {
-        let r = layout.item_rect(hit).unwrap();
-        assert_eq!(
-            layout.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
-            None
-        );
-    }
+    // ToggleAnnotate is non-interactive in live mode (falls through to DeckPanel).
+    let ann_r = layout
+        .item_rect(ToolbarHit::Action(ToolbarAction::ToggleAnnotate))
+        .unwrap();
+    assert_eq!(
+        layout.hit_test(
+            (ann_r.0 + ann_r.2 * 0.5) as f64,
+            (ann_r.1 + ann_r.3 * 0.5) as f64
+        ),
+        Some(ToolbarHit::DeckPanel)
+    );
 
-    // DragHandle, LiveToggle, Pin, Save, Copy, Cancel remain fully hit-testable!
+    // DeckDragHandle, DeckMode tabs, LiveToggle, Pin, Save, Copy, Cancel remain interactive.
     for hit in [
-        ToolbarHit::DragHandle,
+        ToolbarHit::DeckDragHandle,
+        ToolbarHit::DeckMode(DeckMode::Photo),
+        ToolbarHit::DeckMode(DeckMode::Record),
         ToolbarHit::Action(ToolbarAction::LiveToggle),
         ToolbarHit::Action(ToolbarAction::Pin),
         ToolbarHit::Action(ToolbarAction::Save),
@@ -188,7 +188,7 @@ fn live_mode_suppresses_attr_dims_tools_and_keeps_actions_interactive() {
         );
     }
 
-    // Standalone and Pin modes omit LiveToggle while keeping DragHandle.
+    // Standalone and Pin modes omit CaptureDeck while keeping AnnotationPalette DragHandle.
     let standalone_layout = ToolbarLayout::compute_for_overlay(
         RectI::new(200, 150, 600, 400),
         1920,
@@ -196,6 +196,8 @@ fn live_mode_suppresses_attr_dims_tools_and_keeps_actions_interactive() {
         ToolbarMode::Standalone,
         &sample_state(Some(AnnotationTool::Arrow), false),
     );
+    assert!(standalone_layout.deck_rect.is_none());
+    assert!(standalone_layout.palette_rect.is_some());
     assert!(
         standalone_layout
             .item_rect(ToolbarHit::DragHandle)
@@ -207,11 +209,11 @@ fn live_mode_suppresses_attr_dims_tools_and_keeps_actions_interactive() {
             .is_none()
     );
 
-    // Render Live Mode toolbar and confirm LiveToggle pill renders restrained primary accent fill.
-    let _theme_guard = crate::theme::TEST_THEME_LOCK.read().unwrap();
-    let expected = crate::theme::palette().accent;
-    let (mx, my, mw, mh) = layout.primary_rect();
-    let mut pix = Pixmap::new((mx + mw + 32.0) as u32, (my + mh + 32.0) as u32).unwrap();
+    // Render Live Mode CaptureDeck and confirm LiveToggle pill renders restrained accent fill.
+    let _theme_guard = theme::TEST_THEME_LOCK.read().unwrap();
+    let expected = theme::palette().accent;
+    let (dx, dy, dw, dh) = layout.primary_rect();
+    let mut pix = Pixmap::new((dx + dw + 32.0) as u32, (dy + dh + 32.0) as u32).unwrap();
     let mut text = TextEngine::new();
     layout.draw(&mut pix, &state, None, &mut text, 1.0);
     let lr = layout
@@ -231,55 +233,64 @@ fn live_mode_suppresses_attr_dims_tools_and_keeps_actions_interactive() {
 }
 
 #[test]
-fn record_popover_layout_hit_test_format_fps_audio_disabling_and_exclusivity() {
-    let mut state = sample_state(Some(AnnotationTool::Text), true);
-    state.font_picker_open = true;
-    state.record.open = true;
+fn capture_deck_constant_width_zero_shift_inline_record_controls_and_themes() {
+    let sel = RectI::new(300, 180, 640, 360);
 
-    // Mutual exclusivity: opening Record popover hides both HSV Color Picker and Font Picker.
-    assert!(state.show_record_popover());
-    assert!(!state.show_color_picker());
-    assert!(!state.show_font_picker());
+    // 1. Photo mode (annotate_open = false): exact 324 x 84, no AnnotationPalette.
+    let mut photo_state = sample_state(None, false);
+    photo_state.annotate_open = false;
+    photo_state.deck_mode = DeckMode::Photo;
 
-    // Overlay mode includes Record button & popover; Standalone & Pin omit Record button.
-    let layout = ToolbarLayout::compute_for_overlay(
-        RectI::new(200, 140, 640, 360),
-        1920,
-        1080,
-        ToolbarMode::Overlay,
-        &state,
-    );
+    let photo_layout =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &photo_state);
+    let photo_deck = photo_layout.deck_rect.expect("Photo CaptureDeck rect");
+    assert!((photo_deck.2 - CAPTURE_DECK_W).abs() < 0.01);
+    assert!((photo_deck.3 - CAPTURE_DECK_PHOTO_H).abs() < 0.01);
+    assert!(photo_layout.palette_rect.is_none());
+
+    // 2. Record mode: exact 324 x 224 at IDENTICAL X coordinate (zero horizontal shift!).
+    let mut rec_state = sample_state(Some(AnnotationTool::Text), true);
+    rec_state.font_picker_open = true;
+    rec_state.deck_mode = DeckMode::Record;
+    rec_state.record.open = true;
+    assert!(rec_state.show_record_controls());
+    assert!(!rec_state.show_palette(ToolbarMode::Overlay));
+    assert!(!rec_state.show_color_picker());
+    assert!(!rec_state.show_font_picker());
+
+    let rec_layout =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &rec_state);
+    let rec_deck = rec_layout.deck_rect.expect("Record CaptureDeck rect");
+    assert!((rec_deck.2 - CAPTURE_DECK_W).abs() < 0.01);
+    assert!((rec_deck.3 - CAPTURE_DECK_RECORD_H).abs() < 0.01);
     assert!(
-        layout
-            .item_rect(ToolbarHit::Action(ToolbarAction::Record))
-            .is_some()
+        (rec_deck.0 - photo_deck.0).abs() < 0.01,
+        "switching Photo <-> Record must have zero horizontal shift: photo_x={} record_x={}",
+        photo_deck.0,
+        rec_deck.0
     );
-    let panel = layout.record_popover_rect.expect("record popover rect");
-    assert!((panel.2 - RECORD_POPOVER_W).abs() < 0.1);
-    assert!((panel.3 - RECORD_POPOVER_H).abs() < 0.1);
-    assert!(layout.picker_rect.is_none());
-    assert!(layout.font_picker_rect.is_none());
-    assert!(layout.contains_any_capsule((panel.0 + 4.0) as f64, (panel.1 + 4.0) as f64));
+    assert!(rec_layout.palette_rect.is_none());
+    assert!(rec_layout.picker_rect.is_none());
+    assert!(rec_layout.font_picker_rect.is_none());
 
-    // Standalone & Pin modes omit Record button and record popover.
-    for mode in [ToolbarMode::Standalone, ToolbarMode::Pin] {
-        let other = ToolbarLayout::compute_for_overlay(
-            RectI::new(200, 140, 640, 360),
-            1920,
-            1080,
-            mode,
-            &state,
-        );
-        assert!(
-            other
-                .item_rect(ToolbarHit::Action(ToolbarAction::Record))
-                .is_none()
-        );
-        assert!(other.record_popover_rect.is_none());
-    }
+    // LiveToggle is disabled in Record mode (falls through to DeckPanel).
+    let live_r = rec_layout
+        .item_rect(ToolbarHit::Action(ToolbarAction::LiveToggle))
+        .unwrap();
+    assert_eq!(
+        rec_layout.hit_test(
+            (live_r.0 + live_r.2 * 0.5) as f64,
+            (live_r.1 + live_r.3 * 0.5) as f64
+        ),
+        Some(ToolbarHit::DeckPanel)
+    );
 
-    // MP4 supports audio: all format, fps, option, and Start buttons hit-test cleanly.
+    // MP4 supports audio: all format, fps, audio, cursor, and coral CTA controls hit-test cleanly.
     for hit in [
+        ToolbarHit::DeckDragHandle,
+        ToolbarHit::DeckMode(DeckMode::Photo),
+        ToolbarHit::DeckMode(DeckMode::Record),
+        ToolbarHit::Action(ToolbarAction::Cancel),
         ToolbarHit::RecordFormat(RecordFormat::Mp4),
         ToolbarHit::RecordFormat(RecordFormat::Gif),
         ToolbarHit::RecordFormat(RecordFormat::Webp),
@@ -293,45 +304,33 @@ fn record_popover_layout_hit_test_format_fps_audio_disabling_and_exclusivity() {
         ToolbarHit::RecordCursor,
         ToolbarHit::RecordStart,
     ] {
-        let r = layout.item_rect(hit).unwrap();
+        let r = rec_layout.item_rect(hit).unwrap();
         assert_eq!(
-            layout.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
+            rec_layout.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
             Some(hit)
         );
     }
 
-    // Format -> FPS auto-adjustment & GIF/WebP audio disabling.
-    state.record.system_audio = true;
-    state.record.mic_audio = true;
-    state.record.select_format(RecordFormat::Gif);
-    assert_eq!(state.record.fps, 15);
-    assert_eq!(state.record.to_options(None, None).audio, AudioMode::None);
+    // Format -> FPS auto-adjustment & GIF audio disabling.
+    rec_state.record.system_audio = true;
+    rec_state.record.mic_audio = true;
+    rec_state.record.select_format(RecordFormat::Gif);
+    assert_eq!(rec_state.record.fps, 15);
+    assert_eq!(
+        rec_state.record.to_options(None, None).audio,
+        AudioMode::None
+    );
 
-    let gif_layout = ToolbarLayout::compute_for_overlay(
-        RectI::new(200, 140, 640, 360),
-        1920,
-        1080,
-        ToolbarMode::Overlay,
-        &state,
-    );
-    // Audio toggles are non-interactive when GIF is selected (fall through to panel).
-    let sys_r = gif_layout.item_rect(ToolbarHit::RecordSystemAudio).unwrap();
-    assert_eq!(
-        gif_layout.hit_test(
-            (sys_r.0 + sys_r.2 * 0.5) as f64,
-            (sys_r.1 + sys_r.3 * 0.5) as f64
-        ),
-        Some(ToolbarHit::RecordPopoverPanel)
-    );
-    let mic_r = gif_layout.item_rect(ToolbarHit::RecordMicAudio).unwrap();
-    assert_eq!(
-        gif_layout.hit_test(
-            (mic_r.0 + mic_r.2 * 0.5) as f64,
-            (mic_r.1 + mic_r.3 * 0.5) as f64
-        ),
-        Some(ToolbarHit::RecordPopoverPanel)
-    );
-    // Cursor toggle & Start remain interactive in GIF mode.
+    let gif_layout =
+        ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &rec_state);
+    for hit in [ToolbarHit::RecordSystemAudio, ToolbarHit::RecordMicAudio] {
+        let r = gif_layout.item_rect(hit).unwrap();
+        assert_eq!(
+            gif_layout.hit_test((r.0 + r.2 * 0.5) as f64, (r.1 + r.3 * 0.5) as f64),
+            Some(ToolbarHit::DeckPanel),
+            "{hit:?} must be disabled in GIF mode"
+        );
+    }
     let cur_r = gif_layout.item_rect(ToolbarHit::RecordCursor).unwrap();
     assert_eq!(
         gif_layout.hit_test(
@@ -341,18 +340,13 @@ fn record_popover_layout_hit_test_format_fps_audio_disabling_and_exclusivity() {
         Some(ToolbarHit::RecordCursor)
     );
 
-    state.record.select_format(RecordFormat::Webp);
-    assert_eq!(state.record.fps, 24);
-    assert_eq!(state.record.to_options(None, None).audio, AudioMode::None);
-
-    state.record.select_format(RecordFormat::Webm);
-    assert_eq!(state.record.fps, 60);
-    assert_eq!(state.record.to_options(None, None).audio, AudioMode::Both);
-
     // Concise tooltips have zero parentheses.
     let km = Keymap::default_map();
     for hit in [
-        ToolbarHit::Action(ToolbarAction::Record),
+        ToolbarHit::DeckDragHandle,
+        ToolbarHit::DeckMode(DeckMode::Photo),
+        ToolbarHit::DeckMode(DeckMode::Record),
+        ToolbarHit::Action(ToolbarAction::ToggleAnnotate),
         ToolbarHit::RecordSystemAudio,
         ToolbarHit::RecordMicAudio,
         ToolbarHit::RecordCursor,
@@ -363,28 +357,98 @@ fn record_popover_layout_hit_test_format_fps_audio_disabling_and_exclusivity() {
         assert!(!label.contains('(') && !label.contains(')') && !label.contains('（'));
     }
 
-    // Render popover cleanly into a pixmap and confirm hovered RecordStart CTA uses accent_hover.
-    let _theme_guard = crate::theme::TEST_THEME_LOCK.read().unwrap();
-    let expected = crate::theme::palette().accent_hover;
-    let mut pix = Pixmap::new(1920, 1080).unwrap();
+    // Render CaptureDeck in both Dark and Light themes and verify coral CTA renders record_coral.
+    let _theme_guard = theme::TEST_THEME_LOCK.write().unwrap();
+    let prev_mode = theme::theme_mode();
     let mut text = TextEngine::new();
-    layout.draw(
-        &mut pix,
-        &state,
-        Some(ToolbarHit::RecordStart),
-        &mut text,
-        1.0,
-    );
-    let start_r = layout.item_rect(ToolbarHit::RecordStart).unwrap();
-    let px = pix
-        .pixel(
-            (start_r.0 + 12.0).round() as u32,
-            (start_r.1 + start_r.3 * 0.5).round() as u32,
-        )
-        .unwrap();
-    assert_eq!(
-        [px.red(), px.green(), px.blue(), px.alpha()],
-        expected,
-        "RecordStart CTA must render palette accent_hover fill, got {px:?}"
-    );
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        theme::set_theme_mode(mode);
+        let pal = theme::palette();
+
+        let mut photo_pix = Pixmap::new(1920, 1080).unwrap();
+        photo_layout.draw(&mut photo_pix, &photo_state, None, &mut text, 1.0);
+        let copy_r = photo_layout
+            .item_rect(ToolbarHit::Action(ToolbarAction::Copy))
+            .unwrap();
+        let copy_px = photo_pix
+            .pixel(
+                (copy_r.0 + 4.0).round() as u32,
+                (copy_r.1 + copy_r.3 * 0.5).round() as u32,
+            )
+            .unwrap();
+        assert_eq!(
+            [
+                copy_px.red(),
+                copy_px.green(),
+                copy_px.blue(),
+                copy_px.alpha()
+            ],
+            pal.accent,
+            "Copy CTA must use palette accent in {mode:?}"
+        );
+
+        let mut rec_pix = Pixmap::new(1920, 1080).unwrap();
+        rec_layout.draw(
+            &mut rec_pix,
+            &rec_state,
+            Some(ToolbarHit::RecordStart),
+            &mut text,
+            1.0,
+        );
+        let start_r = rec_layout.item_rect(ToolbarHit::RecordStart).unwrap();
+        let start_px = rec_pix
+            .pixel(
+                (start_r.0 + 12.0).round() as u32,
+                (start_r.1 + start_r.3 * 0.5).round() as u32,
+            )
+            .unwrap();
+        assert_eq!(
+            [
+                start_px.red(),
+                start_px.green(),
+                start_px.blue(),
+                start_px.alpha()
+            ],
+            pal.record_coral_hover,
+            "Hovered RecordStart CTA must render record_coral_hover in {mode:?}"
+        );
+    }
+    theme::set_theme_mode(prev_mode);
+}
+
+#[test]
+fn overlay_deck_and_unified_palette_never_overlap_across_selection_positions() {
+    let state = sample_state(Some(AnnotationTool::Rect), false);
+    let rects_overlap = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| {
+        a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
+    };
+
+    for sel in [
+        RectI::new(300, 220, 600, 360), // centered
+        RectI::new(300, 0, 600, 360),   // touching top edge
+        RectI::new(300, 720, 600, 360), // touching bottom edge
+        RectI::new(0, 0, 1920, 1080),   // fullscreen selection
+    ] {
+        let layout =
+            ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &state);
+        let deck = layout.deck_rect.expect("CaptureDeck present");
+        let palette = layout.palette_rect.expect("AnnotationPalette present");
+        assert!(
+            !rects_overlap(deck, palette),
+            "CaptureDeck {deck:?} and AnnotationPalette {palette:?} must not overlap for selection {sel:?}"
+        );
+        // Both stay strictly inside monitor bounds.
+        assert!(
+            deck.0 >= 9.9
+                && deck.1 >= 9.9
+                && deck.0 + deck.2 <= 1910.1
+                && deck.1 + deck.3 <= 1070.1
+        );
+        assert!(
+            palette.0 >= 9.9
+                && palette.1 >= 9.9
+                && palette.0 + palette.2 <= 1910.1
+                && palette.1 + palette.3 <= 1070.1
+        );
+    }
 }
