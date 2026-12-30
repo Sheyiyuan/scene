@@ -143,6 +143,77 @@ pub(super) fn blend_src_over_premul(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: 
     dst[3] = (a + (u32::from(dst[3]) * inv_a + 127) / 255).min(255) as u8;
 }
 
+/// Fill `[dx0..dx1, dy0..dy1]` in premultiplied RGBA8 `data` with straight-alpha `color`,
+/// modulated by optional single-channel `mask_data`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fill_block_masked(
+    data: &mut [u8],
+    stride_px: usize,
+    mask_data: Option<&[u8]>,
+    dx0: i32,
+    dy0: i32,
+    dx1: i32,
+    dy1: i32,
+    color: [u8; 4],
+) {
+    if color[3] == 0 {
+        return;
+    }
+    if let Some(mdata) = mask_data {
+        for dy in dy0..dy1 {
+            let row_off = (dy as usize) * stride_px;
+            for dx in dx0..dx1 {
+                let px_idx = row_off + dx as usize;
+                let ma = mdata[px_idx];
+                if ma == 0 {
+                    continue;
+                }
+                let idx = px_idx * 4;
+                if ma == 255 && color[3] == 255 {
+                    data[idx..idx + 4].copy_from_slice(&color);
+                } else {
+                    let eff_a = if ma == 255 {
+                        color[3]
+                    } else {
+                        ((u16::from(color[3]) * u16::from(ma) + 127) / 255) as u8
+                    };
+                    if eff_a > 0 {
+                        blend_src_over_premul(
+                            &mut data[idx..idx + 4],
+                            color[0],
+                            color[1],
+                            color[2],
+                            eff_a,
+                        );
+                    }
+                }
+            }
+        }
+    } else if color[3] == 255 {
+        for dy in dy0..dy1 {
+            let row_off = (dy as usize) * stride_px;
+            for dx in dx0..dx1 {
+                let idx = (row_off + dx as usize) * 4;
+                data[idx..idx + 4].copy_from_slice(&color);
+            }
+        }
+    } else {
+        for dy in dy0..dy1 {
+            let row_off = (dy as usize) * stride_px;
+            for dx in dx0..dx1 {
+                let idx = (row_off + dx as usize) * 4;
+                blend_src_over_premul(
+                    &mut data[idx..idx + 4],
+                    color[0],
+                    color[1],
+                    color[2],
+                    color[3],
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn straight_rgba_to_premul_pixmap(base: &RgbaImage) -> Option<Pixmap> {
     let mut pixmap = Pixmap::new(base.width, base.height)?;
     let dst = pixmap.data_mut();

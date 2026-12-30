@@ -105,6 +105,8 @@ pub fn draw_clipped_annotations(
         zoom: 1.0,
         scale,
         flip_h: false,
+        dst_phys_rect: None,
+        clip_corner_radius: 0.0,
     };
 
     let local_caret = editor.render_on_pixmap_opt_base(annot_pix, None, &vp, show_selection, text);

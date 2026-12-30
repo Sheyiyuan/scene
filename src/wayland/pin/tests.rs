@@ -629,3 +629,105 @@ fn pin_render_helpers_and_software_render_modes() {
     let flipped_exp = quad_pin.export_image(&mut text);
     assert_eq!(flipped_exp.pixel_at(0, 0), Some([0, 0, 255, 255]));
 }
+
+#[test]
+fn pin_zoom_and_fractional_scale_align_annotations_without_drift_and_clip_rounded_corners() {
+    // Odd logical dimensions (103x77) stress integer rounding across zoom & fractional scales.
+    let base_w = 103u32;
+    let base_h = 77u32;
+    let img = RgbaImage::new(
+        base_w,
+        base_h,
+        [24, 28, 36, 255].repeat((base_w * base_h) as usize),
+    )
+    .unwrap();
+
+    // Filled bright green rect covering the exact entire base canvas (0..base_w, 0..base_h),
+    // plus an oversized red rect extending well outside canvas bounds to test rounded clipping.
+    let mut doc = AnnotationDoc::new();
+    doc.add(
+        AnnotationStyle::default()
+            .with_stroke_width(0.0)
+            .with_fill_color([20, 230, 80, 255]),
+        AnnotationKind::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: base_w as f32,
+            h: base_h as f32,
+        },
+    );
+    doc.add(
+        AnnotationStyle::default()
+            .with_stroke_width(0.0)
+            .with_fill_color([240, 30, 30, 255]),
+        AnnotationKind::Rect {
+            x: -20.0,
+            y: -20.0,
+            w: 40.0,
+            h: 40.0,
+        },
+    );
+
+    let keymap = Keymap::default();
+    let mut text = TextEngine::new();
+
+    for zoom in [0.5_f32, 1.25_f32, 2.0_f32] {
+        let mut pin = PinWindow::new_headless(
+            42,
+            "zoom-align".to_owned(),
+            img.clone(),
+            doc.clone(),
+            0.0,
+            0.0,
+            base_w,
+            base_h,
+            zoom,
+        );
+        // Pointer roundtrip aligns exactly with content_size() right/bottom edge.
+        let (cw, ch) = pin.transform.content_size();
+        let pad = pin.transform.shadow_pad as f64;
+        let br_surf = pin.canvas_to_surface((base_w as f32, base_h as f32));
+        assert!((br_surf.0 - (pad + cw as f64)).abs() < 1e-3);
+        assert!((br_surf.1 - (pad + ch as f64)).abs() < 1e-3);
+        let br_rt = pin.surface_to_canvas(br_surf);
+        assert!((br_rt.0 - base_w as f32).abs() < 1e-3);
+        assert!((br_rt.1 - base_h as f32).abs() < 1e-3);
+
+        // Render at fractional scale 1.3x and verify exact right/bottom alignment + zero bleed.
+        let scale = 1.3_f64;
+        let scale_f = scale as f32;
+        let (sw, sh) = pin.transform.surface_size();
+        let (pw, ph) = physical_size(sw, sh, scale);
+        let mut pixmap = Pixmap::new(pw, ph).unwrap();
+        pin.render_to_pixmap(&mut pixmap, scale_f, &keymap, &mut text);
+
+        let dst_x = (pin.transform.shadow_pad as f32 * scale_f).round() as u32;
+        let dst_y = (pin.transform.shadow_pad as f32 * scale_f).round() as u32;
+        let dst_w = ((cw as f32) * scale_f).round().max(1.0) as u32;
+        let dst_h = ((ch as f32) * scale_f).round().max(1.0) as u32;
+
+        // Interior near right/bottom edge must show the green annotation aligned with blitted card.
+        let inner_px = pixmap.pixel(dst_x + dst_w - 3, dst_y + dst_h / 2).unwrap();
+        assert!(
+            inner_px.green() > 180,
+            "zoom={zoom} expected green inside right edge, got {inner_px:?}"
+        );
+
+        // Strictly outside the top-left card boundary (inside shadow pad where oversized red rect
+        // lives) must contain ZERO red annotation bleed!
+        let outside_tl = pixmap
+            .pixel(dst_x.saturating_sub(4), dst_y.saturating_sub(4))
+            .unwrap();
+        assert!(
+            outside_tl.red() < 20,
+            "zoom={zoom} oversized red rect bled outside card: {outside_tl:?}"
+        );
+
+        // Extreme rounded corner pixel `(dst_x, dst_y)` is clipped outside the 6px rounded radius.
+        let corner_px = pixmap.pixel(dst_x, dst_y).unwrap();
+        assert!(
+            corner_px.red() < 40,
+            "zoom={zoom} red rect bled past rounded corner: {corner_px:?}"
+        );
+    }
+}

@@ -21,16 +21,39 @@ impl TextEditSession {
         vp: &PreviewViewport,
         text: &mut TextEngine,
     ) -> CaretRectLogical {
-        let zoom = if vp.zoom.is_finite() && vp.zoom > 0.01 {
-            vp.zoom
-        } else {
-            1.0
-        };
         let scale = if vp.scale.is_finite() && vp.scale > 0.01 {
             vp.scale
         } else {
             1.0
         };
+        let (origin_x_log, origin_y_log, zoom_x, zoom_y) = match vp.dst_phys_rect {
+            Some((ox, oy, pw, ph))
+                if ox.is_finite()
+                    && oy.is_finite()
+                    && pw.is_finite()
+                    && ph.is_finite()
+                    && pw > 0.0
+                    && ph > 0.0
+                    && vp.base_logical_w > 0.01
+                    && vp.base_logical_h > 0.01 =>
+            {
+                (
+                    ox / scale,
+                    oy / scale,
+                    (pw / scale) / vp.base_logical_w,
+                    (ph / scale) / vp.base_logical_h,
+                )
+            }
+            _ => {
+                let z = if vp.zoom.is_finite() && vp.zoom > 0.01 {
+                    vp.zoom
+                } else {
+                    1.0
+                };
+                (vp.dst_x, vp.dst_y, z, z)
+            }
+        };
+        let zoom = (zoom_x + zoom_y) * 0.5;
         let eff = zoom * scale;
         let font_size = self.style.font_size.max(8.0);
         let font_family = self.style.font_family.as_deref();
@@ -87,8 +110,8 @@ impl TextEditSession {
         } else {
             self.canvas_x
         };
-        let surf_x = vp.dst_x + anchor_cx * zoom;
-        let surf_y = vp.dst_y + self.canvas_y * zoom;
+        let surf_x = origin_x_log + anchor_cx * zoom_x;
+        let surf_y = origin_y_log + self.canvas_y * zoom_y;
 
         let box_x = surf_x - pad_x * zoom;
         let box_y = surf_y - pad_y * zoom;

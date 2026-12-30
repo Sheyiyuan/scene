@@ -285,11 +285,33 @@ impl CaptureOverlay {
                         zoom: 1.0,
                         scale: scale_f,
                         flip_h: false,
+                        dst_phys_rect: Some((
+                            rx * scale_f,
+                            ry * scale_f,
+                            rw * scale_f,
+                            rh * scale_f,
+                        )),
+                        clip_corner_radius: 0.0,
                     };
                     let _ = self
                         .editor
                         .render_on_pixmap_opt_base(pixmap, None, &vp, false, text);
                 } else if let Some(crop_img) = annotation_crop.as_ref() {
+                    let (dst_phys_rect, clip_corner_radius) = if standalone {
+                        (
+                            Some((
+                                (rx * scale_f).round(),
+                                (ry * scale_f).round(),
+                                (rw * scale_f).round().max(1.0),
+                                (rh * scale_f).round().max(1.0),
+                            )),
+                            8.0,
+                        )
+                    } else {
+                        let sx = phys_w as f32 / mon.logical_w.max(1) as f32;
+                        let sy = phys_h as f32 / mon.logical_h.max(1) as f32;
+                        (Some((rx * sx, ry * sy, rw * sx, rh * sy)), 0.0)
+                    };
                     let vp = PreviewViewport {
                         dst_x: rx,
                         dst_y: ry,
@@ -298,6 +320,8 @@ impl CaptureOverlay {
                         zoom: 1.0,
                         scale: scale_f,
                         flip_h: false,
+                        dst_phys_rect,
+                        clip_corner_radius,
                     };
                     let _ = self
                         .editor

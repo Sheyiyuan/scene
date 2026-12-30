@@ -335,11 +335,15 @@ impl PinWindow {
     /// Map a surface-local logical pointer position into base-image logical canvas coordinates.
     pub fn surface_to_canvas(&self, pos: (f64, f64)) -> (f32, f32) {
         let pad = self.transform.shadow_pad as f32;
-        let zoom = self.transform.zoom.max(0.05);
-        let mut lx = (pos.0 as f32 - pad) / zoom;
-        let ly = (pos.1 as f32 - pad) / zoom;
+        let (cw, ch) = self.transform.content_size();
+        let bw = self.transform.base_w.max(1) as f32;
+        let bh = self.transform.base_h.max(1) as f32;
+        let eff_zx = (cw as f32 / bw).max(0.01);
+        let eff_zy = (ch as f32 / bh).max(0.01);
+        let mut lx = (pos.0 as f32 - pad) / eff_zx;
+        let ly = (pos.1 as f32 - pad) / eff_zy;
         if self.transform.flipped_h {
-            lx = self.transform.base_w as f32 - lx;
+            lx = bw - lx;
         }
         (lx, ly)
     }
@@ -347,13 +351,20 @@ impl PinWindow {
     /// Map a base-image logical canvas coordinate back into surface-local logical coordinates.
     pub fn canvas_to_surface(&self, pos: (f32, f32)) -> (f64, f64) {
         let pad = self.transform.shadow_pad as f32;
-        let zoom = self.transform.zoom.max(0.05);
+        let (cw, ch) = self.transform.content_size();
+        let bw = self.transform.base_w.max(1) as f32;
+        let bh = self.transform.base_h.max(1) as f32;
+        let eff_zx = (cw as f32 / bw).max(0.01);
+        let eff_zy = (ch as f32 / bh).max(0.01);
         let lx = if self.transform.flipped_h {
-            self.transform.base_w as f32 - pos.0
+            bw - pos.0
         } else {
             pos.0
         };
-        (f64::from(lx * zoom + pad), f64::from(pos.1 * zoom + pad))
+        (
+            f64::from(lx * eff_zx + pad),
+            f64::from(pos.1 * eff_zy + pad),
+        )
     }
 
     /// Export full physical-resolution image with all non-destructive annotations rasterized cleanly.

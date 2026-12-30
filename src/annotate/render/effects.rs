@@ -1,6 +1,8 @@
 //! Pixel-sampling annotation effects: block-average Mosaic, Callout Loupe, and Live Mode wireframes.
 
-use tiny_skia::{FillRule, LineCap, Path, PathBuilder, Pixmap, Stroke, StrokeDash, Transform};
+use tiny_skia::{
+    FillRule, LineCap, Mask, Path, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
+};
 
 use crate::annotate::{
     COLOR_IVORY, DEFAULT_COLOR, LOUPE_SRC_MAX_HALF, LOUPE_SRC_MIN_HALF, LOUPE_VIEW_MAX_HALF,
@@ -11,8 +13,8 @@ use crate::text::TextEngine;
 
 use super::CanvasTransform;
 use super::pixel::{
-    aa_paint, average_base_block, blend_src_over_premul, ellipse_path, rounded_rect_path,
-    sample_bilinear_clamped,
+    aa_paint, average_base_block, blend_src_over_premul, ellipse_path, fill_block_masked,
+    rounded_rect_path, sample_bilinear_clamped,
 };
 
 pub(super) fn draw_mosaic(
@@ -21,6 +23,7 @@ pub(super) fn draw_mosaic(
     xf: CanvasTransform,
     rect: (f32, f32, f32, f32),
     block_size: u32,
+    clip_mask: Option<&Mask>,
 ) {
     let (nx, ny, nw, nh) = normalize_rect(rect.0, rect.1, rect.2, rect.3);
     if !nx.is_finite() || !ny.is_finite() || !nw.is_finite() || !nh.is_finite() {
@@ -47,7 +50,13 @@ pub(super) fn draw_mosaic(
         let r = (3.0 * s).min(pw * 0.25).min(ph * 0.25);
         if let Some(path) = rounded_rect_path(px, py, pw, ph, r) {
             let tint = aa_paint([16, 18, 22, 46]);
-            pixmap.fill_path(&path, &tint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(
+                &path,
+                &tint,
+                FillRule::Winding,
+                Transform::identity(),
+                clip_mask,
+            );
 
             // Subtle internal grid lines spaced by `block_size` logical px.
             let step = (block_size.max(4) as f32 * s).max(6.0);
@@ -75,7 +84,7 @@ pub(super) fn draw_mosaic(
                     &grid_paint,
                     &grid_st,
                     Transform::identity(),
-                    None,
+                    clip_mask,
                 );
             }
 
@@ -87,7 +96,7 @@ pub(super) fn draw_mosaic(
                 dash: dash.clone(),
                 ..Stroke::default()
             };
-            pixmap.stroke_path(&path, &halo, &halo_st, Transform::identity(), None);
+            pixmap.stroke_path(&path, &halo, &halo_st, Transform::identity(), clip_mask);
 
             let outline = aa_paint([COLOR_IVORY[0], COLOR_IVORY[1], COLOR_IVORY[2], 195]);
             let out_st = Stroke {
@@ -96,7 +105,7 @@ pub(super) fn draw_mosaic(
                 dash,
                 ..Stroke::default()
             };
-            pixmap.stroke_path(&path, &outline, &out_st, Transform::identity(), None);
+            pixmap.stroke_path(&path, &outline, &out_st, Transform::identity(), clip_mask);
         }
         return;
     };
@@ -126,6 +135,9 @@ pub(super) fn draw_mosaic(
     let row_start = (ry0 / block_log).floor() as i32;
     let row_end = (ry1 / block_log).ceil() as i32;
 
+    let mask_data = clip_mask.and_then(|m| {
+        (m.width() == pixmap.width() && m.height() == pixmap.height()).then(|| m.data())
+    });
     let data = pixmap.data_mut();
     let stride_px = pix_w as usize;
 
@@ -157,6 +169,9 @@ pub(super) fn draw_mosaic(
                 ((cx1 * base_sx).ceil() as i32).clamp(sx0 as i32 + 1, base.width as i32) as u32;
 
             let avg = average_base_block(base, sx0, sy0, sx1, sy1);
+            if avg[3] == 0 {
+                continue;
+            }
 
             let (px_a, _) = xf.to_phys(cx0, 0.0);
             let (px_b, _) = xf.to_phys(cx1, 0.0);
@@ -166,29 +181,7 @@ pub(super) fn draw_mosaic(
                 continue;
             }
 
-            if avg[3] == 255 {
-                for dy in dy0..dy1 {
-                    let row_off = (dy as usize) * stride_px;
-                    for dx in dx0..dx1 {
-                        let idx = (row_off + dx as usize) * 4;
-                        data[idx..idx + 4].copy_from_slice(&avg);
-                    }
-                }
-            } else if avg[3] > 0 {
-                for dy in dy0..dy1 {
-                    let row_off = (dy as usize) * stride_px;
-                    for dx in dx0..dx1 {
-                        let idx = (row_off + dx as usize) * 4;
-                        blend_src_over_premul(
-                            &mut data[idx..idx + 4],
-                            avg[0],
-                            avg[1],
-                            avg[2],
-                            avg[3],
-                        );
-                    }
-                }
-            }
+            fill_block_masked(data, stride_px, mask_data, dx0, dy0, dx1, dy1, avg);
         }
     }
 }
@@ -263,6 +256,7 @@ pub(super) fn draw_loupe(
     base: Option<&RgbaImage>,
     xf: CanvasTransform,
     spec: LoupeSpec,
+    clip_mask: Option<&Mask>,
     text: &mut TextEngine,
 ) {
     if let Some(img) = base
@@ -334,7 +328,7 @@ pub(super) fn draw_loupe(
                 &outer_halo,
                 &halo_st,
                 Transform::identity(),
-                None,
+                clip_mask,
             );
 
             let preview_paint = aa_paint([COLOR_IVORY[0], COLOR_IVORY[1], COLOR_IVORY[2], 190]);
@@ -349,7 +343,7 @@ pub(super) fn draw_loupe(
                 &preview_paint,
                 &preview_st,
                 Transform::identity(),
-                None,
+                clip_mask,
             );
         }
 
@@ -363,7 +357,7 @@ pub(super) fn draw_loupe(
                 line_cap: LineCap::Round,
                 ..Stroke::default()
             };
-            pixmap.stroke_path(&src_path, &halo, &halo_st, Transform::identity(), None);
+            pixmap.stroke_path(&src_path, &halo, &halo_st, Transform::identity(), clip_mask);
 
             let src_paint = aa_paint([accent[0], accent[1], accent[2], accent[3].max(230)]);
             let src_st = Stroke {
@@ -371,11 +365,17 @@ pub(super) fn draw_loupe(
                 line_cap: LineCap::Round,
                 ..Stroke::default()
             };
-            pixmap.stroke_path(&src_path, &src_paint, &src_st, Transform::identity(), None);
+            pixmap.stroke_path(
+                &src_path,
+                &src_paint,
+                &src_st,
+                Transform::identity(),
+                clip_mask,
+            );
         }
 
         if show_badge && vx_log >= 22.0 && vy_log >= 16.0 {
-            draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, accent, text);
+            draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, accent, clip_mask, text);
         }
         return;
     }
@@ -394,7 +394,7 @@ pub(super) fn draw_loupe(
                 &subtle_fill,
                 FillRule::Winding,
                 Transform::identity(),
-                None,
+                clip_mask,
             );
 
             let ring_a = ((u16::from(accent[3]) * 235 + 127) / 255) as u8;
@@ -411,7 +411,7 @@ pub(super) fn draw_loupe(
                 &ring_paint,
                 &ring_stroke,
                 Transform::identity(),
-                None,
+                clip_mask,
             );
         }
 
@@ -443,7 +443,7 @@ pub(super) fn draw_loupe(
                         &backing,
                         &backing_stroke,
                         Transform::identity(),
-                        None,
+                        clip_mask,
                     );
 
                     let leader_a = ((u16::from(accent[3]) * 235 + 127) / 255) as u8;
@@ -453,7 +453,13 @@ pub(super) fn draw_loupe(
                         line_cap: LineCap::Round,
                         ..Stroke::default()
                     };
-                    pixmap.stroke_path(&line, &leader, &leader_stroke, Transform::identity(), None);
+                    pixmap.stroke_path(
+                        &line,
+                        &leader,
+                        &leader_stroke,
+                        Transform::identity(),
+                        clip_mask,
+                    );
                 }
             }
         }
@@ -470,7 +476,7 @@ pub(super) fn draw_loupe(
                 &tint,
                 FillRule::Winding,
                 Transform::identity(),
-                None,
+                clip_mask,
             );
 
             let dash = StrokeDash::new(vec![(6.0 * s).max(2.5), (4.0 * s).max(2.0)], 0.0);
@@ -481,7 +487,13 @@ pub(super) fn draw_loupe(
                 dash: dash.clone(),
                 ..Stroke::default()
             };
-            pixmap.stroke_path(&view_path, &halo, &halo_st, Transform::identity(), None);
+            pixmap.stroke_path(
+                &view_path,
+                &halo,
+                &halo_st,
+                Transform::identity(),
+                clip_mask,
+            );
 
             let rim = aa_paint([accent[0], accent[1], accent[2], accent[3].max(225)]);
             let rim_st = Stroke {
@@ -490,10 +502,10 @@ pub(super) fn draw_loupe(
                 dash,
                 ..Stroke::default()
             };
-            pixmap.stroke_path(&view_path, &rim, &rim_st, Transform::identity(), None);
+            pixmap.stroke_path(&view_path, &rim, &rim_st, Transform::identity(), clip_mask);
         }
         if show_badge && vx_log >= 22.0 && vy_log >= 16.0 {
-            draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, accent, text);
+            draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, accent, clip_mask, text);
         }
         return;
     };
@@ -517,7 +529,7 @@ pub(super) fn draw_loupe(
                 &paint,
                 FillRule::Winding,
                 Transform::identity(),
-                None,
+                clip_mask,
             );
         }
     }
@@ -525,10 +537,16 @@ pub(super) fn draw_loupe(
     // 3. Bilinear magnified pixel sampling with analytical Circle / RoundedRect SDF anti-aliasing.
     let pix_w = pixmap.width() as i32;
     let pix_h = pixmap.height() as i32;
-    let x_min = ((vpx - vx_phys - 1.0).floor() as i32).clamp(0, pix_w);
-    let x_max = ((vpx + vx_phys + 1.0).ceil() as i32).clamp(0, pix_w);
-    let y_min = ((vpy - vy_phys - 1.0).floor() as i32).clamp(0, pix_h);
-    let y_max = ((vpy + vy_phys + 1.0).ceil() as i32).clamp(0, pix_h);
+    let canvas_x0 = (xf.origin_x.floor() as i32).clamp(0, pix_w);
+    let canvas_y0 = (xf.origin_y.floor() as i32).clamp(0, pix_h);
+    let canvas_x1 =
+        ((xf.origin_x + xf.base_logical_w * xf.scale_x).ceil() as i32).clamp(canvas_x0, pix_w);
+    let canvas_y1 =
+        ((xf.origin_y + xf.base_logical_h * xf.scale_y).ceil() as i32).clamp(canvas_y0, pix_h);
+    let x_min = ((vpx - vx_phys - 1.0).floor() as i32).clamp(canvas_x0, canvas_x1);
+    let x_max = ((vpx + vx_phys + 1.0).ceil() as i32).clamp(canvas_x0, canvas_x1);
+    let y_min = ((vpy - vy_phys - 1.0).floor() as i32).clamp(canvas_y0, canvas_y1);
+    let y_max = ((vpy + vy_phys + 1.0).ceil() as i32).clamp(canvas_y0, canvas_y1);
 
     let base_sx = base.width as f32 / xf.base_logical_w;
     let base_sy = base.height as f32 / xf.base_logical_h;
@@ -539,6 +557,9 @@ pub(super) fn draw_loupe(
     let rr_bx = (vx_phys - rr_rad).max(0.0);
     let rr_by = (vy_phys - rr_rad).max(0.0);
 
+    let mask_data = clip_mask.and_then(|m| {
+        (m.width() == pixmap.width() && m.height() == pixmap.height()).then(|| m.data())
+    });
     let data = pixmap.data_mut();
     let stride = pix_w as usize;
 
@@ -550,6 +571,17 @@ pub(super) fn draw_loupe(
         let qy = dy.abs() - rr_by;
 
         for px in x_min..x_max {
+            let px_idx = row_off + px as usize;
+            let mask_a = match mask_data {
+                Some(m) => {
+                    let ma = m[px_idx];
+                    if ma == 0 {
+                        continue;
+                    }
+                    ma
+                }
+                None => 255,
+            };
             let dx = (px as f32 + 0.5) - vpx;
             let sdf = match shape {
                 LoupeShape::Ellipse => {
@@ -576,11 +608,16 @@ pub(super) fn draw_loupe(
             let sample_lx = src_cx + dx * inv_scale_x_zoom;
             let bx = sample_lx * base_sx - 0.5;
             let rgba = sample_bilinear_clamped(base, bx, by);
-            let eff_a = ((f32::from(rgba[3]) * cov).round() as u32).min(255) as u8;
+            let cov_a = (f32::from(rgba[3]) * cov).round() as u32;
+            let eff_a = if mask_a == 255 {
+                cov_a.min(255) as u8
+            } else {
+                ((cov_a * u32::from(mask_a) + 127) / 255).min(255) as u8
+            };
             if eff_a == 0 {
                 continue;
             }
-            let idx = (row_off + px as usize) * 4;
+            let idx = px_idx * 4;
             blend_src_over_premul(&mut data[idx..idx + 4], rgba[0], rgba[1], rgba[2], eff_a);
         }
     }
@@ -592,7 +629,7 @@ pub(super) fn draw_loupe(
             width: (1.2 * s).max(0.9),
             ..Stroke::default()
         };
-        pixmap.stroke_path(&inner, &ivory, &st, Transform::identity(), None);
+        pixmap.stroke_path(&inner, &ivory, &st, Transform::identity(), clip_mask);
     }
     if let Some(outer) = loupe_shape_path(
         shape,
@@ -607,15 +644,16 @@ pub(super) fn draw_loupe(
             width: (2.2 * s).max(1.4),
             ..Stroke::default()
         };
-        pixmap.stroke_path(&outer, &rim, &st, Transform::identity(), None);
+        pixmap.stroke_path(&outer, &rim, &st, Transform::identity(), clip_mask);
     }
 
     // 5. Compact charcoal magnification pill centered at the bottom rim of the loupe.
     if show_badge && vx_log >= 22.0 && vy_log >= 16.0 {
-        draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, accent, text);
+        draw_loupe_zoom_pill(pixmap, vpx, vpy + vy_phys, z, s, accent, clip_mask, text);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_loupe_zoom_pill(
     pixmap: &mut Pixmap,
     cx_phys: f32,
@@ -623,6 +661,7 @@ fn draw_loupe_zoom_pill(
     z: f32,
     s: f32,
     accent: [u8; 4],
+    clip_mask: Option<&Mask>,
     text: &mut TextEngine,
 ) {
     let pill_text = if (z - z.round()).abs() < 0.05 {
@@ -661,7 +700,7 @@ fn draw_loupe_zoom_pill(
             &bg,
             FillRule::Winding,
             Transform::identity(),
-            None,
+            clip_mask,
         );
 
         let border = aa_paint([label_rgba.0, label_rgba.1, label_rgba.2, 210]);
@@ -669,10 +708,10 @@ fn draw_loupe_zoom_pill(
             width: (1.0 * s).max(0.8),
             ..Stroke::default()
         };
-        pixmap.stroke_path(&pill_path, &border, &st, Transform::identity(), None);
+        pixmap.stroke_path(&pill_path, &border, &st, Transform::identity(), clip_mask);
     }
 
-    text.draw_label_centered(
+    text.draw_label_centered_masked(
         pixmap,
         &pill_text,
         pill_x_phys / s,
@@ -683,5 +722,6 @@ fn draw_loupe_zoom_pill(
         true,
         label_rgba,
         s,
+        clip_mask,
     );
 }

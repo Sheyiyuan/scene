@@ -276,6 +276,8 @@ pub(super) fn render_pin_to_pixmap(
                 zoom: transform.zoom,
                 scale: scale_f,
                 flip_h: transform.flipped_h,
+                dst_phys_rect: Some((dst_x as f32, dst_y as f32, dst_w as f32, dst_h as f32)),
+                clip_corner_radius: corner_r,
             };
             let _ = editor.render_on_pixmap(pixmap, image, &vp, annotating, text);
         }

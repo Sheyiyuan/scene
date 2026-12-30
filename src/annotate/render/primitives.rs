@@ -1,6 +1,6 @@
 //! Basic vector primitive rasterizers (rect, ellipse, line, arrow, freehand, highlighter, badge, text).
 
-use tiny_skia::{FillRule, LineCap, LineJoin, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, LineCap, LineJoin, Mask, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::annotate::{AnnotationStyle, COLOR_IVORY, highlighter_stroke_width, step_badge_radius};
 use crate::text::TextEngine;
@@ -8,6 +8,7 @@ use crate::text::TextEngine;
 use super::CanvasTransform;
 use super::pixel::{aa_paint, ellipse_path, rounded_rect_path};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_rect(
     pixmap: &mut Pixmap,
     xf: &CanvasTransform,
@@ -16,6 +17,7 @@ pub(super) fn draw_rect(
     w: f32,
     h: f32,
     style: &AnnotationStyle,
+    clip_mask: Option<&Mask>,
 ) {
     let (px, py, pw, ph) = xf.rect_to_phys(x, y, w, h);
     if !px.is_finite() || !py.is_finite() || pw <= 0.5 || ph <= 0.5 {
@@ -43,7 +45,7 @@ pub(super) fn draw_rect(
             &fill_paint,
             FillRule::Winding,
             Transform::identity(),
-            None,
+            clip_mask,
         );
     }
     if has_stroke {
@@ -55,10 +57,11 @@ pub(super) fn draw_rect(
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_ellipse(
     pixmap: &mut Pixmap,
     xf: &CanvasTransform,
@@ -67,6 +70,7 @@ pub(super) fn draw_ellipse(
     w: f32,
     h: f32,
     style: &AnnotationStyle,
+    clip_mask: Option<&Mask>,
 ) {
     let (px, py, pw, ph) = xf.rect_to_phys(x, y, w, h);
     if !px.is_finite() || !py.is_finite() || pw <= 0.5 || ph <= 0.5 {
@@ -88,7 +92,7 @@ pub(super) fn draw_ellipse(
             &fill_paint,
             FillRule::Winding,
             Transform::identity(),
-            None,
+            clip_mask,
         );
     }
     if has_stroke {
@@ -98,10 +102,11 @@ pub(super) fn draw_ellipse(
             width: sw,
             ..Stroke::default()
         };
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_line(
     pixmap: &mut Pixmap,
     xf: &CanvasTransform,
@@ -110,6 +115,7 @@ pub(super) fn draw_line(
     x1: f32,
     y1: f32,
     style: &AnnotationStyle,
+    clip_mask: Option<&Mask>,
 ) {
     if style.color[3] == 0 {
         return;
@@ -125,7 +131,13 @@ pub(super) fn draw_line(
     let len = (p1x - p0x).hypot(p1y - p0y);
     if len < 0.5 {
         if let Some(dot) = PathBuilder::from_circle(p0x, p0y, sw * 0.5) {
-            pixmap.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(
+                &dot,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                clip_mask,
+            );
         }
         return;
     }
@@ -140,10 +152,11 @@ pub(super) fn draw_line(
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_arrow(
     pixmap: &mut Pixmap,
     xf: &CanvasTransform,
@@ -152,6 +165,7 @@ pub(super) fn draw_arrow(
     x1: f32,
     y1: f32,
     style: &AnnotationStyle,
+    clip_mask: Option<&Mask>,
 ) {
     let (p0x, p0y) = xf.to_phys(x0, y0);
     let (p1x, p1y) = xf.to_phys(x1, y1);
@@ -167,7 +181,13 @@ pub(super) fn draw_arrow(
 
     if len < 1.5 {
         if let Some(dot) = PathBuilder::from_circle(p0x, p0y, sw * 0.5) {
-            pixmap.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(
+                &dot,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                clip_mask,
+            );
         }
         return;
     }
@@ -198,7 +218,7 @@ pub(super) fn draw_arrow(
                 line_join: LineJoin::Round,
                 ..Stroke::default()
             };
-            pixmap.stroke_path(&shaft, &paint, &stroke, Transform::identity(), None);
+            pixmap.stroke_path(&shaft, &paint, &stroke, Transform::identity(), clip_mask);
         }
     }
 
@@ -216,7 +236,7 @@ pub(super) fn draw_arrow(
             &paint,
             FillRule::Winding,
             Transform::identity(),
-            None,
+            clip_mask,
         );
     }
 }
@@ -227,6 +247,7 @@ pub(super) fn draw_freehand(
     points: &[(f32, f32)],
     style: &AnnotationStyle,
     highlighter: bool,
+    clip_mask: Option<&Mask>,
 ) {
     if points.is_empty() {
         return;
@@ -247,7 +268,13 @@ pub(super) fn draw_freehand(
             && y.is_finite()
             && let Some(dot) = PathBuilder::from_circle(x, y, sw * 0.5)
         {
-            pixmap.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(
+                &dot,
+                &paint,
+                FillRule::Winding,
+                Transform::identity(),
+                clip_mask,
+            );
         }
         return;
     }
@@ -288,10 +315,11 @@ pub(super) fn draw_freehand(
             line_join: LineJoin::Round,
             ..Stroke::default()
         };
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), clip_mask);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_step_badge(
     pixmap: &mut Pixmap,
     xf: &CanvasTransform,
@@ -299,6 +327,7 @@ pub(super) fn draw_step_badge(
     cy: f32,
     number: u32,
     style: &AnnotationStyle,
+    clip_mask: Option<&Mask>,
     text: &mut TextEngine,
 ) {
     let (pcx, pcy) = xf.to_phys(cx, cy);
@@ -318,7 +347,7 @@ pub(super) fn draw_step_badge(
                 &paint,
                 FillRule::Winding,
                 Transform::identity(),
-                None,
+                clip_mask,
             );
         }
     }
@@ -326,7 +355,13 @@ pub(super) fn draw_step_badge(
     // 2. Filled badge disc.
     if let Some(disc) = PathBuilder::from_circle(pcx, pcy, r_phys) {
         let fill = aa_paint(style.color);
-        pixmap.fill_path(&disc, &fill, FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(
+            &disc,
+            &fill,
+            FillRule::Winding,
+            Transform::identity(),
+            clip_mask,
+        );
 
         // 3. Crisp 1.8px ivory outer ring.
         let ring_paint = aa_paint(COLOR_IVORY);
@@ -334,7 +369,13 @@ pub(super) fn draw_step_badge(
             width: (1.8 * s).max(1.0),
             ..Stroke::default()
         };
-        pixmap.stroke_path(&disc, &ring_paint, &stroke, Transform::identity(), None);
+        pixmap.stroke_path(
+            &disc,
+            &ring_paint,
+            &stroke,
+            Transform::identity(),
+            clip_mask,
+        );
     }
 
     // 4. Auto-contrasting bold centered number.
@@ -346,7 +387,7 @@ pub(super) fn draw_step_badge(
         2 => r_log * 0.98,
         _ => r_log * 0.80,
     };
-    text.draw_label_centered(
+    text.draw_label_centered_masked(
         pixmap,
         &label,
         (pcx - r_phys) / s,
@@ -357,6 +398,7 @@ pub(super) fn draw_step_badge(
         true,
         fg,
         s,
+        clip_mask,
     );
 }
 
@@ -369,6 +411,7 @@ pub(super) fn draw_text(
     content: &str,
     font_family: Option<&str>,
     style: &AnnotationStyle,
+    clip_mask: Option<&Mask>,
     text: &mut TextEngine,
 ) {
     if content.is_empty() || !x.is_finite() || !y.is_finite() {
@@ -388,7 +431,7 @@ pub(super) fn draw_text(
         }
         let ly = base_y + line_idx as f32 * line_height;
         // Subtle dark drop shadow ensures crisp legibility over both light and dark screenshots.
-        text.draw_annotation_text(
+        text.draw_annotation_text_masked(
             pixmap,
             line,
             base_x + 1.0,
@@ -398,8 +441,9 @@ pub(super) fn draw_text(
             font_family,
             (10, 12, 16, shadow_alpha),
             s,
+            clip_mask,
         );
-        text.draw_annotation_text(
+        text.draw_annotation_text_masked(
             pixmap,
             line,
             base_x,
@@ -414,6 +458,7 @@ pub(super) fn draw_text(
                 style.color[3],
             ),
             s,
+            clip_mask,
         );
     }
 }

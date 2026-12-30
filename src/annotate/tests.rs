@@ -633,3 +633,85 @@ fn font_family_and_recent_fonts_backward_compat_and_undo() {
         1
     );
 }
+
+#[test]
+fn translate_all_no_undo_shifts_items_loupe_and_undo_redo_snapshots() {
+    let mut doc = AnnotationDoc::new();
+    let style = AnnotationStyle::default();
+
+    doc.add(
+        style.clone(),
+        AnnotationKind::Rect {
+            x: 20.0,
+            y: 30.0,
+            w: 50.0,
+            h: 40.0,
+        },
+    );
+    doc.add(
+        style.clone(),
+        AnnotationKind::Loupe {
+            shape: LoupeShape::Ellipse,
+            src_cx: 40.0,
+            src_cy: 50.0,
+            src_rx: 15.0,
+            src_ry: 15.0,
+            view_cx: 120.0,
+            view_cy: 110.0,
+            zoom: 2.5,
+        },
+    );
+    doc.add(
+        style,
+        AnnotationKind::Text {
+            x: 10.0,
+            y: 15.0,
+            content: "anchor".to_owned(),
+            font_family: None,
+        },
+    );
+    // Undo once so both undo_stack and redo_stack are populated.
+    assert!(doc.undo());
+    assert_eq!(doc.len(), 2);
+    assert!(doc.can_undo());
+    assert!(doc.can_redo());
+
+    // Shift origin by (+25, -10) without pushing any undo step.
+    doc.translate_all_no_undo(25.0, -10.0);
+
+    // Current Rect & Loupe (BOTH src and view!) shifted cleanly.
+    assert!(matches!(
+        doc.get(0).unwrap().kind,
+        AnnotationKind::Rect { x, y, .. } if (x - 45.0).abs() < 1e-4 && (y - 20.0).abs() < 1e-4
+    ));
+    assert!(matches!(
+        doc.get(1).unwrap().kind,
+        AnnotationKind::Loupe {
+            src_cx,
+            src_cy,
+            view_cx,
+            view_cy,
+            ..
+        } if (src_cx - 65.0).abs() < 1e-4
+            && (src_cy - 40.0).abs() < 1e-4
+            && (view_cx - 145.0).abs() < 1e-4
+            && (view_cy - 100.0).abs() < 1e-4
+    ));
+
+    // Redo restores the Text item already shifted by (+25, -10)!
+    assert!(doc.redo());
+    assert_eq!(doc.len(), 3);
+    assert!(matches!(
+        &doc.get(2).unwrap().kind,
+        AnnotationKind::Text { x, y, .. } if (*x - 35.0).abs() < 1e-4 && (*y - 5.0).abs() < 1e-4
+    ));
+
+    // Undoing twice returns to snapshot with only Rect, also shifted by (+25, -10)!
+    assert!(doc.undo());
+    assert!(doc.undo());
+    assert_eq!(doc.len(), 1);
+    assert!(matches!(
+        doc.get(0).unwrap().kind,
+        AnnotationKind::Rect { x, y, .. } if (x - 45.0).abs() < 1e-4 && (y - 20.0).abs() < 1e-4
+    ));
+}

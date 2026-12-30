@@ -181,14 +181,16 @@ impl CaptureOverlay {
                 if adj_mon == monitor_idx {
                     let mon = &self.monitors[monitor_idx];
                     let bounds = RectI::new(0, 0, mon.logical_w, mon.logical_h);
-                    *current_rect = apply_selection_handle(
+                    let prev_rect = *current_rect;
+                    let next_rect = apply_selection_handle(
                         start_rect,
                         handle,
                         ix - start_x,
                         iy - start_y,
                         bounds,
                     );
-                    self.cached_crop = None;
+                    *current_rect = next_rect;
+                    self.apply_selection_rect_change(prev_rect, next_rect);
                     self.mark_dirty(monitor_idx);
                 }
             }

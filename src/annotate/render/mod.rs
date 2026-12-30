@@ -3,6 +3,7 @@
 //! Both interactive preview (`render_doc_on_pixmap`) and full-resolution export
 //! (`render_onto_rgba`) share the exact same primitive pipeline for WYSIWYG fidelity.
 
+mod composite;
 mod effects;
 mod pixel;
 mod primitives;
@@ -10,7 +11,9 @@ mod primitives;
 #[cfg(test)]
 mod tests;
 
-use tiny_skia::{FillRule, LineCap, PathBuilder, Pixmap, Rect, Stroke, StrokeDash, Transform};
+use tiny_skia::{
+    FillRule, LineCap, Mask, PathBuilder, Pixmap, Rect, Stroke, StrokeDash, Transform,
+};
 
 use crate::annotate::{
     Annotation, AnnotationDoc, AnnotationKind, LOUPE_SRC_MAX_HALF, LOUPE_SRC_MIN_HALF,
@@ -19,6 +22,11 @@ use crate::annotate::{
 use crate::image_io::RgbaImage;
 use crate::text::TextEngine;
 use crate::theme;
+
+use composite::{
+    ShadowCompositor, any_item_samples_pixels, build_canvas_clip_mask, can_snapshot_from_preview,
+    extract_canvas_subrect_straight_rgba, item_samples_pixels,
+};
 
 use effects::{LoupeSpec, draw_loupe, draw_mosaic, loupe_corner_radius_log, loupe_shape_path};
 use pixel::{aa_paint, premul_pixmap_to_straight_rgba, straight_rgba_to_premul_pixmap};
@@ -44,6 +52,12 @@ pub struct PreviewViewport {
     pub scale: f32,
     /// Whether the base image is horizontally mirrored (pin window flip).
     pub flip_h: bool,
+    /// Exact physical pixel rectangle `(x, y, w, h)` where the base image was blitted into the
+    /// target pixmap, eliminating integer-rounding drift across zoom levels and fractional scales.
+    pub dst_phys_rect: Option<(f32, f32, f32, f32)>,
+    /// Logical corner radius for clipping annotations inside a rounded card (`0.0` for sharp
+    /// rectangular Overlay selections, `6.0` for Pin windows, `8.0` for standalone cards).
+    pub clip_corner_radius: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -59,35 +73,56 @@ pub(super) struct CanvasTransform {
 }
 
 impl CanvasTransform {
-    fn from_viewport(vp: &PreviewViewport) -> Option<Self> {
+    pub(super) fn from_viewport(vp: &PreviewViewport) -> Option<Self> {
         let lw = sanitize_positive(vp.base_logical_w)?;
         let lh = sanitize_positive(vp.base_logical_h)?;
         let zoom = sanitize_positive(vp.zoom).unwrap_or(1.0);
         let scale = sanitize_positive(vp.scale).unwrap_or(1.0);
-        let eff = zoom * scale;
-        let ox = if vp.dst_x.is_finite() {
-            vp.dst_x * scale
-        } else {
-            0.0
-        };
-        let oy = if vp.dst_y.is_finite() {
-            vp.dst_y * scale
-        } else {
-            0.0
+        let (origin_x, origin_y, scale_x, scale_y, stroke_scale) = match vp.dst_phys_rect {
+            Some((ox, oy, pw, ph))
+                if ox.is_finite()
+                    && oy.is_finite()
+                    && pw.is_finite()
+                    && ph.is_finite()
+                    && pw > 0.0
+                    && ph > 0.0 =>
+            {
+                let sx = pw / lw;
+                let sy = ph / lh;
+                (ox, oy, sx, sy, (sx + sy) * 0.5)
+            }
+            _ => {
+                let eff = zoom * scale;
+                let ox = if vp.dst_x.is_finite() {
+                    vp.dst_x * scale
+                } else {
+                    0.0
+                };
+                let oy = if vp.dst_y.is_finite() {
+                    vp.dst_y * scale
+                } else {
+                    0.0
+                };
+                (ox, oy, eff, eff, eff)
+            }
         };
         Some(Self {
-            origin_x: ox,
-            origin_y: oy,
-            scale_x: eff,
-            scale_y: eff,
-            stroke_scale: eff,
+            origin_x,
+            origin_y,
+            scale_x,
+            scale_y,
+            stroke_scale,
             base_logical_w: lw,
             base_logical_h: lh,
             flip_h: vp.flip_h,
         })
     }
 
-    fn from_export(base: &RgbaImage, base_logical_w: f32, base_logical_h: f32) -> Option<Self> {
+    pub(super) fn from_export(
+        base: &RgbaImage,
+        base_logical_w: f32,
+        base_logical_h: f32,
+    ) -> Option<Self> {
         if base.width == 0 || base.height == 0 {
             return None;
         }
@@ -161,16 +196,115 @@ pub fn render_doc_on_pixmap_opt_base(
     selected: Option<usize>,
     text: &mut TextEngine,
 ) {
+    if doc.is_empty() && draft.is_none() {
+        return;
+    }
     let Some(xf) = CanvasTransform::from_viewport(viewport) else {
         return;
     };
 
-    for item in doc.items() {
-        render_annotation(pixmap, base, &xf, item, false, text);
+    let vp_scale = sanitize_positive(viewport.scale).unwrap_or(1.0);
+    let clip_mask = build_canvas_clip_mask(
+        pixmap.width(),
+        pixmap.height(),
+        &xf,
+        viewport.clip_corner_radius,
+        vp_scale,
+    );
+    let mask_ref = clip_mask.as_ref();
+
+    let Some(base_img) = base else {
+        for item in doc.items() {
+            render_annotation(pixmap, None, &xf, item, false, mask_ref, text);
+        }
+        if let Some(draft_item) = draft {
+            render_annotation(pixmap, None, &xf, draft_item, true, mask_ref, text);
+        }
+        if let Some(sel_idx) = selected
+            && let Some(item) = doc.get(sel_idx)
+        {
+            render_selection_overlay(pixmap, &xf, item, text);
+        }
+        return;
+    };
+
+    if !any_item_samples_pixels(doc, draft) {
+        for item in doc.items() {
+            render_annotation(pixmap, Some(base_img), &xf, item, false, mask_ref, text);
+        }
+        if let Some(draft_item) = draft {
+            render_annotation(
+                pixmap,
+                Some(base_img),
+                &xf,
+                draft_item,
+                true,
+                mask_ref,
+                text,
+            );
+        }
+    } else if can_snapshot_from_preview(pixmap, base_img, &xf) {
+        for item in doc.items() {
+            if item_samples_pixels(item, false) {
+                let snap = extract_canvas_subrect_straight_rgba(pixmap, &xf);
+                let src = snap.as_ref().unwrap_or(base_img);
+                render_annotation(pixmap, Some(src), &xf, item, false, mask_ref, text);
+            } else {
+                render_annotation(pixmap, Some(base_img), &xf, item, false, mask_ref, text);
+            }
+        }
+        if let Some(draft_item) = draft {
+            if item_samples_pixels(draft_item, true) {
+                let snap = extract_canvas_subrect_straight_rgba(pixmap, &xf);
+                let src = snap.as_ref().unwrap_or(base_img);
+                render_annotation(pixmap, Some(src), &xf, draft_item, true, mask_ref, text);
+            } else {
+                render_annotation(
+                    pixmap,
+                    Some(base_img),
+                    &xf,
+                    draft_item,
+                    true,
+                    mask_ref,
+                    text,
+                );
+            }
+        }
+    } else {
+        let mut shadow = ShadowCompositor::new(base_img, xf.base_logical_w, xf.base_logical_h);
+        let items = doc.items();
+        for (idx, item) in items.iter().enumerate() {
+            if item_samples_pixels(item, false) {
+                let snap = shadow
+                    .as_mut()
+                    .map(|sh| sh.snapshot_before(base_img, items, idx, text));
+                let src = snap.as_ref().unwrap_or(base_img);
+                render_annotation(pixmap, Some(src), &xf, item, false, mask_ref, text);
+            } else {
+                render_annotation(pixmap, Some(base_img), &xf, item, false, mask_ref, text);
+            }
+        }
+        if let Some(draft_item) = draft {
+            if item_samples_pixels(draft_item, true) {
+                let snap = shadow
+                    .as_mut()
+                    .map(|sh| sh.snapshot_before(base_img, items, items.len(), text));
+                let src = snap.as_ref().unwrap_or(base_img);
+                render_annotation(pixmap, Some(src), &xf, draft_item, true, mask_ref, text);
+            } else {
+                render_annotation(
+                    pixmap,
+                    Some(base_img),
+                    &xf,
+                    draft_item,
+                    true,
+                    mask_ref,
+                    text,
+                );
+            }
+        }
     }
-    if let Some(draft_item) = draft {
-        render_annotation(pixmap, base, &xf, draft_item, true, text);
-    }
+
     if let Some(sel_idx) = selected
         && let Some(item) = doc.get(sel_idx)
     {
@@ -199,41 +333,47 @@ pub fn render_onto_rgba(
     };
 
     for item in doc.items() {
-        render_annotation(&mut pixmap, Some(base), &xf, item, false, text);
+        if item_samples_pixels(item, false) {
+            let snap = premul_pixmap_to_straight_rgba(&pixmap);
+            render_annotation(&mut pixmap, Some(&snap), &xf, item, false, None, text);
+        } else {
+            render_annotation(&mut pixmap, Some(base), &xf, item, false, None, text);
+        }
     }
 
     premul_pixmap_to_straight_rgba(&pixmap)
 }
 
-fn render_annotation(
+pub(super) fn render_annotation(
     pixmap: &mut Pixmap,
     base: Option<&RgbaImage>,
     xf: &CanvasTransform,
     item: &Annotation,
     is_draft: bool,
+    clip_mask: Option<&Mask>,
     text: &mut TextEngine,
 ) {
     match &item.kind {
         AnnotationKind::Rect { x, y, w, h } => {
-            draw_rect(pixmap, xf, *x, *y, *w, *h, &item.style);
+            draw_rect(pixmap, xf, *x, *y, *w, *h, &item.style, clip_mask);
         }
         AnnotationKind::Ellipse { x, y, w, h } => {
-            draw_ellipse(pixmap, xf, *x, *y, *w, *h, &item.style);
+            draw_ellipse(pixmap, xf, *x, *y, *w, *h, &item.style, clip_mask);
         }
         AnnotationKind::Line { x0, y0, x1, y1 } => {
-            draw_line(pixmap, xf, *x0, *y0, *x1, *y1, &item.style);
+            draw_line(pixmap, xf, *x0, *y0, *x1, *y1, &item.style, clip_mask);
         }
         AnnotationKind::Arrow { x0, y0, x1, y1 } => {
-            draw_arrow(pixmap, xf, *x0, *y0, *x1, *y1, &item.style);
+            draw_arrow(pixmap, xf, *x0, *y0, *x1, *y1, &item.style, clip_mask);
         }
         AnnotationKind::Freehand { points } => {
-            draw_freehand(pixmap, xf, points, &item.style, false);
+            draw_freehand(pixmap, xf, points, &item.style, false, clip_mask);
         }
         AnnotationKind::Highlighter { points } => {
-            draw_freehand(pixmap, xf, points, &item.style, true);
+            draw_freehand(pixmap, xf, points, &item.style, true, clip_mask);
         }
         AnnotationKind::StepBadge { cx, cy, number } => {
-            draw_step_badge(pixmap, xf, *cx, *cy, *number, &item.style, text);
+            draw_step_badge(pixmap, xf, *cx, *cy, *number, &item.style, clip_mask, text);
         }
         AnnotationKind::Mosaic {
             x,
@@ -242,7 +382,7 @@ fn render_annotation(
             h,
             block_size,
         } => {
-            draw_mosaic(pixmap, base, *xf, (*x, *y, *w, *h), *block_size);
+            draw_mosaic(pixmap, base, *xf, (*x, *y, *w, *h), *block_size, clip_mask);
         }
         AnnotationKind::Loupe {
             shape,
@@ -271,6 +411,7 @@ fn render_annotation(
                     show_badge: item.style.loupe_show_badge,
                     is_draft,
                 },
+                clip_mask,
                 text,
             );
         }
@@ -289,6 +430,7 @@ fn render_annotation(
                 content,
                 effective_family,
                 &item.style,
+                clip_mask,
                 text,
             );
         }

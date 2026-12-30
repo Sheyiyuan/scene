@@ -93,6 +93,8 @@ fn text_session_ime_commit_reedit_and_render_caret() {
         zoom: 1.0,
         scale: 1.0,
         flip_h: false,
+        dst_phys_rect: None,
+        clip_corner_radius: 0.0,
     };
     let caret = ed
         .render_on_pixmap(&mut pix, &base, &vp, true, &mut text_engine)

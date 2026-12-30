@@ -496,6 +496,26 @@ impl CanvasEditor {
         self.doc.remove(idx)
     }
 
+    /// Shift all committed annotations, undo/redo history, active draft, text session, and click state
+    /// by `(dx, dy)` when the selection canvas origin moves so annotations stay anchored to screen pixels.
+    pub fn shift_origin(&mut self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return;
+        }
+        self.doc.translate_all_no_undo(dx, dy);
+        if let Some(draft) = &mut self.draft {
+            crate::annotate::translate_annotation(draft, dx, dy, None);
+        }
+        if let Some(ts) = &mut self.text_session {
+            ts.canvas_x += dx;
+            ts.canvas_y += dy;
+        }
+        if let Some((_, lx, ly)) = &mut self.last_click {
+            *lx += dx;
+            *ly += dy;
+        }
+    }
+
     /// Clear all annotations as a single undoable step and cancel any active transient state.
     pub fn clear_all(&mut self) -> bool {
         let _ = self.close_font_picker();

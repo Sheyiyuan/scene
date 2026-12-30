@@ -508,3 +508,142 @@ fn magnifier_card_is_hidden_during_selection_and_shown_only_for_eyedropper() {
         false, true, false, true, true, true
     ));
 }
+
+#[test]
+fn overlay_selection_resize_and_nudge_keep_annotations_anchored_to_desktop_pixels() {
+    use crate::annotate::LoupeShape;
+    use crate::geometry::{apply_selection_handle, nudge_selection};
+
+    let bounds = RectI::new(0, 0, 1920, 1080);
+    let mut rect = RectI::new(200, 150, 400, 300);
+    let mut ov = CaptureOverlay::new(
+        1,
+        CaptureDelivery::Interactive,
+        Vec::new(),
+        Vec::new(),
+        Some((0, rect)),
+        AnnotationStyle::default(),
+        Vec::new(),
+        &RecordConfig::default(),
+        false,
+        true,
+    );
+
+    // Draw a Rect at desktop (240, 200) -> local (40, 50)
+    // and a Callout Loupe with src=(260, 230), view=(360, 270) -> local src=(60, 80), view=(160, 120).
+    ov.editor.doc.add(
+        AnnotationStyle::default(),
+        AnnotationKind::Rect {
+            x: 40.0,
+            y: 50.0,
+            w: 80.0,
+            h: 60.0,
+        },
+    );
+    ov.editor.doc.add(
+        AnnotationStyle::default(),
+        AnnotationKind::Loupe {
+            shape: LoupeShape::Ellipse,
+            src_cx: 60.0,
+            src_cy: 80.0,
+            src_rx: 18.0,
+            src_ry: 18.0,
+            view_cx: 160.0,
+            view_cy: 120.0,
+            zoom: 2.5,
+        },
+    );
+    // Also place a live draft and an active TextEditSession anchored at desktop (300, 250).
+    ov.editor.draft = Some(crate::annotate::Annotation {
+        id: 0,
+        style: AnnotationStyle::default(),
+        kind: AnnotationKind::Line {
+            x0: 100.0,
+            y0: 100.0,
+            x1: 150.0,
+            y1: 140.0,
+        },
+    });
+    ov.editor.text_session = Some(super::super::editor::TextEditSession::new_at(
+        100.0,
+        100.0,
+        AnnotationStyle::default(),
+    ));
+
+    let assert_desktop_locked = |ov: &CaptureOverlay, cur: RectI| {
+        match ov.editor.doc.get(0).unwrap().kind {
+            AnnotationKind::Rect { x, y, .. } => {
+                assert!((cur.x as f32 + x - 240.0).abs() < 1e-3);
+                assert!((cur.y as f32 + y - 200.0).abs() < 1e-3);
+            }
+            _ => panic!("expected rect"),
+        }
+        if let Some(item) = ov.editor.doc.get(1) {
+            match item.kind {
+                AnnotationKind::Loupe {
+                    src_cx,
+                    src_cy,
+                    view_cx,
+                    view_cy,
+                    ..
+                } => {
+                    assert!((cur.x as f32 + src_cx - 260.0).abs() < 1e-3);
+                    assert!((cur.y as f32 + src_cy - 230.0).abs() < 1e-3);
+                    assert!((cur.x as f32 + view_cx - 360.0).abs() < 1e-3);
+                    assert!((cur.y as f32 + view_cy - 270.0).abs() < 1e-3);
+                }
+                _ => panic!("expected loupe"),
+            }
+        }
+        if let Some(draft) = &ov.editor.draft {
+            match draft.kind {
+                AnnotationKind::Line { x0, y0, x1, y1 } => {
+                    assert!((cur.x as f32 + x0 - 300.0).abs() < 1e-3);
+                    assert!((cur.y as f32 + y0 - 250.0).abs() < 1e-3);
+                    assert!((cur.x as f32 + x1 - 350.0).abs() < 1e-3);
+                    assert!((cur.y as f32 + y1 - 290.0).abs() < 1e-3);
+                }
+                _ => panic!("expected draft line"),
+            }
+        }
+        if let Some(ts) = &ov.editor.text_session {
+            assert!((cur.x as f32 + ts.canvas_x - 300.0).abs() < 1e-3);
+            assert!((cur.y as f32 + ts.canvas_y - 250.0).abs() < 1e-3);
+        }
+    };
+
+    // Drag EVERY handle that moves or resizes the selection, plus arrow-key nudges.
+    for (handle, dx, dy) in [
+        (SelectionHandle::TopLeft, -30, -25),
+        (SelectionHandle::Left, 15, 0),
+        (SelectionHandle::Top, 0, 20),
+        (SelectionHandle::BottomLeft, -10, 35),
+        (SelectionHandle::TopRight, 40, -15),
+        (SelectionHandle::Right, -20, 0),
+        (SelectionHandle::Bottom, 0, -10),
+        (SelectionHandle::BottomRight, 25, 25),
+        (SelectionHandle::Move, 45, -30),
+    ] {
+        let next = apply_selection_handle(rect, handle, dx, dy, bounds);
+        ov.apply_selection_rect_change(rect, next);
+        rect = next;
+        assert_desktop_locked(&ov, rect);
+    }
+
+    // Keyboard nudge move & resize.
+    for (dx, dy, resize) in [(10, -5, false), (-15, 12, false), (20, 15, true)] {
+        let next = nudge_selection(rect, dx, dy, resize, bounds);
+        ov.apply_selection_rect_change(rect, next);
+        rect = next;
+        assert_desktop_locked(&ov, rect);
+    }
+
+    // Undo and Redo AFTER all those resizes still keep every annotation locked at desktop coords!
+    assert!(ov.editor.undo());
+    assert_eq!(ov.editor.doc.len(), 1);
+    assert_desktop_locked(&ov, rect);
+
+    assert!(ov.editor.redo());
+    assert_eq!(ov.editor.doc.len(), 2);
+    assert_desktop_locked(&ov, rect);
+}

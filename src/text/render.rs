@@ -1,7 +1,7 @@
 //! `cosmic-text` measurement, label rasterization, and plain-text pin card rendering.
 
 use cosmic_text::{Align, Attrs, Buffer, Color, Metrics, Shaping, SwashContent, Weight, Wrap};
-use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{FillRule, LineCap, Mask, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::theme::{self, PANEL_RADIUS, rounded_rect_path};
 
@@ -68,7 +68,9 @@ impl TextEngine {
         } else {
             FamilySpec::Ui
         };
-        self.draw_with_spec(pixmap, text, x, y, max_w, font_size, spec, color, scale)
+        self.draw_with_spec(
+            pixmap, text, x, y, max_w, font_size, spec, color, scale, None,
+        )
     }
 
     /// Render `text` using `Family::Name(f)` when `family` is `Some(f)` (non-empty), or the default
@@ -96,6 +98,7 @@ impl TextEngine {
             FamilySpec::UiOrName(family),
             color,
             scale,
+            None,
         )
     }
 
@@ -114,6 +117,35 @@ impl TextEngine {
         color: (u8, u8, u8, u8),
         scale: f32,
     ) -> (f32, f32) {
+        self.draw_annotation_text_masked(
+            pixmap,
+            text,
+            x,
+            y,
+            max_w,
+            font_size,
+            font_family,
+            color,
+            scale,
+            None,
+        )
+    }
+
+    /// Render annotation `text` clipped through an optional physical-pixel [`Mask`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_annotation_text_masked(
+        &mut self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        font_size: f32,
+        font_family: Option<&str>,
+        color: (u8, u8, u8, u8),
+        scale: f32,
+        clip_mask: Option<&Mask>,
+    ) -> (f32, f32) {
         self.draw_with_spec(
             pixmap,
             text,
@@ -124,6 +156,7 @@ impl TextEngine {
             FamilySpec::Annotation(font_family),
             color,
             scale,
+            clip_mask,
         )
     }
 
@@ -139,6 +172,7 @@ impl TextEngine {
         family_spec: FamilySpec<'_>,
         color: (u8, u8, u8, u8),
         scale: f32,
+        clip_mask: Option<&Mask>,
     ) -> (f32, f32) {
         let s = safe_scale(scale);
         let size = font_size.max(6.0);
@@ -178,6 +212,7 @@ impl TextEngine {
             s,
             text_color,
             (clip_x0, clip_y0, clip_x1, clip_y1),
+            clip_mask,
         );
 
         (measured_w, measured_h)
@@ -197,6 +232,28 @@ impl TextEngine {
         mono: bool,
         color: (u8, u8, u8, u8),
         scale: f32,
+    ) {
+        self.draw_label_centered_masked(
+            pixmap, text, rect_x, rect_y, rect_w, rect_h, font_size, mono, color, scale, None,
+        );
+    }
+
+    /// Render `text` horizontally and vertically centered inside `(rect_x, rect_y, rect_w, rect_h)`,
+    /// clipped through an optional physical-pixel [`Mask`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_label_centered_masked(
+        &mut self,
+        pixmap: &mut Pixmap,
+        text: &str,
+        rect_x: f32,
+        rect_y: f32,
+        rect_w: f32,
+        rect_h: f32,
+        font_size: f32,
+        mono: bool,
+        color: (u8, u8, u8, u8),
+        scale: f32,
+        clip_mask: Option<&Mask>,
     ) {
         if rect_w <= 0.0 || rect_h <= 0.0 {
             return;
@@ -247,6 +304,7 @@ impl TextEngine {
             s,
             text_color,
             (clip_x0, clip_y0, clip_x1, clip_y1),
+            clip_mask,
         );
     }
 
@@ -407,6 +465,7 @@ impl TextEngine {
             1.0,
             text_color,
             clip,
+            None,
         );
 
         // Convert premultiplied Pixmap bytes back into straight RGBA8.
@@ -414,6 +473,7 @@ impl TextEngine {
         (card_w, card_h, straight_rgba)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_buffer_glyphs(
         &mut self,
         pixmap: &mut Pixmap,
@@ -422,6 +482,7 @@ impl TextEngine {
         scale: f32,
         default_color: Color,
         clip_phys: (i32, i32, i32, i32),
+        clip_mask: Option<&Mask>,
     ) {
         let (clip_x0, clip_y0, clip_x1, clip_y1) = clip_phys;
         if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
@@ -430,6 +491,9 @@ impl TextEngine {
 
         let pix_w = pixmap.width() as i32;
         let pix_h = pixmap.height() as i32;
+        let mask_data = clip_mask.and_then(|m| {
+            (m.width() == pixmap.width() && m.height() == pixmap.height()).then(|| m.data())
+        });
         let data = pixmap.data_mut();
 
         for run in buffer.layout_runs() {
@@ -468,15 +532,31 @@ impl TextEngine {
                                 if dx < clip_x0 || dx >= clip_x1 || dx < 0 || dx >= pix_w {
                                     continue;
                                 }
+                                let dst_px = dst_row + dx as usize;
+                                let mask_a = match mask_data {
+                                    Some(m) => {
+                                        let ma = m[dst_px];
+                                        if ma == 0 {
+                                            continue;
+                                        }
+                                        ma
+                                    }
+                                    None => 255,
+                                };
                                 let cov = image.data[src_row + col as usize];
                                 if cov == 0 {
                                     continue;
                                 }
-                                let alpha = ((u16::from(cov) * u16::from(ca) + 127) / 255) as u8;
+                                let mut alpha =
+                                    ((u16::from(cov) * u16::from(ca) + 127) / 255) as u8;
+                                if mask_a < 255 {
+                                    alpha =
+                                        ((u16::from(alpha) * u16::from(mask_a) + 127) / 255) as u8;
+                                }
                                 if alpha == 0 {
                                     continue;
                                 }
-                                let idx = (dst_row + dx as usize) * 4;
+                                let idx = dst_px * 4;
                                 blend_src_over_premul(&mut data[idx..idx + 4], cr, cg, cb, alpha);
                             }
                         }
@@ -494,12 +574,26 @@ impl TextEngine {
                                 if dx < clip_x0 || dx >= clip_x1 || dx < 0 || dx >= pix_w {
                                     continue;
                                 }
+                                let dst_px = dst_row + dx as usize;
+                                let mask_a = match mask_data {
+                                    Some(m) => {
+                                        let ma = m[dst_px];
+                                        if ma == 0 {
+                                            continue;
+                                        }
+                                        ma
+                                    }
+                                    None => 255,
+                                };
                                 let sidx = (src_row + col as usize) * 4;
-                                let sa = image.data[sidx + 3];
+                                let mut sa = image.data[sidx + 3];
+                                if mask_a < 255 {
+                                    sa = ((u16::from(sa) * u16::from(mask_a) + 127) / 255) as u8;
+                                }
                                 if sa == 0 {
                                     continue;
                                 }
-                                let idx = (dst_row + dx as usize) * 4;
+                                let idx = dst_px * 4;
                                 blend_src_over_premul(
                                     &mut data[idx..idx + 4],
                                     image.data[sidx],
@@ -523,6 +617,17 @@ impl TextEngine {
                                 if dx < clip_x0 || dx >= clip_x1 || dx < 0 || dx >= pix_w {
                                     continue;
                                 }
+                                let dst_px = dst_row + dx as usize;
+                                let mask_a = match mask_data {
+                                    Some(m) => {
+                                        let ma = m[dst_px];
+                                        if ma == 0 {
+                                            continue;
+                                        }
+                                        ma
+                                    }
+                                    None => 255,
+                                };
                                 let sidx = (src_row + col as usize) * 4;
                                 let cov = ((u16::from(image.data[sidx])
                                     + u16::from(image.data[sidx + 1])
@@ -531,11 +636,16 @@ impl TextEngine {
                                 if cov == 0 {
                                     continue;
                                 }
-                                let alpha = ((u16::from(cov) * u16::from(ca) + 127) / 255) as u8;
+                                let mut alpha =
+                                    ((u16::from(cov) * u16::from(ca) + 127) / 255) as u8;
+                                if mask_a < 255 {
+                                    alpha =
+                                        ((u16::from(alpha) * u16::from(mask_a) + 127) / 255) as u8;
+                                }
                                 if alpha == 0 {
                                     continue;
                                 }
-                                let idx = (dst_row + dx as usize) * 4;
+                                let idx = dst_px * 4;
                                 blend_src_over_premul(&mut data[idx..idx + 4], cr, cg, cb, alpha);
                             }
                         }

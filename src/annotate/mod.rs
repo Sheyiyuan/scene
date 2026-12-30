@@ -31,11 +31,11 @@ pub use style::{
     save_persisted_style,
 };
 
-pub(crate) use geometry::annotation_bounding_box;
+pub(crate) use geometry::{annotation_bounding_box, translate_annotation};
 
 use serde::{Deserialize, Serialize};
 
-use geometry::{hit_test_annotation, resize_loupe_annotation, translate_annotation};
+use geometry::{hit_test_annotation, resize_loupe_annotation};
 use model::{normalize_opt_font, sanitize_loupe_zoom};
 
 /// Ordered collection of non-destructive vector annotations with bounded Undo/Redo history.
@@ -165,6 +165,27 @@ impl AnnotationDoc {
             return;
         };
         translate_annotation(item, dx, dy, loupe_part);
+    }
+
+    /// Translate all items in the document AND all stored undo/redo snapshots by `(dx, dy)`
+    /// without pushing a new undo entry (used when the selection canvas origin shifts).
+    pub fn translate_all_no_undo(&mut self, dx: f32, dy: f32) {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return;
+        }
+        for item in &mut self.items {
+            translate_annotation(item, dx, dy, None);
+        }
+        for snap in &mut self.undo_stack {
+            for item in snap {
+                translate_annotation(item, dx, dy, None);
+            }
+        }
+        for snap in &mut self.redo_stack {
+            for item in snap {
+                translate_annotation(item, dx, dy, None);
+            }
+        }
     }
 
     /// Resize a [`AnnotationKind::Loupe`] at `idx` interactively from its bottom-right handle.

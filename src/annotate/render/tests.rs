@@ -221,6 +221,8 @@ fn render_all_nine_primitives_and_out_of_bounds_safe() {
         zoom: 0.9,
         scale: 1.5,
         flip_h: true,
+        dst_phys_rect: None,
+        clip_corner_radius: 0.0,
     };
     let draft = Annotation {
         id: 999,
@@ -380,6 +382,8 @@ fn loupe_draft_keeps_center_unobstructed_and_ellipse_supports_non_square_aspect(
         zoom: 1.0,
         scale: 1.0,
         flip_h: false,
+        dst_phys_rect: None,
+        clip_corner_radius: 0.0,
     };
     let empty = AnnotationDoc::new();
     render_doc_on_pixmap(
@@ -496,6 +500,8 @@ fn text_annotation_renders_with_per_item_font_family_and_selection_box() {
         zoom: 1.0,
         scale: 1.0,
         flip_h: false,
+        dst_phys_rect: None,
+        clip_corner_radius: 0.0,
     };
     render_doc_on_pixmap(&mut preview, &base, &vp, &doc, None, Some(0), &mut text);
     assert!(preview.data().iter().any(|&b| b != 0));
@@ -548,6 +554,8 @@ fn live_mode_wireframe_renders_mosaic_and_loupe_without_base_image() {
         zoom: 1.0,
         scale: 1.0,
         flip_h: false,
+        dst_phys_rect: None,
+        clip_corner_radius: 0.0,
     };
     render_doc_on_pixmap_opt_base(&mut pix, None, &vp, &doc, None, None, &mut text);
 
@@ -566,4 +574,365 @@ fn live_mode_wireframe_renders_mosaic_and_loupe_without_base_image() {
     // Vector arrow still renders at full opacity.
     let arrow_mid = pix.pixel(40, 150).unwrap();
     assert_eq!(arrow_mid.alpha(), 255);
+}
+
+fn blit_base_into_pixmap(pixmap: &mut Pixmap, base: &RgbaImage, ox: u32, oy: u32) {
+    let pw = pixmap.width() as usize;
+    let dst = pixmap.data_mut();
+    for y in 0..base.height {
+        for x in 0..base.width {
+            let Some(px) = base.pixel_at(x, y) else {
+                continue;
+            };
+            let idx = ((oy as usize + y as usize) * pw + (ox as usize + x as usize)) * 4;
+            if idx + 4 <= dst.len() {
+                dst[idx..idx + 4].copy_from_slice(&px);
+            }
+        }
+    }
+}
+
+#[test]
+fn layer_compositing_loupe_over_mosaic_never_leaks_across_export_overlay_and_pin() {
+    // 200x160 dark blue base with a bright solid red 4x4 marker at (38..42, 38..42).
+    // A 16px Mosaic block covering (32..48, 32..48) averages 16 red pixels with 240 dark-blue
+    // pixels -> muted dark-violet (~R=28, B=118), completely hiding the bright red marker.
+    let w = 200u32;
+    let h = 160u32;
+    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) as usize) * 4;
+            if (38..42).contains(&x) && (38..42).contains(&y) {
+                pixels[idx..idx + 4].copy_from_slice(&[250, 10, 10, 255]);
+            } else {
+                pixels[idx..idx + 4].copy_from_slice(&[10, 20, 120, 255]);
+            }
+        }
+    }
+    let base = RgbaImage::new(w, h, pixels).unwrap();
+
+    let mut doc = AnnotationDoc::new();
+    doc.add(
+        AnnotationStyle::default(),
+        AnnotationKind::Mosaic {
+            x: 32.0,
+            y: 32.0,
+            w: 16.0,
+            h: 16.0,
+            block_size: 16,
+        },
+    );
+    doc.add(
+        AnnotationStyle::default(),
+        AnnotationKind::Loupe {
+            shape: LoupeShape::Ellipse,
+            src_cx: 40.0,
+            src_cy: 40.0,
+            src_rx: 12.0,
+            src_ry: 12.0,
+            view_cx: 135.0,
+            view_cy: 95.0,
+            zoom: 2.5,
+        },
+    );
+
+    let mut text = TextEngine::new();
+
+    // 1. Export (`render_onto_rgba`): Loupe center must show mosaiced color, NEVER raw red!
+    let exported = render_onto_rgba(&base, w as f32, h as f32, &doc, &mut text);
+    let exp_px = exported.pixel_at(135, 95).unwrap();
+    assert!(
+        exp_px[0] < 60 && exp_px[2] > 90,
+        "export Loupe leaked un-mosaiced red pixels: {exp_px:?}"
+    );
+
+    // 2. Unflipped 1x Overlay preview (Case 1 direct preview snapshot):
+    let mut ov_pix = Pixmap::new(260, 220).unwrap();
+    blit_base_into_pixmap(&mut ov_pix, &base, 30, 20);
+    let ov_vp = PreviewViewport {
+        dst_x: 30.0,
+        dst_y: 20.0,
+        base_logical_w: w as f32,
+        base_logical_h: h as f32,
+        zoom: 1.0,
+        scale: 1.0,
+        flip_h: false,
+        dst_phys_rect: Some((30.0, 20.0, w as f32, h as f32)),
+        clip_corner_radius: 0.0,
+    };
+    render_doc_on_pixmap(&mut ov_pix, &base, &ov_vp, &doc, None, None, &mut text);
+    let ov_px = ov_pix.pixel(30 + 135, 20 + 95).unwrap();
+    assert!(
+        ov_px.red() < 60 && ov_px.blue() > 90,
+        "overlay preview Loupe leaked un-mosaiced red pixels: {ov_px:?}"
+    );
+
+    // 3. Zoomed-out 0.5x Pin preview (Case 2 shadow compositor):
+    let mut pin_half = Pixmap::new(140, 120).unwrap();
+    let pin_half_vp = PreviewViewport {
+        dst_x: 20.0,
+        dst_y: 20.0,
+        base_logical_w: w as f32,
+        base_logical_h: h as f32,
+        zoom: 0.5,
+        scale: 1.0,
+        flip_h: false,
+        dst_phys_rect: Some((20.0, 20.0, 100.0, 80.0)),
+        clip_corner_radius: 6.0,
+    };
+    render_doc_on_pixmap(
+        &mut pin_half,
+        &base,
+        &pin_half_vp,
+        &doc,
+        None,
+        None,
+        &mut text,
+    );
+    let half_px = pin_half.pixel(20 + 67, 20 + 47).unwrap();
+    assert!(
+        half_px.red() < 60 && half_px.blue() > 90,
+        "0.5x Pin Loupe leaked un-mosaiced red pixels: {half_px:?}"
+    );
+
+    // 4. Horizontally flipped Pin preview (Case 2 shadow compositor, zero double-flip):
+    let mut pin_flip = Pixmap::new(240, 200).unwrap();
+    let pin_flip_vp = PreviewViewport {
+        dst_x: 20.0,
+        dst_y: 20.0,
+        base_logical_w: w as f32,
+        base_logical_h: h as f32,
+        zoom: 1.0,
+        scale: 1.0,
+        flip_h: true,
+        dst_phys_rect: Some((20.0, 20.0, w as f32, h as f32)),
+        clip_corner_radius: 6.0,
+    };
+    render_doc_on_pixmap(
+        &mut pin_flip,
+        &base,
+        &pin_flip_vp,
+        &doc,
+        None,
+        None,
+        &mut text,
+    );
+    // Flipped view_cx = 200 - 135 = 65 -> pixmap x = 20 + 65 = 85.
+    let flip_px = pin_flip.pixel(20 + 65, 20 + 95).unwrap();
+    assert!(
+        flip_px.red() < 60 && flip_px.blue() > 90,
+        "flipped Pin Loupe leaked un-mosaiced red pixels: {flip_px:?}"
+    );
+}
+
+#[test]
+fn layer_compositing_loupe_magnifies_rect_and_mosaic_pixelates_line_and_top_layer_wins() {
+    let w = 220u32;
+    let h = 160u32;
+    let white_base = RgbaImage::new(w, h, [255, 255, 255, 255].repeat((w * h) as usize)).unwrap();
+    let mut text = TextEngine::new();
+
+    // A. Loupe drawn AFTER a filled bright green Rect magnifies that green Rect!
+    let mut doc_loupe_over_rect = AnnotationDoc::new();
+    doc_loupe_over_rect.add(
+        AnnotationStyle::default()
+            .with_stroke_width(0.0)
+            .with_fill_color([20, 225, 50, 255]),
+        AnnotationKind::Rect {
+            x: 20.0,
+            y: 20.0,
+            w: 30.0,
+            h: 30.0,
+        },
+    );
+    doc_loupe_over_rect.add(
+        AnnotationStyle::default(),
+        AnnotationKind::Loupe {
+            shape: LoupeShape::Ellipse,
+            src_cx: 35.0,
+            src_cy: 35.0,
+            src_rx: 12.0,
+            src_ry: 12.0,
+            view_cx: 145.0,
+            view_cy: 90.0,
+            zoom: 2.5,
+        },
+    );
+    let out_a = render_onto_rgba(
+        &white_base,
+        w as f32,
+        h as f32,
+        &doc_loupe_over_rect,
+        &mut text,
+    );
+    let magnified = out_a.pixel_at(145, 90).unwrap();
+    assert!(
+        magnified[1] > 200 && magnified[0] < 50,
+        "Loupe failed to magnify lower green Rect: {magnified:?}"
+    );
+
+    // B. Mosaic drawn AFTER a sharp 2px blue Line on white base averages the blue line with white!
+    let mut doc_mosaic_over_line = AnnotationDoc::new();
+    doc_mosaic_over_line.add(
+        AnnotationStyle::default()
+            .with_color([0, 40, 255, 255])
+            .with_stroke_width(3.0),
+        AnnotationKind::Line {
+            x0: 10.0,
+            y0: 40.0,
+            x1: 90.0,
+            y1: 40.0,
+        },
+    );
+    doc_mosaic_over_line.add(
+        AnnotationStyle::default(),
+        AnnotationKind::Mosaic {
+            x: 32.0,
+            y: 32.0,
+            w: 16.0,
+            h: 16.0,
+            block_size: 16,
+        },
+    );
+    let out_b = render_onto_rgba(
+        &white_base,
+        w as f32,
+        h as f32,
+        &doc_mosaic_over_line,
+        &mut text,
+    );
+    // Sample inside the mosaic block away from the original line row (y=34 vs line at y=40):
+    // must be blue-tinted averaged block (R < 235, B > 245), NOT pure raw white [255,255,255]!
+    let block_px = out_b.pixel_at(40, 34).unwrap();
+    assert!(
+        block_px[0] < 235 && block_px[2] > 245,
+        "Mosaic ignored lower blue Line and wrote raw white: {block_px:?}"
+    );
+
+    // C. Crisp red Rect drawn AFTER Mosaic & Loupe renders cleanly on top un-mosaiced!
+    let mut doc_top = AnnotationDoc::new();
+    doc_top.add(
+        AnnotationStyle::default(),
+        AnnotationKind::Mosaic {
+            x: 20.0,
+            y: 20.0,
+            w: 80.0,
+            h: 60.0,
+            block_size: 12,
+        },
+    );
+    doc_top.add(
+        AnnotationStyle::default()
+            .with_color(COLOR_RED)
+            .with_stroke_width(4.0),
+        AnnotationKind::Line {
+            x0: 25.0,
+            y0: 50.0,
+            x1: 95.0,
+            y1: 50.0,
+        },
+    );
+    let out_c = render_onto_rgba(&white_base, w as f32, h as f32, &doc_top, &mut text);
+    assert_eq!(out_c.pixel_at(60, 50), Some(COLOR_RED));
+}
+
+#[test]
+fn preview_clips_loupe_rect_mosaic_and_text_strictly_inside_selection_and_rounded_pin_bounds() {
+    let base = RgbaImage::new(100, 80, [40, 50, 60, 255].repeat(100 * 80)).unwrap();
+    let mut doc = AnnotationDoc::new();
+    // Edge-hugging Rect, Mosaic, Loupe, and overflowing Text that all extend outside (0..100, 0..80).
+    doc.add(
+        AnnotationStyle::default()
+            .with_color(COLOR_RED)
+            .with_fill_color([240, 40, 40, 255]),
+        AnnotationKind::Rect {
+            x: -15.0,
+            y: -15.0,
+            w: 40.0,
+            h: 40.0,
+        },
+    );
+    doc.add(
+        AnnotationStyle::default(),
+        AnnotationKind::Mosaic {
+            x: 80.0,
+            y: 60.0,
+            w: 40.0,
+            h: 40.0,
+            block_size: 8,
+        },
+    );
+    doc.add(
+        AnnotationStyle::default().with_color(COLOR_LIME),
+        AnnotationKind::Loupe {
+            shape: LoupeShape::Ellipse,
+            src_cx: 95.0,
+            src_cy: 10.0,
+            src_rx: 16.0,
+            src_ry: 16.0,
+            view_cx: 95.0,
+            view_cy: 10.0,
+            zoom: 2.5,
+        },
+    );
+    doc.add(
+        AnnotationStyle::default().with_color(COLOR_IVORY),
+        AnnotationKind::Text {
+            x: 75.0,
+            y: 35.0,
+            content: "OverflowingLongTextBeyondSelectionEdge".to_owned(),
+            font_family: None,
+        },
+    );
+
+    let mut text = TextEngine::new();
+
+    // 1. Sharp rectangular selection inside a 200x160 monitor pixmap at (50, 40, 100, 80).
+    let mut mon_pix = Pixmap::new(200, 160).unwrap();
+    let sel_vp = PreviewViewport {
+        dst_x: 50.0,
+        dst_y: 40.0,
+        base_logical_w: 100.0,
+        base_logical_h: 80.0,
+        zoom: 1.0,
+        scale: 1.0,
+        flip_h: false,
+        dst_phys_rect: Some((50.0, 40.0, 100.0, 80.0)),
+        clip_corner_radius: 0.0,
+    };
+    render_doc_on_pixmap(&mut mon_pix, &base, &sel_vp, &doc, None, None, &mut text);
+
+    for y in 0..160u32 {
+        for x in 0..200u32 {
+            let inside = (50..150).contains(&x) && (40..120).contains(&y);
+            if !inside {
+                let px = mon_pix.pixel(x, y).unwrap();
+                assert_eq!(
+                    px.alpha(),
+                    0,
+                    "annotation bled outside selection at ({x}, {y}): {px:?}"
+                );
+            }
+        }
+    }
+
+    // 2. Rounded Pin card (corner_radius = 12.0) must clip the 4 outer corner pixels to alpha == 0.
+    let mut pin_pix = Pixmap::new(200, 160).unwrap();
+    let pin_vp = PreviewViewport {
+        dst_x: 50.0,
+        dst_y: 40.0,
+        base_logical_w: 100.0,
+        base_logical_h: 80.0,
+        zoom: 1.0,
+        scale: 1.0,
+        flip_h: false,
+        dst_phys_rect: Some((50.0, 40.0, 100.0, 80.0)),
+        clip_corner_radius: 12.0,
+    };
+    render_doc_on_pixmap(&mut pin_pix, &base, &pin_vp, &doc, None, None, &mut text);
+    // Extreme corners of the 100x80 card at (50,40), (149,40), (149,119) lie outside r=12 radius.
+    assert_eq!(pin_pix.pixel(50, 40).unwrap().alpha(), 0);
+    assert_eq!(pin_pix.pixel(149, 40).unwrap().alpha(), 0);
+    assert_eq!(pin_pix.pixel(149, 119).unwrap().alpha(), 0);
 }

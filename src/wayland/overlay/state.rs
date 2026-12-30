@@ -242,6 +242,14 @@ impl CaptureOverlay {
         }
     }
 
+    pub(super) fn apply_selection_rect_change(&mut self, prev: RectI, next: RectI) {
+        if next.x != prev.x || next.y != prev.y {
+            self.editor
+                .shift_origin((prev.x - next.x) as f32, (prev.y - next.y) as f32);
+        }
+        self.cached_crop = None;
+    }
+
     /// Nudge or resize the current selection by `(dx, dy)` logical pixels.
     pub fn nudge(&mut self, dx: i32, dy: i32, resize: bool) {
         if self.standalone {
@@ -252,11 +260,11 @@ impl CaptureOverlay {
         {
             let bounds = RectI::new(0, 0, mon.logical_w, mon.logical_h);
             let next = nudge_selection(rect, dx, dy, resize, bounds);
+            self.apply_selection_rect_change(rect, next);
             self.phase = OverlayPhase::Selected {
                 monitor_idx,
                 rect: next,
             };
-            self.cached_crop = None;
             self.refresh_auto_qr();
             self.mark_dirty(monitor_idx);
         }
