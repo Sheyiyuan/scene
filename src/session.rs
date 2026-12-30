@@ -578,7 +578,7 @@ impl CaptureSession {
         let backend = self.ensure_connected_cursor(show_cursor)?;
         let request = FrameStreamRequest::new(display_index)
             .with_max_fps(max_fps.clamp(1, 120))
-            .with_queue_capacity(8);
+            .with_queue_capacity(24);
         Ok(backend.subscribe_frames(request)?)
     }
 

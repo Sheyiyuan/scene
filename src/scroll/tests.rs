@@ -882,28 +882,29 @@ fn large_blank_gap_at_bottom_of_prev_with_large_step_matches_via_curr_top_fallba
     let w = width as usize;
     let rb = w * 4;
 
-    // Rows 166..190: subtle low-contrast text band that does not clear CLEAR_STRIP_VERT_GRAD on
-    // prev's upward climb, followed by a large 210px blank gap across rows 190..400.
-    for y in 166..400usize {
+    // Rows 170..400: large blank gap with a single subtle 2px divider at rows 176..178 that does
+    // not satisfy CLEAR_STRIP_VERT_GRAD during prev's upward climb (so primary strip climbs to
+    // row 160 < delta1), while remaining uniquely matchable by curr-top fallback at delta1 = 170.
+    for y in 170..400usize {
         let row = &mut doc.pixels[y * rb..(y + 1) * rb];
         for px in row.as_chunks_mut::<4>().0 {
             *px = [246, 246, 248, 255];
         }
     }
-    for y in [172usize, 173, 180, 181] {
+    for y in [176usize, 177] {
         for x in 28..(w - 36) {
             if (x % 17) < 11 {
                 let off = (y * w + x) * 4;
-                doc.pixels[off] = 178;
-                doc.pixels[off + 1] = 182;
-                doc.pixels[off + 2] = 190;
+                doc.pixels[off] = 200;
+                doc.pixels[off + 1] = 202;
+                doc.pixels[off + 2] = 208;
                 doc.pixels[off + 3] = 255;
             }
         }
     }
 
     let f0 = viewport_slice(&doc, 0, viewport_h);
-    let delta1 = 166u32;
+    let delta1 = 170u32;
     let f1 = viewport_slice(&doc, delta1, viewport_h);
 
     // Confirm primary prev-bottom anchor climbs above `delta1` and cannot match `f1` on its own.
@@ -981,4 +982,32 @@ fn local_hover_or_pointer_exit_repaint_returns_no_movement_not_lost_sync() {
         "localized repaint with mostly static rows must not trigger LostSync"
     );
     assert_eq!(stitcher.dimensions(), (width, viewport_h));
+}
+
+#[test]
+fn extreme_fast_scroll_92_percent_viewport_rescues_via_narrow_strip() {
+    let width = 360;
+    let viewport_h = 300;
+    let doc = synthesize_textured_document(width, 1400);
+
+    // 276px out of 300px = 92% viewport displacement per frame (only 24px overlap, narrower than
+    // standard 48px strip height -> requires 16px narrow rescue pass).
+    let step = 276;
+    let mut stitcher = ScrollStitcher::new();
+    assert_eq!(
+        stitcher.push_frame(viewport_slice(&doc, 0, viewport_h)),
+        ScrollFrameStatus::Initial
+    );
+    assert_eq!(
+        stitcher.push_frame(viewport_slice(&doc, step, viewport_h)),
+        ScrollFrameStatus::Appended { delta_y: step }
+    );
+    assert_eq!(
+        stitcher.push_frame(viewport_slice(&doc, step * 2, viewport_h)),
+        ScrollFrameStatus::Appended { delta_y: step }
+    );
+    let stitched = stitcher.finish().expect("stitched 92%-step image");
+    assert_eq!(stitched.height, step * 2 + viewport_h);
+    let mad = image_mean_abs_diff(&stitched, &viewport_slice(&doc, 0, stitched.height));
+    assert!(mad < 1.0, "expected 92%-step rescue MAD < 1.0, got {mad}");
 }

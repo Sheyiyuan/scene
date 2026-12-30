@@ -90,7 +90,7 @@ pub(super) fn compute_strip_height(dynamic_h: u32) -> u32 {
     if dynamic_h <= 28 {
         (dynamic_h / 2).max(1)
     } else {
-        (dynamic_h / 4).clamp(24, 56).min(dynamic_h - 4)
+        (dynamic_h / 5).clamp(20, 48).min(dynamic_h - 4)
     }
 }
 

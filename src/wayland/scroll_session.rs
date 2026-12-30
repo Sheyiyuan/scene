@@ -32,7 +32,7 @@ use super::{
 };
 
 const SCROLL_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const SCROLL_CAPTURE_FPS: u32 = 60;
+const SCROLL_CAPTURE_FPS: u32 = 120;
 
 /// Live background scroll-stitching session paired with its click-through [`ScrollHud`].
 pub(super) struct ActiveScrollSession {

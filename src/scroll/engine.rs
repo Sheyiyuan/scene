@@ -14,10 +14,10 @@ use crate::record::{RecordRegion, crop_frame_to_rgba};
 use super::stitcher::{ScrollFrameStatus, ScrollStitcher};
 
 /// Timeout for blocking frame reception so stop/cancel signals are honored promptly.
-const RECV_TIMEOUT: Duration = Duration::from_millis(16);
+const RECV_TIMEOUT: Duration = Duration::from_millis(10);
 
 /// Maximum number of queued PipeWire frames processed in a single burst before thinning.
-const MAX_BACKLOG_FRAMES: usize = 6;
+const MAX_BACKLOG_FRAMES: usize = 24;
 
 /// Minimum interval between real-time HUD preview thumbnail regenerations.
 const PREVIEW_MIN_INTERVAL: Duration = Duration::from_millis(180);

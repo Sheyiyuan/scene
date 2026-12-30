@@ -31,6 +31,12 @@ const MIN_MIDDLE_MOTION_DIFF: f32 = 3.0;
 /// Maximum acceptable grayscale mean absolute difference (0..=255) for an overlap match.
 const MATCH_MAD_THRESHOLD: f32 = 14.5;
 
+/// Narrow strip height used as a high-confidence rescue pass when fast scrolling leaves only
+/// ~16–47px of overlap between consecutive frames (up to ~94% viewport displacement per frame).
+const RESCUE_STRIP_H: u32 = 16;
+const RESCUE_MAX_MAD: f32 = 4.5;
+const RESCUE_MAX_OVERLAP_MAD: f32 = 6.0;
+
 /// Outcome of pushing a new video frame into [`ScrollStitcher`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollFrameStatus {
@@ -266,7 +272,37 @@ impl ScrollStitcher {
             return (None, f32::INFINITY);
         }
         let strip_h = compute_strip_height(dynamic_h);
+        let (mut best, mad_at_zero) = self.find_downward_with_strip_h(
+            curr_luma,
+            sampled_w,
+            dynamic_top,
+            dynamic_bottom,
+            strip_h,
+        );
 
+        // High-speed narrow-overlap rescue pass (recovers up to ~94% viewport displacement).
+        if best.is_none() && dynamic_h >= 48 && strip_h > RESCUE_STRIP_H {
+            let (rescue, _) = self.find_downward_with_strip_h(
+                curr_luma,
+                sampled_w,
+                dynamic_top,
+                dynamic_bottom,
+                RESCUE_STRIP_H,
+            );
+            best = rescue
+                .filter(|m| m.mad <= RESCUE_MAX_MAD && m.overlap_mad <= RESCUE_MAX_OVERLAP_MAD);
+        }
+        (best, mad_at_zero)
+    }
+
+    fn find_downward_with_strip_h(
+        &self,
+        curr_luma: &[u8],
+        sampled_w: usize,
+        dynamic_top: u32,
+        dynamic_bottom: u32,
+        strip_h: u32,
+    ) -> (Option<MatchCandidate>, f32) {
         let primary_strip = select_downward_strip(
             &self.prev_luma,
             sampled_w,
@@ -329,7 +365,37 @@ impl ScrollStitcher {
             return None;
         }
         let strip_h = compute_strip_height(dynamic_h);
+        let mut best = self.find_upward_with_strip_h(
+            curr_luma,
+            sampled_w,
+            dynamic_top,
+            dynamic_bottom,
+            strip_h,
+        );
 
+        // High-speed narrow-overlap rescue pass for fast upward scrolling.
+        if best.is_none() && dynamic_h >= 48 && strip_h > RESCUE_STRIP_H {
+            best = self
+                .find_upward_with_strip_h(
+                    curr_luma,
+                    sampled_w,
+                    dynamic_top,
+                    dynamic_bottom,
+                    RESCUE_STRIP_H,
+                )
+                .filter(|m| m.mad <= RESCUE_MAX_MAD && m.overlap_mad <= RESCUE_MAX_OVERLAP_MAD);
+        }
+        best
+    }
+
+    fn find_upward_with_strip_h(
+        &self,
+        curr_luma: &[u8],
+        sampled_w: usize,
+        dynamic_top: u32,
+        dynamic_bottom: u32,
+        strip_h: u32,
+    ) -> Option<MatchCandidate> {
         let mut valid_up = search_upward_match(
             &self.prev_luma,
             curr_luma,
