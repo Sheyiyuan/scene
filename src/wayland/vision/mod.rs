@@ -109,13 +109,28 @@ pub fn open_url_detached(raw: &str) -> Result<(), String> {
     thread::Builder::new()
         .name("scene-open-url".into())
         .spawn(move || {
-            let _ = Command::new("xdg-open")
-                .arg("--")
+            // `url_owned` is already validated to start with `http://` or `https://` (never `-`).
+            // Note: `xdg-open` rejects `--` as an unknown option (`-*) exit_failure_syntax`).
+            match Command::new("xdg-open")
                 .arg(&url_owned)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+                .stderr(Stdio::piped())
+                .output()
+            {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    eprintln!(
+                        "scene: xdg-open exited with {} for {url_owned}: {}",
+                        out.status,
+                        stderr.trim()
+                    );
+                }
+                Err(err) => {
+                    eprintln!("scene: failed to execute xdg-open for {url_owned}: {err}");
+                }
+            }
         })
         .map_err(|e| format!("failed to spawn xdg-open helper: {e}"))?;
     Ok(())
