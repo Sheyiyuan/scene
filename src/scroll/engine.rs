@@ -202,6 +202,110 @@ fn thin_frame_backlog(frames: Vec<Arc<Frame>>, max_frames: usize) -> Vec<Arc<Fra
     thinned
 }
 
+struct ScrollEngineTracker {
+    consecutive_lost_sync: u32,
+    last_warning_at: Option<Instant>,
+}
+
+impl ScrollEngineTracker {
+    fn new() -> Self {
+        Self {
+            consecutive_lost_sync: 0,
+            last_warning_at: None,
+        }
+    }
+
+    fn apply_outcome(
+        &mut self,
+        outcome: ScrollFrameStatus,
+        status: &mut ScrollStatus,
+        now: Instant,
+    ) {
+        match outcome {
+            ScrollFrameStatus::Initial => {
+                self.consecutive_lost_sync = 0;
+                self.last_warning_at = None;
+                status.hint = ScrollHint::Ready;
+                status.lost_sync_active = false;
+            }
+            ScrollFrameStatus::Appended { .. } => {
+                self.consecutive_lost_sync = 0;
+                self.last_warning_at = None;
+                status.hint = ScrollHint::Scrolling;
+                status.lost_sync_active = false;
+            }
+            ScrollFrameStatus::Relocated => {
+                self.consecutive_lost_sync = 0;
+                self.last_warning_at = None;
+                status.hint = if status.frames_stitched > 1 {
+                    ScrollHint::Scrolling
+                } else {
+                    ScrollHint::Ready
+                };
+                status.lost_sync_active = false;
+            }
+            ScrollFrameStatus::NoMovement => {
+                self.consecutive_lost_sync = 0;
+                self.clear_stale_warning(status, now);
+            }
+            ScrollFrameStatus::LostSync => {
+                self.consecutive_lost_sync = self.consecutive_lost_sync.saturating_add(1);
+                if self.consecutive_lost_sync >= LOST_SYNC_DEBOUNCE_FRAMES {
+                    self.last_warning_at = Some(now);
+                    status.hint = ScrollHint::TooFast;
+                    status.lost_sync_active = true;
+                }
+            }
+            ScrollFrameStatus::MaxHeightReached => {
+                self.consecutive_lost_sync = 0;
+                self.last_warning_at = None;
+                status.hint = ScrollHint::MaxHeightReached;
+                status.lost_sync_active = false;
+            }
+        }
+    }
+
+    fn clear_stale_warning(&mut self, status: &mut ScrollStatus, now: Instant) {
+        if let Some(warn_at) = self.last_warning_at
+            && now.saturating_duration_since(warn_at) >= WARNING_AUTO_CLEAR_AFTER
+        {
+            if matches!(status.hint, ScrollHint::TooFast | ScrollHint::ScrolledUp) {
+                status.hint = if status.frames_stitched > 1 {
+                    ScrollHint::Scrolling
+                } else {
+                    ScrollHint::Ready
+                };
+                status.lost_sync_active = false;
+            }
+            self.consecutive_lost_sync = 0;
+            self.last_warning_at = None;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn simulate_engine_outcomes(
+    outcomes: &[(ScrollFrameStatus, u32)],
+) -> Vec<(ScrollHint, bool)> {
+    let mut tracker = ScrollEngineTracker::new();
+    let mut status = ScrollStatus {
+        width: 360,
+        height: 400,
+        frames_stitched: 0,
+        hint: ScrollHint::Ready,
+        lost_sync_active: false,
+        preview: None,
+    };
+    let now = Instant::now();
+    let mut history = Vec::with_capacity(outcomes.len());
+    for &(outcome, frames_stitched) in outcomes {
+        status.frames_stitched = frames_stitched;
+        tracker.apply_outcome(outcome, &mut status, now);
+        history.push((status.hint, status.lost_sync_active));
+    }
+    history
+}
+
 fn run_scroll_loop(
     shared: Arc<ScrollShared>,
     subscription: FrameSubscription,
@@ -211,8 +315,7 @@ fn run_scroll_loop(
     let mut last_preview_at = Instant::now();
     let mut preview_dirty = false;
     let mut has_preview = shared.status().preview.is_some();
-    let mut consecutive_lost_sync = 0u32;
-    let mut last_warning_at: Option<Instant> = None;
+    let mut tracker = ScrollEngineTracker::new();
 
     'ingest: loop {
         if shared.cancel_requested.load(Ordering::Acquire) {
@@ -235,20 +338,10 @@ fn run_scroll_loop(
                 }
             }
             Err(StreamRecvError::Timeout) => {
-                if let Some(warn_at) = last_warning_at
-                    && warn_at.elapsed() >= WARNING_AUTO_CLEAR_AFTER
-                {
+                let now = Instant::now();
+                if tracker.last_warning_at.is_some() {
                     let mut status = shared.status.lock().unwrap_or_else(|e| e.into_inner());
-                    if matches!(status.hint, ScrollHint::TooFast | ScrollHint::ScrolledUp) {
-                        status.hint = if status.frames_stitched > 1 {
-                            ScrollHint::Scrolling
-                        } else {
-                            ScrollHint::Ready
-                        };
-                        status.lost_sync_active = false;
-                    }
-                    consecutive_lost_sync = 0;
-                    last_warning_at = None;
+                    tracker.clear_stale_warning(&mut status, now);
                 }
                 if preview_dirty && last_preview_at.elapsed() >= PREVIEW_MIN_INTERVAL {
                     let preview = stitcher.render_tail_preview(PREVIEW_TARGET_W, PREVIEW_MAX_H);
@@ -309,50 +402,7 @@ fn run_scroll_loop(
             status.height = height;
             status.frames_stitched = frames_stitched;
 
-            match outcome {
-                ScrollFrameStatus::Initial => {
-                    consecutive_lost_sync = 0;
-                    last_warning_at = None;
-                    status.hint = ScrollHint::Ready;
-                    status.lost_sync_active = false;
-                }
-                ScrollFrameStatus::Appended { .. } => {
-                    consecutive_lost_sync = 0;
-                    last_warning_at = None;
-                    status.hint = ScrollHint::Scrolling;
-                    status.lost_sync_active = false;
-                }
-                ScrollFrameStatus::NoMovement => {
-                    consecutive_lost_sync = 0;
-                    if let Some(warn_at) = last_warning_at
-                        && warn_at.elapsed() >= WARNING_AUTO_CLEAR_AFTER
-                    {
-                        if matches!(status.hint, ScrollHint::TooFast | ScrollHint::ScrolledUp) {
-                            status.hint = if status.frames_stitched > 1 {
-                                ScrollHint::Scrolling
-                            } else {
-                                ScrollHint::Ready
-                            };
-                            status.lost_sync_active = false;
-                        }
-                        last_warning_at = None;
-                    }
-                }
-                ScrollFrameStatus::LostSync => {
-                    consecutive_lost_sync = consecutive_lost_sync.saturating_add(1);
-                    if consecutive_lost_sync >= LOST_SYNC_DEBOUNCE_FRAMES {
-                        last_warning_at = Some(Instant::now());
-                        status.hint = ScrollHint::TooFast;
-                        status.lost_sync_active = true;
-                    }
-                }
-                ScrollFrameStatus::MaxHeightReached => {
-                    consecutive_lost_sync = 0;
-                    last_warning_at = None;
-                    status.hint = ScrollHint::MaxHeightReached;
-                    status.lost_sync_active = false;
-                }
-            }
+            tracker.apply_outcome(outcome, &mut status, Instant::now());
 
             if let Some(preview) = new_preview {
                 status.preview = preview;

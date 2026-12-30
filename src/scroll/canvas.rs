@@ -2,6 +2,8 @@
 
 use crate::image_io::RgbaImage;
 
+use super::matcher::LumaSampling;
+
 /// Contiguous logical RGBA8 image assembled from four O(1)-updatable row bands:
 /// `[header_rows] + [top_body_rev (reversed)] + [bottom_body] + [footer_rows]`.
 pub(super) struct StitchedCanvas {
@@ -186,6 +188,51 @@ impl StitchedCanvas {
         if drain_footer {
             self.footer_rows.drain(..flush_bytes);
         }
+    }
+
+    /// Sample grayscale luma rows directly from logical dynamic body rows
+    /// `[start_row .. start_row + row_count)` using `sampling`, spanning across `top_body_rev`
+    /// and `bottom_body` without copying or materializing the full canvas.
+    pub(super) fn sample_dynamic_luma_range(
+        &self,
+        start_row: u32,
+        row_count: u32,
+        sampling: LumaSampling,
+    ) -> Vec<u8> {
+        let dyn_h = self.dynamic_body_height();
+        let clamped_start = start_row.min(dyn_h);
+        let clamped_end = clamped_start.saturating_add(row_count).min(dyn_h);
+        let actual_rows = (clamped_end - clamped_start) as usize;
+        if actual_rows == 0 || sampling.sampled_w == 0 || self.width == 0 {
+            return Vec::new();
+        }
+
+        let rb = self.row_bytes();
+        let top_h = self.top_body_rows();
+        let byte_start = sampling.x_start * 4;
+        let byte_end = sampling.x_end * 4;
+        let mut out = Vec::with_capacity(actual_rows * sampling.sampled_w);
+
+        for dyn_y in clamped_start..clamped_end {
+            let rgba_row = if dyn_y < top_h {
+                let rev_idx = (top_h - 1 - dyn_y) as usize;
+                let off = rev_idx * rb;
+                &self.top_body_rev[off..off + rb]
+            } else {
+                let bot_y = (dyn_y - top_h) as usize;
+                let off = bot_y * rb;
+                &self.bottom_body[off..off + rb]
+            };
+            let slice = &rgba_row[byte_start..byte_end];
+            for px in slice.as_chunks::<4>().0.iter().step_by(sampling.x_step) {
+                let luma =
+                    ((u32::from(px[0]) * 77 + u32::from(px[1]) * 150 + u32::from(px[2]) * 29 + 128)
+                        >> 8) as u8;
+                out.push(luma);
+            }
+        }
+        debug_assert_eq!(out.len(), actual_rows * sampling.sampled_w);
+        out
     }
 
     fn row_slice(

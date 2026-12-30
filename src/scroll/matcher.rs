@@ -324,7 +324,7 @@ pub(super) fn strip_mad(
     )
 }
 
-fn full_overlap_mad(
+pub(super) fn full_overlap_mad(
     prev_luma: &[u8],
     curr_luma: &[u8],
     sampled_w: usize,
