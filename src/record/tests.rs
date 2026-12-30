@@ -331,6 +331,17 @@ fn select_mp4_encoder_falls_back_from_nvenc_for_small_regions() {
 
 #[test]
 fn synthetic_end_to_end_mp4_and_gif_encoding_with_real_ffmpeg() {
+    if std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_err()
+    {
+        eprintln!("skipping real ffmpeg encoding test: ffmpeg not installed in PATH");
+        return;
+    }
+
     let tmp_dir = env::temp_dir().join(format!("scene-record-e2e-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).unwrap();

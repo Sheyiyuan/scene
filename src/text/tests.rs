@@ -81,12 +81,16 @@ fn embedded_misans_subsets_load_and_system_families_are_deduplicated_and_sorted(
     let mut engine = TextEngine::with_config(cfg.clone());
     assert_eq!(engine.font_config(), &cfg);
 
-    // Both embedded MiSans faces (Regular & Medium) must be loaded in fontdb.
+    // Both embedded MiSans faces (Regular: "MiSans", Medium: "MiSans Medium") must load in fontdb.
     let misans_faces = engine
         .font_system
         .db()
         .faces()
-        .filter(|f| f.families.iter().any(|(name, _)| name == "MiSans"))
+        .filter(|f| {
+            f.families
+                .iter()
+                .any(|(name, _)| name == "MiSans" || name == "MiSans Medium")
+        })
         .count();
     assert!(
         misans_faces >= 2,
