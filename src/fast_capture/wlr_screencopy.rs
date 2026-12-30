@@ -1,5 +1,5 @@
 //! Zero-prompt Wayland `zwlr_screencopy_manager_v1` static capture backend
-//! (wlroots, Hyprland, Sway, Niri, River, Labwc, COSMIC).
+//! (wlroots, Hyprland, Sway, Niri, River, Labwc).
 //!
 //! Uses a short-lived dedicated Wayland client connection so it never interferes with
 //! `DaemonState`'s main calloop event queue and fails fast (< 2 ms) when the compositor does
@@ -45,13 +45,13 @@ struct ShmBufferDesc {
     stride: u32,
 }
 
-struct CapturedOutputMeta {
-    name: String,
-    rect: MonitorRect,
-    logical_w: u32,
-    logical_h: u32,
-    scale: Option<f64>,
-    transform: wl_output::Transform,
+pub(super) struct CapturedOutputMeta {
+    pub(super) name: String,
+    pub(super) rect: MonitorRect,
+    pub(super) logical_w: u32,
+    pub(super) logical_h: u32,
+    pub(super) scale: Option<f64>,
+    pub(super) transform: wl_output::Transform,
 }
 
 struct PendingFrame {
@@ -197,7 +197,7 @@ fn choose_preferred_buffer(candidates: &[ShmBufferDesc]) -> Option<ShmBufferDesc
         .map(|(_, desc)| desc)
 }
 
-fn collect_captured_output_meta(
+pub(super) fn collect_captured_output_meta(
     info: &smithay_client_toolkit::output::OutputInfo,
 ) -> CapturedOutputMeta {
     let (x, y) = info.logical_position.unwrap_or(info.location);
@@ -261,7 +261,7 @@ fn should_apply_transform(
     true
 }
 
-fn match_output_target(
+pub(super) fn match_output_target(
     meta: &CapturedOutputMeta,
     targets: &[FastOutputTarget],
     used: &mut [bool],

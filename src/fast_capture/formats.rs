@@ -279,7 +279,8 @@ pub fn qimage_buffer_to_rgba(
 }
 
 /// Priority rank (lower is more preferred) for selecting a `wl_shm::Format` offered by
-/// `zwlr_screencopy_frame_v1::Event::Buffer`. Returns `None` for unsupported formats.
+/// `ext_image_copy_capture_session_v1::Event::ShmFormat` or `zwlr_screencopy_frame_v1::Event::Buffer`.
+/// Returns `None` for unsupported formats.
 pub fn wl_shm_format_priority(format: wl_shm::Format) -> Option<u8> {
     match format {
         wl_shm::Format::Xrgb8888 => Some(0),

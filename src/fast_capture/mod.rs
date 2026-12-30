@@ -1,12 +1,14 @@
 //! Zero-prompt static screenshot capture fast-path router.
 //!
 //! Priority order (when `[capture] backend = "auto"`):
-//! 1. `zwlr_screencopy_manager_v1` (wlroots / Hyprland / Sway / Niri / COSMIC)
-//! 2. `org.kde.KWin.ScreenShot2` (KDE Plasma 6)
-//! 3. Automatic fallback to the existing XDG Desktop Portal `ScreenCast` PipeWire session.
+//! 1. `ext_image_copy_capture_manager_v1` (official Wayland standard: COSMIC 1.0, newer Niri / Hyprland / wlroots / KWin)
+//! 2. `zwlr_screencopy_manager_v1` (Sway / Labwc / Hyprland / Niri / wlroots)
+//! 3. `org.kde.KWin.ScreenShot2` (KDE Plasma 6)
+//! 4. Automatic fallback to the existing XDG Desktop Portal `ScreenCast` PipeWire session.
 //!
 //! Recording, scroll capture, and live mode remain on PipeWire (`CaptureSession`).
 
+pub mod ext_image_copy;
 pub mod formats;
 pub mod kwin_screenshot2;
 pub mod wlr_screencopy;
@@ -44,7 +46,9 @@ pub enum FastCaptureError {
 /// Active static screenshot capture backend selected by [`FastCaptureRouter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StaticCaptureBackend {
-    /// Wayland `zwlr_screencopy_manager_v1` SHM frame copy.
+    /// Official Wayland `ext_image_copy_capture_manager_v1` SHM frame copy.
+    ExtImageCopy,
+    /// Legacy Wayland `zwlr_screencopy_manager_v1` SHM frame copy.
     WlrScreencopy,
     /// KDE Plasma 6 `org.kde.KWin.ScreenShot2` D-Bus screenshot interface.
     KwinScreenShot2,
@@ -56,6 +60,7 @@ impl StaticCaptureBackend {
     /// Human-readable backend label used in daemon diagnostics.
     pub fn label(self) -> &'static str {
         match self {
+            Self::ExtImageCopy => "ext-image-copy-capture",
             Self::WlrScreencopy => "wlr-screencopy",
             Self::KwinScreenShot2 => "KWin ScreenShot2",
             Self::ScreenCast => "ScreenCast",
@@ -95,8 +100,10 @@ pub struct FastDisplayFrame {
 /// (or to `ScreenCast`) incurs zero repeated probing overhead or D-Bus spam.
 #[derive(Debug, Default)]
 pub struct FastCaptureRouter {
+    ext_unavailable: bool,
     wlr_unavailable: bool,
     kwin_unavailable: bool,
+    ext_logged_unavailable: bool,
     wlr_logged_unavailable: bool,
     kwin_logged_unavailable: bool,
     last_backend: Option<StaticCaptureBackend>,
@@ -110,8 +117,10 @@ impl FastCaptureRouter {
 
     /// Clear cached backend availability hints (e.g. on explicit `scene reauth`).
     pub fn reset_cache(&mut self) {
+        self.ext_unavailable = false;
         self.wlr_unavailable = false;
         self.kwin_unavailable = false;
+        self.ext_logged_unavailable = false;
         self.wlr_logged_unavailable = false;
         self.kwin_logged_unavailable = false;
         self.last_backend = None;
@@ -136,21 +145,24 @@ impl FastCaptureRouter {
             outputs,
             show_cursor,
             preference,
+            ext_image_copy::capture_outputs,
             wlr_screencopy::capture_outputs,
             kwin_screenshot2::capture_outputs,
         )
     }
 
     /// Internal testable router accepting injectable backend capture callbacks.
-    pub(crate) fn capture_static_with<FWlr, FKwin>(
+    pub(crate) fn capture_static_with<FExt, FWlr, FKwin>(
         &mut self,
         outputs: &[FastOutputTarget],
         show_cursor: bool,
         preference: CaptureBackendPreference,
+        try_ext: FExt,
         try_wlr: FWlr,
         try_kwin: FKwin,
     ) -> Option<(StaticCaptureBackend, Vec<FastDisplayFrame>)>
     where
+        FExt: FnOnce(&[FastOutputTarget], bool) -> Result<Vec<FastDisplayFrame>, FastCaptureError>,
         FWlr: FnOnce(&[FastOutputTarget], bool) -> Result<Vec<FastDisplayFrame>, FastCaptureError>,
         FKwin: FnOnce(&[FastOutputTarget], bool) -> Result<Vec<FastDisplayFrame>, FastCaptureError>,
     {
@@ -158,6 +170,10 @@ impl FastCaptureRouter {
             return None;
         }
 
+        let allow_ext = matches!(
+            preference,
+            CaptureBackendPreference::Auto | CaptureBackendPreference::Ext
+        );
         let allow_wlr = matches!(
             preference,
             CaptureBackendPreference::Auto | CaptureBackendPreference::Wlr
@@ -166,6 +182,39 @@ impl FastCaptureRouter {
             preference,
             CaptureBackendPreference::Auto | CaptureBackendPreference::Kwin
         );
+
+        if allow_ext && !self.ext_unavailable {
+            match try_ext(outputs, show_cursor) {
+                Ok(frames) if !frames.is_empty() => {
+                    self.record_success(
+                        StaticCaptureBackend::ExtImageCopy,
+                        frames.len(),
+                        show_cursor,
+                    );
+                    return Some((StaticCaptureBackend::ExtImageCopy, frames));
+                }
+                Ok(_) => {
+                    eprintln!("scene: ext-image-copy-capture returned 0 frames, falling back");
+                }
+                Err(FastCaptureError::Unavailable(reason)) => {
+                    self.ext_unavailable = true;
+                    if !self.ext_logged_unavailable {
+                        self.ext_logged_unavailable = true;
+                        let next = if allow_wlr && !self.wlr_unavailable {
+                            "trying wlr-screencopy"
+                        } else if allow_kwin && !self.kwin_unavailable {
+                            "trying KWin ScreenShot2"
+                        } else {
+                            "falling back to ScreenCast"
+                        };
+                        eprintln!("scene: ext-image-copy-capture unavailable ({reason}), {next}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("scene: ext-image-copy-capture failed ({err}), falling back");
+                }
+            }
+        }
 
         if allow_wlr && !self.wlr_unavailable {
             match try_wlr(outputs, show_cursor) {

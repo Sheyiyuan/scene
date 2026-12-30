@@ -74,13 +74,15 @@ pub enum ThemePreference {
     Light,
 }
 
-/// Preferred static screenshot capture backend (`"auto"`, `"wlr"`, `"kwin"`, or `"portal"`).
+/// Preferred static screenshot capture backend (`"auto"`, `"ext"`, `"wlr"`, `"kwin"`, or `"portal"`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CaptureBackendPreference {
-    /// Automatic priority routing: `zwlr_screencopy_manager_v1` -> `org.kde.KWin.ScreenShot2` -> `ScreenCast`.
+    /// Automatic priority routing: `ext_image_copy_capture_manager_v1` -> `zwlr_screencopy_manager_v1` -> `org.kde.KWin.ScreenShot2` -> `ScreenCast`.
     #[default]
     Auto,
+    /// Prefer `ext_image_copy_capture_manager_v1`, falling back to `ScreenCast` if unavailable.
+    Ext,
     /// Prefer `zwlr_screencopy_manager_v1`, falling back to `ScreenCast` if unavailable.
     Wlr,
     /// Prefer `org.kde.KWin.ScreenShot2`, falling back to `ScreenCast` if unavailable.
@@ -95,7 +97,7 @@ pub enum CaptureBackendPreference {
 pub struct CaptureConfig {
     /// Whether static screenshots include the system mouse cursor (default `false`).
     pub show_cursor: bool,
-    /// Static capture backend preference (`"auto"`, `"wlr"`, `"kwin"`, or `"portal"`).
+    /// Static capture backend preference (`"auto"`, `"ext"`, `"wlr"`, `"kwin"`, or `"portal"`).
     pub backend: CaptureBackendPreference,
 }
 
@@ -468,6 +470,9 @@ mod tests {
     fn parse_capture_backend_preference_and_defaults() {
         let def = AppConfig::from_toml_str("").unwrap();
         assert_eq!(def.capture.backend, CaptureBackendPreference::Auto);
+
+        let ext = AppConfig::from_toml_str("[capture]\nbackend = \"ext\"\n").unwrap();
+        assert_eq!(ext.capture.backend, CaptureBackendPreference::Ext);
 
         let wlr = AppConfig::from_toml_str("[capture]\nbackend = \"wlr\"\n").unwrap();
         assert_eq!(wlr.capture.backend, CaptureBackendPreference::Wlr);

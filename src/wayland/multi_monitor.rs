@@ -118,7 +118,8 @@ impl DaemonState {
 
     /// Capture static full-resolution frames across all displays.
     ///
-    /// Tries zero-prompt fast capture (`zwlr_screencopy_manager_v1` -> `org.kde.KWin.ScreenShot2`)
+    /// Tries zero-prompt fast capture (`ext_image_copy_capture_manager_v1` ->
+    /// `zwlr_screencopy_manager_v1` -> `org.kde.KWin.ScreenShot2`)
     /// first according to `[capture] backend`, and seamlessly falls back to the persistent
     /// `ScreenCast` PipeWire session when fast capture is unavailable or disabled.
     pub(super) fn capture_static_slices(

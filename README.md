@@ -37,7 +37,7 @@
 
 ## 核心特性
 
-- **截下想要的画面，尽量不再弹窗。** 静态截屏自动按 `zwlr_screencopy`（wlroots 系）→ `org.kde.KWin.ScreenShot2`（KDE Plasma 6）→ XDG Portal `ScreenCast` 路由；支持多屏 1:1 物理分辨率渲染、悬停智能吸附窗口、8 句柄拖拽、方向键 1px 微调与 0–15 秒延时重截。
+- **截下想要的画面，尽量不再弹窗。** 静态截屏自动按 `ext-image-copy-capture-v1`（COSMIC / Hyprland 等现代合成器）→ `zwlr_screencopy`（Sway / Niri / Labwc）→ `org.kde.KWin.ScreenShot2`（KDE Plasma 6）→ XDG Portal `ScreenCast` 四级路由；支持多屏 1:1 物理分辨率渲染、悬停智能吸附窗口、8 句柄拖拽、方向键 1px 微调与 0–15 秒延时重截。
 - **单行恒宽、亮暗自适应的克制界面。** 跟随系统 XDG Portal `color-scheme` 自动切换深浅双主题；`384 × 38` 三态恒宽主控条（拍照 / 录屏 / 长截图）零宽度跳变，批注工具栏采用 Spectacle 式对侧分离布局。
 - **上下双向高刷滚动长截图。** 直接贴合显示器原生刷新率采帧（最高 240Hz），支持从页面中间先上后下自由回滚拼接、自动剥离吸顶/吸底固定栏、周期纹理二义性拒识与失步自动重定位，选区内部 100% 滚轮穿透。
 - **无损矢量批注与原生中文输入法。** 内置 10 种矢量图元（矩形、椭圆、直线、箭头、画笔、荧光笔、自动序号、马赛克、引出式放大镜、多行文本），支持 64 步撤销/重做、严格画家顺序合成（马赛克与放大镜互不穿帮）、画布边界裁剪与 Fcitx5 候选框精准跟随。
@@ -53,7 +53,8 @@
 | 合成器 / 桌面 | 静态截屏通道 | 免弹窗条件 | 录屏 / 长截图 / Live 模式 |
 | :--- | :--- | :--- | :--- |
 | **KDE Plasma 6 (KWin)** | `org.kde.KWin.ScreenShot2` | 使用 `./install.sh --system` 将二进制与带 `X-KDE-DBUS-Restricted-Interfaces` 的 `.desktop` 安装到系统目录；未安装时自动降级 PipeWire | XDG Portal `ScreenCast` + PipeWire（保存 `restore_token` 后免重复确认） |
-| **Hyprland / Sway / Niri / COSMIC** | `zwlr_screencopy_manager_v1` | 开箱即用，无需系统级安装 | XDG Portal `ScreenCast` + PipeWire |
+| **COSMIC 1.0 / Hyprland** | `ext_image_copy_capture_manager_v1` | 开箱即用，无需系统级安装（经 Arch KVM 实机验证） | XDG Portal `ScreenCast` + PipeWire |
+| **Sway / Niri / Labwc** | `zwlr_screencopy_manager_v1` | 开箱即用，无需系统级安装（经 Arch KVM 实机验证） | XDG Portal `ScreenCast` + PipeWire |
 | **其他支持 `wlr-layer-shell` 的 Wayland 环境** | XDG Portal `ScreenCast` | 首次授权勾选记住权限后自动复用令牌 | XDG Portal `ScreenCast` + PipeWire |
 
 > [!NOTE]
@@ -231,7 +232,7 @@ theme = "auto" # "auto" | "dark" | "light"
 
 [capture]
 show_cursor = false
-backend = "auto" # "auto" | "wlr" | "kwin" | "portal"
+backend = "auto" # "auto" | "ext" | "wlr" | "kwin" | "portal"
 
 [record]
 format = "mp4"

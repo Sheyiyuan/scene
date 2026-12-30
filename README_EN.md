@@ -37,7 +37,7 @@
 
 ## Features
 
-- **Zero-prompt HiDPI static capture.** Routes static screenshots automatically through `zwlr_screencopy_manager_v1` (wlroots) -> `org.kde.KWin.ScreenShot2` (KDE Plasma 6) -> XDG Portal `ScreenCast` fallback, with 1:1 physical-pixel rendering, window hover-snapping, 8-handle resize, 1px arrow nudging, and 0–15s delayed recapture.
+- **Zero-prompt HiDPI static capture.** Routes static screenshots automatically through `ext-image-copy-capture-v1` (COSMIC / Hyprland) -> `zwlr_screencopy_manager_v1` (Sway / Niri / Labwc) -> `org.kde.KWin.ScreenShot2` (KDE Plasma 6) -> XDG Portal `ScreenCast` fallback, with 1:1 physical-pixel rendering, window hover-snapping, 8-handle resize, 1px arrow nudging, and 0–15s delayed recapture.
 - **Restrained dual-theme UI.** Automatically follows XDG Desktop Portal `color-scheme` (dark/light), built around a constant-width `384 × 38` 3-mode `CaptureDeck` (`Photo` / `Record` / `Scroll`) with zero layout shift and Spectacle-style opposite-side `AnnotationPalette`.
 - **High-refresh-rate bidirectional scroll capture.** Subscribes to native display refresh rates (up to 240Hz) with an O(1) bidirectional stitching canvas, sticky header/footer deduplication, ambiguity rejection, `CanvasWindow` relocation resync, and full click-through scroll pass-through.
 - **Non-destructive vector annotation & native CJK IME.** 10 vector primitives (Rect, Ellipse, Line, Arrow, Pen, Highlighter, Step Badge, Mosaic, Callout Loupe, Multiline Text) with 64-step Undo/Redo, true painter's-order compositing for Mosaic and Loupe, strict canvas-bounds clipping, zero drift across resize/zoom, and `zwp_text_input_v3` Fcitx5 tracking.
@@ -53,7 +53,8 @@
 | Compositor / Desktop | Static Capture Fast-Path | Zero-Prompt Requirement | Recording / Scroll / Live |
 | :--- | :--- | :--- | :--- |
 | **KDE Plasma 6 (KWin)** | `org.kde.KWin.ScreenShot2` | Install system-wide via `./install.sh --system` (`/usr/share/applications/` with `X-KDE-DBUS-Restricted-Interfaces`); falls back to PipeWire otherwise | XDG Portal `ScreenCast` + PipeWire (`restore_token` persisted) |
-| **Hyprland / Sway / Niri / COSMIC** | `zwlr_screencopy_manager_v1` | Works out of the box (no system install needed) | XDG Portal `ScreenCast` + PipeWire |
+| **COSMIC 1.0 / Hyprland** | `ext_image_copy_capture_manager_v1` | Works out of the box (verified in Arch KVM VM) | XDG Portal `ScreenCast` + PipeWire |
+| **Sway / Niri / Labwc** | `zwlr_screencopy_manager_v1` | Works out of the box (verified in Arch KVM VM) | XDG Portal `ScreenCast` + PipeWire |
 | **Other `wlr-layer-shell` compositors** | XDG Portal `ScreenCast` | Remember permission on first portal prompt | XDG Portal `ScreenCast` + PipeWire |
 
 > [!NOTE]
@@ -151,7 +152,7 @@ theme = "auto" # "auto" | "dark" | "light"
 
 [capture]
 show_cursor = false
-backend = "auto" # "auto" | "wlr" | "kwin" | "portal"
+backend = "auto" # "auto" | "ext" | "wlr" | "kwin" | "portal"
 
 [record]
 format = "mp4"

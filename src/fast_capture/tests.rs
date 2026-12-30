@@ -10,6 +10,7 @@ use crate::{config::CaptureBackendPreference, geometry::MonitorRect, image_io::R
 
 use super::{
     FastCaptureError, FastCaptureRouter, FastDisplayFrame, FastOutputTarget, StaticCaptureBackend,
+    ext_image_copy::choose_preferred_shm_format,
     formats::{
         QIMAGE_FORMAT_A2BGR30_PREMULTIPLIED, QIMAGE_FORMAT_A2RGB30_PREMULTIPLIED,
         QIMAGE_FORMAT_ARGB32, QIMAGE_FORMAT_ARGB32_PREMULTIPLIED, QIMAGE_FORMAT_BGR30,
@@ -330,20 +331,48 @@ fn apply_output_transform_all_orientations() {
 }
 
 #[test]
+fn ext_image_copy_shm_format_selection_prefers_supported_formats() {
+    assert_eq!(choose_preferred_shm_format(&[]), None);
+    assert_eq!(choose_preferred_shm_format(&[wl_shm::Format::Rgb565]), None);
+    assert_eq!(
+        choose_preferred_shm_format(&[
+            wl_shm::Format::Rgb565,
+            wl_shm::Format::Abgr2101010,
+            wl_shm::Format::Abgr8888,
+            wl_shm::Format::Argb8888,
+        ]),
+        Some(wl_shm::Format::Argb8888)
+    );
+    assert_eq!(
+        choose_preferred_shm_format(&[wl_shm::Format::Abgr8888, wl_shm::Format::Xrgb8888]),
+        Some(wl_shm::Format::Xrgb8888)
+    );
+}
+
+#[test]
 fn router_priority_caching_preferences_and_reset() {
     let targets = [dummy_target()];
+    let ext_calls = AtomicUsize::new(0);
     let wlr_calls = AtomicUsize::new(0);
     let kwin_calls = AtomicUsize::new(0);
     let mut router = FastCaptureRouter::new();
 
-    // 1. Auto: wlr unavailable -> falls through to KWin and caches wlr_unavailable.
+    // 1. Auto: ext unavailable -> wlr unavailable -> falls through to KWin and caches both.
     let res = router.capture_static_with(
         &targets,
         false,
         CaptureBackendPreference::Auto,
         |_, _| {
+            ext_calls.fetch_add(1, Ordering::SeqCst);
+            Err(FastCaptureError::Unavailable(
+                "ext not advertised".to_owned(),
+            ))
+        },
+        |_, _| {
             wlr_calls.fetch_add(1, Ordering::SeqCst);
-            Err(FastCaptureError::Unavailable("not advertised".to_owned()))
+            Err(FastCaptureError::Unavailable(
+                "wlr not advertised".to_owned(),
+            ))
         },
         |_, _| {
             kwin_calls.fetch_add(1, Ordering::SeqCst);
@@ -358,14 +387,19 @@ fn router_priority_caching_preferences_and_reset() {
         router.last_backend(),
         Some(StaticCaptureBackend::KwinScreenShot2)
     );
+    assert_eq!(ext_calls.load(Ordering::SeqCst), 1);
     assert_eq!(wlr_calls.load(Ordering::SeqCst), 1);
     assert_eq!(kwin_calls.load(Ordering::SeqCst), 1);
 
-    // 2. Second Auto call skips wlr completely (0ms overhead) and calls KWin directly.
+    // 2. Second Auto call skips both ext and wlr completely (0ms overhead) and calls KWin directly.
     let res2 = router.capture_static_with(
         &targets,
         true,
         CaptureBackendPreference::Auto,
+        |_, _| {
+            ext_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![dummy_frame(0)])
+        },
         |_, _| {
             wlr_calls.fetch_add(1, Ordering::SeqCst);
             Ok(vec![dummy_frame(0)])
@@ -379,6 +413,7 @@ fn router_priority_caching_preferences_and_reset() {
         res2.map(|(b, _)| b),
         Some(StaticCaptureBackend::KwinScreenShot2)
     );
+    assert_eq!(ext_calls.load(Ordering::SeqCst), 1);
     assert_eq!(wlr_calls.load(Ordering::SeqCst), 1);
     assert_eq!(kwin_calls.load(Ordering::SeqCst), 2);
 
@@ -387,6 +422,10 @@ fn router_priority_caching_preferences_and_reset() {
         &targets,
         false,
         CaptureBackendPreference::Portal,
+        |_, _| {
+            ext_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![dummy_frame(0)])
+        },
         |_, _| {
             wlr_calls.fetch_add(1, Ordering::SeqCst);
             Ok(vec![dummy_frame(0)])
@@ -397,15 +436,20 @@ fn router_priority_caching_preferences_and_reset() {
         },
     );
     assert!(res_portal.is_none());
+    assert_eq!(ext_calls.load(Ordering::SeqCst), 1);
     assert_eq!(wlr_calls.load(Ordering::SeqCst), 1);
     assert_eq!(kwin_calls.load(Ordering::SeqCst), 2);
 
-    // 4. reset_cache() re-enables wlr probing; wlr now wins priority over KWin.
+    // 4. reset_cache() re-enables ext probing; ext now wins priority over wlr and KWin.
     router.reset_cache();
     let res3 = router.capture_static_with(
         &targets,
         false,
         CaptureBackendPreference::Auto,
+        |_, _| {
+            ext_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![dummy_frame(0)])
+        },
         |_, _| {
             wlr_calls.fetch_add(1, Ordering::SeqCst);
             Ok(vec![dummy_frame(0)])
@@ -417,16 +461,90 @@ fn router_priority_caching_preferences_and_reset() {
     );
     assert_eq!(
         res3.map(|(b, _)| b),
+        Some(StaticCaptureBackend::ExtImageCopy)
+    );
+    assert_eq!(
+        StaticCaptureBackend::ExtImageCopy.label(),
+        "ext-image-copy-capture"
+    );
+    assert_eq!(ext_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(wlr_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(kwin_calls.load(Ordering::SeqCst), 2);
+
+    // 5. Auto: transient ext failure falls through to wlr without caching ext_unavailable.
+    let res4 = router.capture_static_with(
+        &targets,
+        false,
+        CaptureBackendPreference::Auto,
+        |_, _| {
+            ext_calls.fetch_add(1, Ordering::SeqCst);
+            Err(FastCaptureError::Failed("session stopped".to_owned()))
+        },
+        |_, _| {
+            wlr_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![dummy_frame(0)])
+        },
+        |_, _| {
+            kwin_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![dummy_frame(0)])
+        },
+    );
+    assert_eq!(
+        res4.map(|(b, _)| b),
         Some(StaticCaptureBackend::WlrScreencopy)
     );
+    assert_eq!(ext_calls.load(Ordering::SeqCst), 3);
     assert_eq!(wlr_calls.load(Ordering::SeqCst), 2);
     assert_eq!(kwin_calls.load(Ordering::SeqCst), 2);
 
-    // 5. Explicit Kwin preference skips wlr even when wlr is available.
+    // 6. Explicit Ext preference skips wlr/kwin and caches ext_unavailable on Unavailable.
+    let res_ext_only = router.capture_static_with(
+        &targets,
+        false,
+        CaptureBackendPreference::Ext,
+        |_, _| {
+            ext_calls.fetch_add(1, Ordering::SeqCst);
+            Err(FastCaptureError::Unavailable("not advertised".to_owned()))
+        },
+        |_, _| {
+            wlr_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![dummy_frame(0)])
+        },
+        |_, _| {
+            kwin_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![dummy_frame(0)])
+        },
+    );
+    assert!(res_ext_only.is_none());
+    assert_eq!(ext_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(wlr_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(kwin_calls.load(Ordering::SeqCst), 2);
+
+    // Subsequent Ext call incurs 0 probes due to cached ext_unavailable.
+    let res_ext_cached = router.capture_static_with(
+        &targets,
+        false,
+        CaptureBackendPreference::Ext,
+        |_, _| {
+            ext_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![dummy_frame(0)])
+        },
+        |_, _| Ok(vec![dummy_frame(0)]),
+        |_, _| Ok(vec![dummy_frame(0)]),
+    );
+    assert!(res_ext_cached.is_none());
+    assert_eq!(ext_calls.load(Ordering::SeqCst), 4);
+
+    // 7. Explicit Kwin preference skips ext and wlr even when available.
+    router.reset_cache();
     let res_kwin_only = router.capture_static_with(
         &targets,
         false,
         CaptureBackendPreference::Kwin,
+        |_, _| {
+            ext_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![dummy_frame(0)])
+        },
         |_, _| {
             wlr_calls.fetch_add(1, Ordering::SeqCst);
             Ok(vec![dummy_frame(0)])
@@ -437,14 +555,16 @@ fn router_priority_caching_preferences_and_reset() {
         },
     );
     assert!(res_kwin_only.is_none());
+    assert_eq!(ext_calls.load(Ordering::SeqCst), 4);
     assert_eq!(wlr_calls.load(Ordering::SeqCst), 2);
     assert_eq!(kwin_calls.load(Ordering::SeqCst), 3);
 
-    // 6. KWin Unauthorized is cached: subsequent Kwin calls incur 0 D-Bus calls.
+    // 8. KWin Unauthorized is cached: subsequent Kwin calls incur 0 D-Bus calls.
     let res_kwin_cached = router.capture_static_with(
         &targets,
         false,
         CaptureBackendPreference::Kwin,
+        |_, _| Ok(vec![dummy_frame(0)]),
         |_, _| Ok(vec![dummy_frame(0)]),
         |_, _| {
             kwin_calls.fetch_add(1, Ordering::SeqCst);
@@ -453,6 +573,18 @@ fn router_priority_caching_preferences_and_reset() {
     );
     assert!(res_kwin_cached.is_none());
     assert_eq!(kwin_calls.load(Ordering::SeqCst), 3);
+
+    // 9. When all three fast backends are unavailable, Auto returns None (ScreenCast fallback).
+    router.reset_cache();
+    let res_all_unavail = router.capture_static_with(
+        &targets,
+        false,
+        CaptureBackendPreference::Auto,
+        |_, _| Err(FastCaptureError::Unavailable("no ext".to_owned())),
+        |_, _| Err(FastCaptureError::Unavailable("no wlr".to_owned())),
+        |_, _| Err(FastCaptureError::Unavailable("no kwin".to_owned())),
+    );
+    assert!(res_all_unavail.is_none());
 }
 
 #[test]
