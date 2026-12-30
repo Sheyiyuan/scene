@@ -10,7 +10,7 @@ use smithay_client_toolkit::{
     shell::WaylandSurface,
 };
 
-use crate::{geometry::RectI, record::RecordFormat};
+use crate::{geometry::RectI, image_io::logical_rect_to_physical_bounds, record::RecordFormat};
 
 use super::{RecordHud, RecordHudHit};
 
@@ -59,17 +59,70 @@ impl HudHitItem {
     }
 }
 
-/// Logical transparent safety gap between `rect` and the inner edge of the outer border so
-/// fractional Wayland scales (e.g. 1.3x) and compositor subpixel rounding can never bleed border
-/// pixels into the PipeWire crop region.
-pub const BORDER_OUTSET_GAP: f32 = 2.0;
+/// Constant physical-pixel safety moat between the PipeWire crop boundary and the inner edge of
+/// the outer capture border. Because the border is computed from the exact same
+/// `logical_rect_to_physical_bounds` authority as PipeWire cropping and rasterized on integer
+/// physical pixels (`Transform::identity()`), 1 physical pixel cleanly prevents compositor edge
+/// bleed across every scale (`1.0x`, `1.25x`, `1.3x`, `1.5x`, `2.0x`, `3.0x`) without widening
+/// into a loose gap on HiDPI monitors.
+pub const BORDER_PHYSICAL_SAFETY_PX: u32 = 1;
+
+/// Compute the 4 outer-only border strips (`top`, `bottom`, `left`, `right`) directly in integer
+/// **physical pixel** space from the exact same `logical_rect_to_physical_bounds` authority used
+/// by PipeWire cropping, separated by a constant [`BORDER_PHYSICAL_SAFETY_PX`] (1 physical px)
+/// transparent moat.
+pub fn compute_physical_outer_border_strips(
+    rect: RectI,
+    logical_w: u32,
+    logical_h: u32,
+    phys_w: u32,
+    phys_h: u32,
+    thickness_logical: f32,
+    scale: f32,
+) -> [Option<(f32, f32, f32, f32)>; 4] {
+    if rect.is_empty()
+        || logical_w == 0
+        || logical_h == 0
+        || phys_w == 0
+        || phys_h == 0
+        || thickness_logical <= 0.0
+    {
+        return [None, None, None, None];
+    }
+
+    let Some((px0, py0, px1, py1)) =
+        logical_rect_to_physical_bounds(phys_w, phys_h, logical_w, logical_h, rect)
+    else {
+        return [None, None, None, None];
+    };
+
+    let gap = BORDER_PHYSICAL_SAFETY_PX;
+    let thick_px = (thickness_logical * scale.max(0.5)).round().max(1.0) as u32;
+
+    let inner_x0 = px0.saturating_sub(gap);
+    let inner_x1 = px1.saturating_add(gap).min(phys_w);
+    let inner_y0 = py0.saturating_sub(gap);
+    let inner_y1 = py1.saturating_add(gap).min(phys_h);
+
+    let outer_x0 = inner_x0.saturating_sub(thick_px);
+    let outer_x1 = inner_x1.saturating_add(thick_px).min(phys_w);
+    let outer_y0 = inner_y0.saturating_sub(thick_px);
+    let outer_y1 = inner_y1.saturating_add(thick_px).min(phys_h);
+
+    let make_strip = |x0: u32, y0: u32, x1: u32, y1: u32| {
+        (x1 > x0 && y1 > y0).then_some((x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32))
+    };
+
+    [
+        make_strip(outer_x0, outer_y0, outer_x1, inner_y0),
+        make_strip(outer_x0, inner_y1, outer_x1, outer_y1),
+        make_strip(outer_x0, inner_y0, inner_x0, inner_y1),
+        make_strip(inner_x1, inner_y0, outer_x1, inner_y1),
+    ]
+}
 
 /// Compute the 4 outer-only border strips (`top`, `bottom`, `left`, `right`) strictly outside
-/// `rect` with a [`BORDER_OUTSET_GAP`] transparent buffer, clamped to `(bounds_w, bounds_h)`.
-///
-/// Every returned `(x, y, w, h)` lies at least `BORDER_OUTSET_GAP` logical px outside
-/// `[rect.x, rect.right()) × [rect.y, rect.bottom())`, guaranteeing zero border pixels ever
-/// bleed into recorded video or stitched scroll captures even under fractional scaling.
+/// `rect` in logical coordinates, clamped to `(bounds_w, bounds_h)`.
 pub fn compute_outer_border_strips(
     rect: RectI,
     bounds_w: u32,
@@ -87,16 +140,10 @@ pub fn compute_outer_border_strips(
     let rx2 = (rect.right() as f32).clamp(rx, bw);
     let ry2 = (rect.bottom() as f32).clamp(ry, bh);
 
-    let gap = BORDER_OUTSET_GAP;
-    let inner_x0 = (rx - gap).max(0.0);
-    let inner_x1 = (rx2 + gap).min(bw);
-    let inner_y0 = (ry - gap).max(0.0);
-    let inner_y1 = (ry2 + gap).min(bh);
-
-    let outer_x0 = (inner_x0 - thickness).max(0.0);
-    let outer_x1 = (inner_x1 + thickness).min(bw);
-    let outer_y0 = (inner_y0 - thickness).max(0.0);
-    let outer_y1 = (inner_y1 + thickness).min(bh);
+    let outer_x0 = (rx - thickness).max(0.0);
+    let outer_x1 = (rx2 + thickness).min(bw);
+    let outer_y0 = (ry - thickness).max(0.0);
+    let outer_y1 = (ry2 + thickness).min(bh);
 
     let make_strip = |x0: f32, y0: f32, x1: f32, y1: f32| {
         let w = x1 - x0;
@@ -105,16 +152,18 @@ pub fn compute_outer_border_strips(
     };
 
     [
-        make_strip(outer_x0, outer_y0, outer_x1, inner_y0),
-        make_strip(outer_x0, inner_y1, outer_x1, outer_y1),
-        make_strip(outer_x0, inner_y0, inner_x0, inner_y1),
-        make_strip(inner_x1, inner_y0, outer_x1, inner_y1),
+        make_strip(outer_x0, outer_y0, outer_x1, ry),
+        make_strip(outer_x0, ry2, outer_x1, outer_y1),
+        make_strip(outer_x0, ry, rx, ry2),
+        make_strip(rx2, ry, outer_x1, ry2),
     ]
 }
 
-/// Pure computed logical layout for the recording HUD border and `332 × 38` control capsule.
+/// Pure computed logical layout for the recording HUD border and `358 × 38` control capsule.
 #[derive(Debug, Clone)]
 pub struct RecordHudLayout {
+    pub rect: RectI,
+    pub logical_bounds: (u32, u32),
     pub border_strips: [Option<(f32, f32, f32, f32)>; 4],
     pub capsule_rect: (f32, f32, f32, f32),
     pub dot_center: (f32, f32),
@@ -269,6 +318,8 @@ impl RecordHudLayout {
         }
 
         Self {
+            rect,
+            logical_bounds: (bounds_w, bounds_h),
             border_strips,
             capsule_rect: (cx, cy, cw, ch),
             dot_center,

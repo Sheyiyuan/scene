@@ -72,7 +72,6 @@ impl ScrollHudLayout {
 
     fn draw_border(&self, pixmap: &mut Pixmap, chrome: ScrollHudChromeState<'_>, scale: f32) {
         let pal = theme::palette();
-        let xf = Transform::from_scale(scale, scale);
         let warning = matches!(
             chrome.hint,
             ScrollHint::TooFast | ScrollHint::MaxHeightReached
@@ -93,16 +92,35 @@ impl ScrollHudLayout {
             )
         };
 
+        let outer_strips = crate::wayland::record_hud::compute_physical_outer_border_strips(
+            self.rect,
+            self.logical_bounds.0,
+            self.logical_bounds.1,
+            pixmap.width(),
+            pixmap.height(),
+            super::layout::BORDER_OUTER_PX,
+            scale,
+        );
+        let inner_strips = crate::wayland::record_hud::compute_physical_outer_border_strips(
+            self.rect,
+            self.logical_bounds.0,
+            self.logical_bounds.1,
+            pixmap.width(),
+            pixmap.height(),
+            super::layout::BORDER_INNER_PX,
+            scale,
+        );
+
         let outer_paint = solid_non_aa_paint(outer_rgba);
-        for strip in self.outer_border_strips.into_iter().flatten() {
+        for strip in outer_strips.into_iter().flatten() {
             if let Some(r) = Rect::from_xywh(strip.0, strip.1, strip.2, strip.3) {
-                pixmap.fill_rect(r, &outer_paint, xf, None);
+                pixmap.fill_rect(r, &outer_paint, Transform::identity(), None);
             }
         }
         let inner_paint = solid_non_aa_paint(inner_rgba);
-        for strip in self.inner_border_strips.into_iter().flatten() {
+        for strip in inner_strips.into_iter().flatten() {
             if let Some(r) = Rect::from_xywh(strip.0, strip.1, strip.2, strip.3) {
-                pixmap.fill_rect(r, &inner_paint, xf, None);
+                pixmap.fill_rect(r, &inner_paint, Transform::identity(), None);
             }
         }
     }

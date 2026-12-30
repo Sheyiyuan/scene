@@ -5,6 +5,7 @@ use tiny_skia::{Color, Pixmap};
 use crate::{
     annotate::{AnnotationKind, AnnotationStyle, AnnotationTool, COLOR_RED},
     geometry::{RectI, physical_size},
+    image_io::logical_rect_to_physical_bounds,
     record::RecordFormat,
     text::TextEngine,
     theme::{self, MENU_ANIM_DURATION, ThemeMode},
@@ -22,7 +23,7 @@ use super::{
     BORDER_THICKNESS, HUD_H, HUD_W, RecordHudChromeState, RecordHudHit, RecordHudLayout,
     compute_outer_border_strips, draw_clipped_annotations, format_hud_timer, format_status_badge,
     is_record_tool_supported,
-    layout::{BORDER_OUTSET_GAP, CAPSULE_EDGE_MARGIN, CAPSULE_RECT_GAP},
+    layout::{BORDER_PHYSICAL_SAFETY_PX, CAPSULE_EDGE_MARGIN, CAPSULE_RECT_GAP},
     tooltip_for_hud_hit,
 };
 
@@ -58,9 +59,10 @@ fn outer_border_stays_strictly_outside_rect_and_zero_pixels_enter_interior() {
         assert!(strip.1 + strip.3 <= bh as f32 + 1e-4);
     }
 
-    // Render at 1.0x, 1.3x (fractional HiDPI), and 1.5x scale and verify EVERY pixel inside
-    // `rect` AND inside the 1px transparent safety moat outside `rect` is 100% transparent!
-    for scale in [1.0_f32, 1.3_f32, 1.5_f32] {
+    // Render across 1.0x, 1.25x, 1.3x, 1.5x, 2.0x, and 3.0x scales and verify EVERY pixel inside
+    // the exact PipeWire physical crop box AND the 1-physical-px safety moat is 100% transparent,
+    // while the very next physical pixel outside the moat is opaque coral red!
+    for scale in [1.0_f32, 1.25_f32, 1.3_f32, 1.5_f32, 2.0_f32, 3.0_f32] {
         let (pw, ph) = physical_size(bw, bh, f64::from(scale));
         let mut pix = Pixmap::new(pw, ph).unwrap();
         let mut text = TextEngine::new();
@@ -85,37 +87,35 @@ fn outer_border_stays_strictly_outside_rect_and_zero_pixels_enter_interior() {
             scale,
         );
 
-        let ix0 = (rect.x as f32 * scale).ceil() as u32;
-        let iy0 = (rect.y as f32 * scale).ceil() as u32;
-        let ix1 = (rect.right() as f32 * scale).floor() as u32;
-        let iy1 = (rect.bottom() as f32 * scale).floor() as u32;
-        for y in iy0..iy1 {
-            for x in ix0..ix1 {
+        let (px0, py0, px1, py1) = logical_rect_to_physical_bounds(pw, ph, bw, bh, rect).unwrap();
+        for y in py0..py1 {
+            for x in px0..px1 {
                 let px = pix.pixel(x, y).unwrap();
                 assert_eq!(
                     px.alpha(),
                     0,
-                    "interior pixel ({x}, {y}) at scale {scale} must have alpha == 0, got {px:?}"
+                    "PipeWire crop pixel ({x}, {y}) at scale {scale} must have alpha == 0, got {px:?}"
                 );
             }
         }
 
-        // Transparent safety moat 1 logical px above top edge must remain alpha == 0.
-        let bx = ((rect.x as f32 + 20.0) * scale).round() as u32;
-        let moat_y = ((rect.y as f32 - 1.0) * scale).round() as u32;
+        // Constant 1-physical-px transparent moat directly outside the PipeWire top edge.
+        let bx = (px0 + px1) / 2;
         assert_eq!(
-            pix.pixel(bx, moat_y).unwrap().alpha(),
+            pix.pixel(bx, py0 - BORDER_PHYSICAL_SAFETY_PX)
+                .unwrap()
+                .alpha(),
             0,
-            "transparent outset moat at scale {scale} must have alpha == 0"
+            "1-physical-px safety moat at scale {scale} must have alpha == 0"
         );
 
-        // Border pixel 1 logical px beyond BORDER_OUTSET_GAP above top edge must be opaque coral red!
-        let by = ((rect.y as f32 - BORDER_OUTSET_GAP - 1.0) * scale).round() as u32;
+        // Immediately outside the 1-physical-px moat must be opaque coral red across all scales!
+        let by = py0 - BORDER_PHYSICAL_SAFETY_PX - 1;
         let bpx = pix.pixel(bx, by).unwrap();
         assert_eq!(bpx.alpha(), 255);
         assert!(
             bpx.red() > 220 && bpx.green() < 80 && bpx.blue() < 110,
-            "expected coral red border pixel, got {bpx:?}"
+            "expected coral red border pixel at scale {scale}, got {bpx:?}"
         );
     }
 
@@ -477,7 +477,7 @@ fn compact_hud_dimensions_dark_light_themes_and_snapshot_flash() {
             &mut text,
             1.0,
         );
-        let border_y = (80.0 - BORDER_OUTSET_GAP - 1.0) as u32;
+        let border_y = 80 - BORDER_PHYSICAL_SAFETY_PX - 1;
         let bpx = pix.pixel(120, border_y).unwrap();
         assert_eq!(
             [bpx.red(), bpx.green(), bpx.blue(), bpx.alpha()],

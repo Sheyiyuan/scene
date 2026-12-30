@@ -174,9 +174,18 @@ impl RecordHudLayout {
             border_color[2],
             border_color[3],
         );
-        for strip in self.border_strips.into_iter().flatten() {
+        let phys_strips = super::compute_physical_outer_border_strips(
+            self.rect,
+            self.logical_bounds.0,
+            self.logical_bounds.1,
+            pixmap.width(),
+            pixmap.height(),
+            super::BORDER_THICKNESS,
+            scale,
+        );
+        for strip in phys_strips.into_iter().flatten() {
             if let Some(r) = Rect::from_xywh(strip.0, strip.1, strip.2, strip.3) {
-                pixmap.fill_rect(r, &border_paint, xf, None);
+                pixmap.fill_rect(r, &border_paint, Transform::identity(), None);
             }
         }
 

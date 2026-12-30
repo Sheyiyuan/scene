@@ -126,6 +126,8 @@ pub fn compute_preview_card_rect(
 /// optional external live preview strip.
 #[derive(Debug, Clone)]
 pub struct ScrollHudLayout {
+    pub rect: RectI,
+    pub logical_bounds: (u32, u32),
     pub outer_border_strips: [Option<(f32, f32, f32, f32)>; 4],
     pub inner_border_strips: [Option<(f32, f32, f32, f32)>; 4],
     pub capsule_rect: (f32, f32, f32, f32),
@@ -216,6 +218,8 @@ impl ScrollHudLayout {
         ];
 
         Self {
+            rect,
+            logical_bounds: (bounds_w, bounds_h),
             outer_border_strips,
             inner_border_strips,
             capsule_rect,
