@@ -86,6 +86,11 @@ pub fn notify_desktop(title: &str, body: &str, icon: &str) {
         });
 }
 
+/// Log an operational warning to stderr (`daemon.log` in background).
+pub fn log_warning(summary: &str, detail: &str) {
+    eprintln!("scene: warning: {summary}: {detail}");
+}
+
 /// Log an operational error to stderr (`daemon.log` in background) and surface a desktop
 /// notification unless the error reflects an intentional portal cancellation.
 pub fn report_error(summary: &str, detail: &str) {

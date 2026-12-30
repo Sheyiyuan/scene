@@ -7,6 +7,7 @@ use crate::{
     geometry::{RectI, physical_size},
     record::RecordFormat,
     text::TextEngine,
+    theme::{self, ThemeMode},
     wayland::{editor::CanvasEditor, overlay::ToolbarDragController},
 };
 
@@ -300,7 +301,7 @@ fn clipped_annotations_never_bleed_outside_record_rect_and_toggle_selection_hand
     }
 
     // Compare pass-through (show_selection=false) vs annotation mode (show_selection=true) on a
-    // smaller centered rect: selection mode must draw lime selection chrome around the rect.
+    // smaller centered rect: selection mode must draw crisp white selection chrome around the rect.
     let mut small_editor = CanvasEditor::new(false, Some(AnnotationTool::Select));
     let mut st = AnnotationStyle::default().with_stroke_width(2.0);
     st.color = COLOR_RED;
@@ -407,4 +408,131 @@ fn clear_all_supports_undo_and_record_tool_filter_blocks_pixel_sampling_tools() 
     // Redo clears them again.
     assert!(editor.redo());
     assert!(editor.doc.is_empty());
+}
+
+#[test]
+fn compact_hud_dimensions_dark_light_themes_and_snapshot_flash() {
+    let (cw, ch) = RecordHudLayout::capsule_size();
+    assert!((cw - 344.0).abs() < 0.01, "expected 344px width, got {cw}");
+    assert!((ch - 36.0).abs() < 0.01, "expected 36px height, got {ch}");
+
+    let rect = RectI::new(100, 80, 260, 140);
+    let bw = 600u32;
+    let bh = 360u32;
+    let layout = RecordHudLayout::compute(rect, bw, bh, (0.0, 0.0), false);
+    let snap_r = layout.item_rect(RecordHudHit::Snapshot).unwrap();
+    let ann_r = layout.item_rect(RecordHudHit::AnnotateToggle).unwrap();
+    let stop_r = layout.item_rect(RecordHudHit::Stop).unwrap();
+    assert!(
+        snap_r.0 < ann_r.0,
+        "Snapshot button should precede AnnotateToggle"
+    );
+
+    let _theme_guard = theme::TEST_THEME_LOCK.write().unwrap();
+    let prev = theme::theme_mode();
+    let mut text = TextEngine::new();
+
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        theme::set_theme_mode(mode);
+        let pal = theme::palette();
+
+        // Active recording + annotating + hovered Stop -> coral border, accent Annotate, coral_hover Stop.
+        let mut pix = Pixmap::new(bw, bh).unwrap();
+        layout.draw(
+            &mut pix,
+            RecordHudChromeState {
+                format: RecordFormat::Mp4,
+                elapsed: Duration::from_secs(42),
+                paused: false,
+                pulse_phase: 2,
+                annotating: true,
+                has_annotations: false,
+                snapshot_flash: false,
+                hovered: Some(RecordHudHit::Stop),
+                dragging: false,
+            },
+            bw as f32,
+            bh as f32,
+            &mut text,
+            1.0,
+        );
+        let bpx = pix.pixel(120, 79).unwrap();
+        assert_eq!(
+            [bpx.red(), bpx.green(), bpx.blue(), bpx.alpha()],
+            pal.record_coral,
+            "recording border must use record_coral in {mode:?}"
+        );
+        let apx = pix
+            .pixel((ann_r.0 + 3.0) as u32, (ann_r.1 + ann_r.3 * 0.5) as u32)
+            .unwrap();
+        assert_eq!(
+            [apx.red(), apx.green(), apx.blue(), apx.alpha()],
+            pal.accent,
+            "active AnnotateToggle must use palette accent in {mode:?}"
+        );
+        let spx = pix
+            .pixel((stop_r.0 + 4.0) as u32, (stop_r.1 + stop_r.3 * 0.5) as u32)
+            .unwrap();
+        assert_eq!(
+            [spx.red(), spx.green(), spx.blue(), spx.alpha()],
+            pal.record_coral_hover,
+            "hovered Stop button must use record_coral_hover in {mode:?}"
+        );
+
+        // Snapshot flash -> restrained white border pulse + accent snapshot button (zero lime green).
+        layout.draw(
+            &mut pix,
+            RecordHudChromeState {
+                format: RecordFormat::Mp4,
+                elapsed: Duration::from_secs(42),
+                paused: false,
+                pulse_phase: 2,
+                annotating: false,
+                has_annotations: false,
+                snapshot_flash: true,
+                hovered: None,
+                dragging: false,
+            },
+            bw as f32,
+            bh as f32,
+            &mut text,
+            1.0,
+        );
+        let flash_border = pix.pixel(120, 79).unwrap();
+        assert_eq!(
+            [
+                flash_border.red(),
+                flash_border.green(),
+                flash_border.blue(),
+                flash_border.alpha()
+            ],
+            pal.selection_stroke,
+            "snapshot flash border must use crisp selection_stroke in {mode:?}"
+        );
+        let flash_btn = pix
+            .pixel((snap_r.0 + 3.0) as u32, (snap_r.1 + snap_r.3 * 0.5) as u32)
+            .unwrap();
+        assert_eq!(
+            [
+                flash_btn.red(),
+                flash_btn.green(),
+                flash_btn.blue(),
+                flash_btn.alpha()
+            ],
+            pal.accent,
+            "snapshot flash button must use palette accent in {mode:?}"
+        );
+        let has_lime = pix
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] > 200 && p[1] > 220 && p[0] > 170 && p[2] < 80);
+        assert!(
+            !has_lime,
+            "Recording HUD must never render legacy lime green in {mode:?}"
+        );
+    }
+
+    theme::set_theme_mode(prev);
 }

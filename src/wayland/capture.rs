@@ -29,12 +29,33 @@ use super::{
     pin::PIN_SHADOW_PAD,
 };
 
+/// Return `true` when a frame sliced from a combined workspace stream is significantly below
+/// a HiDPI display's expected physical pixel dimensions (`scale_factor > 1.05` and either axis
+/// `< 90%` of expected physical size).
+pub fn is_low_res_combined_stream(
+    captured_w: u32,
+    captured_h: u32,
+    expected_phys_w: u32,
+    expected_phys_h: u32,
+    scale_factor: f64,
+) -> bool {
+    if !scale_factor.is_finite() || scale_factor <= 1.05 {
+        return false;
+    }
+    if expected_phys_w == 0 || expected_phys_h == 0 {
+        return false;
+    }
+    u64::from(captured_w) * 10 < u64::from(expected_phys_w) * 9
+        || u64::from(captured_h) * 10 < u64::from(expected_phys_h) * 9
+}
+
 impl DaemonState {
     // ── Capture & Standalone Annotate workflows ──────────────────────────────
 
     pub(super) fn reauthorize_displays(&mut self) -> Result<usize, String> {
         self.close_overlay();
         self.reauth_attempted_topology = None;
+        self.low_res_stream_notified = false;
         self.session.reset_all(true);
         match self.session.reauthorize() {
             Ok(displays) => {
@@ -119,6 +140,10 @@ impl DaemonState {
                 image: slice.image,
             })
             .collect();
+
+        if was_sliced {
+            self.warn_if_low_res_combined_stream(&prepared);
+        }
 
         let visible_windows = self.session.list_windows();
         let window_rects: Vec<ScreenRect> =
@@ -293,6 +318,46 @@ impl DaemonState {
         ));
         let _ = self.conn.flush();
         Ok(json!({ "overlay_active": true }))
+    }
+
+    fn warn_if_low_res_combined_stream(&mut self, prepared: &[PreparedDisplay]) {
+        let mut detected_low_res = false;
+        for cap in prepared {
+            let scale = cap.display.scale;
+            let expected_w = (f64::from(cap.display.rect.width) * scale).round().max(0.0) as u32;
+            let expected_h = (f64::from(cap.display.rect.height) * scale)
+                .round()
+                .max(0.0) as u32;
+            if is_low_res_combined_stream(
+                cap.image.width,
+                cap.image.height,
+                expected_w,
+                expected_h,
+                scale,
+            ) {
+                detected_low_res = true;
+                diagnostics::log_warning(
+                    "低分辨率合并桌面流",
+                    &format!(
+                        "显示器 #{} 实际捕获 {}x{}，预期物理分辨率 {}x{}（缩放 {:.2}x）；建议运行 `scene reauth` 单独勾选各显示器以获得清晰 HiDPI 画质",
+                        cap.display.index,
+                        cap.image.width,
+                        cap.image.height,
+                        expected_w,
+                        expected_h,
+                        scale,
+                    ),
+                );
+            }
+        }
+        if detected_low_res && !self.low_res_stream_notified {
+            self.low_res_stream_notified = true;
+            diagnostics::notify_desktop(
+                "Scene · 检测到低分辨率合并桌面流",
+                "当前截屏流来自低分辨率合并工作区，HiDPI 画面可能模糊。建议运行 `scene reauth`（或托盘菜单“重新选择截屏显示器”）并单独勾选各显示器以获得清晰输出。",
+                "dialog-warning",
+            );
+        }
     }
 
     pub(super) fn start_annotate(

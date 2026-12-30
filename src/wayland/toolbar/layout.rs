@@ -5,8 +5,8 @@ use crate::geometry::RectI;
 
 use super::{
     ACT_GAP, ATTR_DIVIDER_H, ATTR_H, BTN_CANCEL_W, BTN_CLEAR_W, BTN_COPY_W, BTN_DONE_W, BTN_PIN_W,
-    BTN_RECORD_DONE_W, BTN_SAVE_W, GRIP_GAP, GRIP_W, HitItem, MAIN_PAD, MAIN_PAD_Y, POPOVER_GAP_Y,
-    SEP_W, TOOLS_ROW_H, ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState,
+    BTN_SAVE_W, GRIP_GAP, GRIP_W, HitItem, MAIN_PAD, MAIN_PAD_Y, POPOVER_GAP_Y, SEP_W, TOOLS_ROW_H,
+    ToolbarAction, ToolbarHit, ToolbarLayout, ToolbarMode, ToolbarState,
     attributes::{self, AttrBlueprint},
     color_picker::{self, PICKER_H, PICKER_W},
     deck::{self, CAPTURE_DECK_W},
@@ -32,16 +32,19 @@ impl ToolbarLayout {
         let count = toolbar_tools_for_mode(mode).len() as f32;
         let tools_w = count * super::TOOL_SIZE + (count - 1.0).max(0.0) * super::TOOL_GAP;
         let undo_redo_w = 2.0 * super::TOOL_SIZE + super::TOOL_GAP;
+        let grip_w = if mode == ToolbarMode::Record {
+            0.0
+        } else {
+            GRIP_W + GRIP_GAP
+        };
         let actions_w = match mode {
-            ToolbarMode::Overlay => BTN_CLEAR_W,
+            ToolbarMode::Overlay | ToolbarMode::Record => BTN_CLEAR_W,
             ToolbarMode::Standalone => {
                 BTN_PIN_W + BTN_SAVE_W + BTN_COPY_W + BTN_CANCEL_W + 3.0 * ACT_GAP
             }
             ToolbarMode::Pin => BTN_SAVE_W + BTN_COPY_W + BTN_DONE_W + 2.0 * ACT_GAP,
-            ToolbarMode::Record => BTN_CLEAR_W + BTN_RECORD_DONE_W + ACT_GAP,
         };
-        let w =
-            MAIN_PAD * 2.0 + GRIP_W + GRIP_GAP + tools_w + SEP_W + undo_redo_w + SEP_W + actions_w;
+        let w = MAIN_PAD * 2.0 + grip_w + tools_w + SEP_W + undo_redo_w + SEP_W + actions_w;
         (w, TOOLS_ROW_H)
     }
 
@@ -663,14 +666,16 @@ fn build_tools_row_items(
     let mut cx = row_x + offset_x + MAIN_PAD;
     let cy = row_y + MAIN_PAD_Y;
 
-    items.push(HitItem {
-        hit: ToolbarHit::DragHandle,
-        x: cx,
-        y: cy,
-        w: GRIP_W,
-        h: tool_size,
-    });
-    cx += GRIP_W + GRIP_GAP;
+    if mode != ToolbarMode::Record {
+        items.push(HitItem {
+            hit: ToolbarHit::DragHandle,
+            x: cx,
+            y: cy,
+            w: GRIP_W,
+            h: tool_size,
+        });
+        cx += GRIP_W + GRIP_GAP;
+    }
 
     let tools = toolbar_tools_for_mode(mode);
     for (i, &(tool, _)) in tools.iter().enumerate() {
@@ -711,7 +716,7 @@ fn build_tools_row_items(
     cx += SEP_W;
 
     let actions: &[(ToolbarAction, f32)] = match mode {
-        ToolbarMode::Overlay => &[(ToolbarAction::ClearAll, BTN_CLEAR_W)],
+        ToolbarMode::Overlay | ToolbarMode::Record => &[(ToolbarAction::ClearAll, BTN_CLEAR_W)],
         ToolbarMode::Standalone => &[
             (ToolbarAction::Pin, BTN_PIN_W),
             (ToolbarAction::Save, BTN_SAVE_W),
@@ -722,10 +727,6 @@ fn build_tools_row_items(
             (ToolbarAction::Save, BTN_SAVE_W),
             (ToolbarAction::Copy, BTN_COPY_W),
             (ToolbarAction::Done, BTN_DONE_W),
-        ],
-        ToolbarMode::Record => &[
-            (ToolbarAction::ClearAll, BTN_CLEAR_W),
-            (ToolbarAction::Done, BTN_RECORD_DONE_W),
         ],
     };
 

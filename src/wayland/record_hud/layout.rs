@@ -13,23 +13,25 @@ use super::{RecordHud, RecordHudHit};
 /// Logical outer recording border thickness (drawn strictly outside `record_rect`).
 pub const BORDER_THICKNESS: f32 = 2.0;
 
-const CAPSULE_H: f32 = 38.0;
+const CAPSULE_H: f32 = 36.0;
 const CAPSULE_PAD_X: f32 = 8.0;
 pub(super) const CAPSULE_EDGE_MARGIN: f32 = 12.0;
 pub(super) const CAPSULE_RECT_GAP: f32 = 14.0;
-const GRIP_W: f32 = 18.0;
+const GRIP_W: f32 = 16.0;
+const GRIP_GAP: f32 = 3.0;
 const DOT_SLOT_W: f32 = 14.0;
 const TIMER_W: f32 = 44.0;
+const TIMER_GAP: f32 = 5.0;
 const FORMAT_PILL_W: f32 = 40.0;
 const FORMAT_PILL_H: f32 = 20.0;
-const SEP_W: f32 = 11.0;
+const SEP_W: f32 = 10.0;
 const BTN_H: f32 = 26.0;
-const BTN_ANNOTATE_W: f32 = 28.0;
 const BTN_SNAPSHOT_W: f32 = 28.0;
+const BTN_ANNOTATE_W: f32 = 28.0;
 const BTN_PAUSE_W: f32 = 28.0;
 const BTN_STOP_W: f32 = 62.0;
 const BTN_CANCEL_W: f32 = 26.0;
-const ACT_GAP: f32 = 5.0;
+const ACT_GAP: f32 = 4.0;
 
 #[derive(Debug, Clone, Copy)]
 struct HudHitItem {
@@ -106,17 +108,17 @@ pub struct RecordHudLayout {
 }
 
 impl RecordHudLayout {
-    /// Fixed logical dimensions `(width, height)` of the compact control capsule.
+    /// Fixed logical dimensions `(width, height)` of the compact control capsule (`344 × 36`).
     pub const fn capsule_size() -> (f32, f32) {
-        let tools_w = BTN_ANNOTATE_W + ACT_GAP + BTN_SNAPSHOT_W;
+        let tools_w = BTN_SNAPSHOT_W + ACT_GAP + BTN_ANNOTATE_W;
         let actions_w = BTN_PAUSE_W + ACT_GAP + BTN_STOP_W + ACT_GAP + BTN_CANCEL_W;
         let w = CAPSULE_PAD_X * 2.0
             + GRIP_W
-            + 4.0
+            + GRIP_GAP
             + DOT_SLOT_W
             + 2.0
             + TIMER_W
-            + 6.0
+            + TIMER_GAP
             + FORMAT_PILL_W
             + SEP_W
             + tools_w
@@ -217,13 +219,13 @@ impl RecordHudLayout {
             w: GRIP_W,
             h: BTN_H,
         });
-        x += GRIP_W + 4.0;
+        x += GRIP_W + GRIP_GAP;
 
         let dot_center = (x + DOT_SLOT_W * 0.5, cy + ch * 0.5);
         x += DOT_SLOT_W + 2.0;
 
         let timer_rect = (x, cy, TIMER_W, ch);
-        x += TIMER_W + 6.0;
+        x += TIMER_W + TIMER_GAP;
 
         let format_rect = (
             x,
@@ -237,21 +239,12 @@ impl RecordHudLayout {
         x += SEP_W;
 
         let right_cluster_x = x;
-        let tools_w = BTN_ANNOTATE_W + ACT_GAP + BTN_SNAPSHOT_W;
+        let tools_w = BTN_SNAPSHOT_W + ACT_GAP + BTN_ANNOTATE_W;
         let sep2 = right_cluster_x + tools_w + SEP_W * 0.5;
         let actions_w = BTN_PAUSE_W + ACT_GAP + BTN_STOP_W + ACT_GAP + BTN_CANCEL_W;
         let actions_rect = (right_cluster_x, btn_y, tools_w + SEP_W + actions_w, BTN_H);
 
         if !finalizing {
-            items.push(HudHitItem {
-                hit: RecordHudHit::AnnotateToggle,
-                x,
-                y: btn_y,
-                w: BTN_ANNOTATE_W,
-                h: BTN_H,
-            });
-            x += BTN_ANNOTATE_W + ACT_GAP;
-
             items.push(HudHitItem {
                 hit: RecordHudHit::Snapshot,
                 x,
@@ -259,7 +252,16 @@ impl RecordHudLayout {
                 w: BTN_SNAPSHOT_W,
                 h: BTN_H,
             });
-            x += BTN_SNAPSHOT_W + SEP_W;
+            x += BTN_SNAPSHOT_W + ACT_GAP;
+
+            items.push(HudHitItem {
+                hit: RecordHudHit::AnnotateToggle,
+                x,
+                y: btn_y,
+                w: BTN_ANNOTATE_W,
+                h: BTN_H,
+            });
+            x += BTN_ANNOTATE_W + SEP_W;
 
             items.push(HudHitItem {
                 hit: RecordHudHit::PauseToggle,

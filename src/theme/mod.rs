@@ -263,6 +263,8 @@ pub const fn rgba_with_alpha(c: [u8; 4], alpha: u8) -> (u8, u8, u8, u8) {
 pub enum IconKind {
     Pin,
     Save,
+    FolderDown,
+    Trash,
     CopyCheck,
     Copy,
     Cancel,
@@ -313,6 +315,8 @@ impl IconKind {
     pub const ALL: &'static [Self] = &[
         Self::Pin,
         Self::Save,
+        Self::FolderDown,
+        Self::Trash,
         Self::CopyCheck,
         Self::Copy,
         Self::Cancel,

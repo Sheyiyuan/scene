@@ -336,3 +336,36 @@ fn resolve_recording_stream_target_handles_per_monitor_and_combined_workspace() 
         assert_eq!(t_right.stream_logical_size, (3840, 1080));
     }
 }
+
+#[test]
+fn low_res_combined_stream_detection_guards_hidpi_and_ignores_1x_or_rounding() {
+    // 1. Standard 1.0x / <= 1.05x displays never trigger HiDPI low-res warnings.
+    assert!(!is_low_res_combined_stream(1920, 1080, 1920, 1080, 1.0));
+    assert!(!is_low_res_combined_stream(1280, 720, 1920, 1080, 1.0));
+    assert!(!is_low_res_combined_stream(1280, 720, 1920, 1080, 1.05));
+
+    // 2. Normal fractional-scale ±1–2px rounding (e.g. 1.3x: 2559 vs 2560) does NOT trigger.
+    assert!(!is_low_res_combined_stream(2559, 1440, 2560, 1440, 1.3));
+    assert!(!is_low_res_combined_stream(2560, 1438, 2560, 1440, 1.3));
+
+    // 3. Combined workspace logical-resolution streams on HiDPI displays DO trigger.
+    assert!(is_low_res_combined_stream(1969, 1108, 2560, 1440, 1.3));
+    assert!(is_low_res_combined_stream(1707, 960, 2560, 1440, 1.5));
+    assert!(is_low_res_combined_stream(1920, 1080, 3840, 2160, 2.0));
+
+    // 4. Exact 90% threshold boundary vs just below 90%.
+    assert!(!is_low_res_combined_stream(2304, 1296, 2560, 1440, 1.5));
+    assert!(is_low_res_combined_stream(2303, 1440, 2560, 1440, 1.5));
+    assert!(is_low_res_combined_stream(2560, 1295, 2560, 1440, 1.5));
+
+    // 5. Degenerate / non-finite inputs safely return false.
+    assert!(!is_low_res_combined_stream(0, 0, 0, 1440, 1.5));
+    assert!(!is_low_res_combined_stream(1000, 1000, 2560, 0, 1.5));
+    assert!(!is_low_res_combined_stream(
+        1000,
+        1000,
+        2560,
+        1440,
+        f64::NAN
+    ));
+}

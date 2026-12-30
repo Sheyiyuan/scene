@@ -100,24 +100,41 @@ fn text_tool_font_picker_layout_hit_testing_and_render() {
             .is_none()
     );
 
-    // Standalone PinToolbarSurface sizing expands to accommodate font picker popover & renders cleanly.
+    // Standalone PinToolbarSurface sizing expands to accommodate font picker popover & renders
+    // cleanly in both Dark and Light themes with zero bright green highlight pixels.
     let (sw, sh) =
         ToolbarLayout::standalone_surface_size_with_top_pad(ToolbarMode::Pin, &state, 16, 36);
     let standalone =
         ToolbarLayout::compute_standalone_with_top_pad(16.0, 52.0, ToolbarMode::Pin, &state, false);
-    let mut pix = Pixmap::new(sw, sh).unwrap();
     let mut text = TextEngine::new();
-    let caret = standalone
-        .draw(
-            &mut pix,
-            &state,
-            Some(ToolbarHit::FontListItem(3)),
-            &mut text,
-            1.0,
-        )
-        .expect("search caret rect returned when font picker is open");
-    assert!(caret.w >= 2 && caret.h >= 18);
-    assert!(pix.data().iter().any(|&b| b != 0));
+    let _theme_guard = theme::TEST_THEME_LOCK.write().unwrap();
+    let prev_mode = theme::theme_mode();
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        theme::set_theme_mode(mode);
+        let mut pix = Pixmap::new(sw, sh).unwrap();
+        let caret = standalone
+            .draw(
+                &mut pix,
+                &state,
+                Some(ToolbarHit::FontListItem(3)),
+                &mut text,
+                1.0,
+            )
+            .expect("search caret rect returned when font picker is open");
+        assert!(caret.w >= 2 && caret.h >= 18);
+        assert!(pix.data().iter().any(|&b| b != 0));
+        let has_lime = pix
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| p[3] > 200 && p[1] > 220 && p[0] > 170 && p[2] < 80);
+        assert!(
+            !has_lime,
+            "font picker must never render legacy lime green in {mode:?}"
+        );
+    }
+    theme::set_theme_mode(prev_mode);
 
     // StepBadge does NOT show FontButton.
     let badge_state = sample_state(Some(AnnotationTool::StepBadge), false);

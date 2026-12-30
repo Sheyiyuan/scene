@@ -141,8 +141,10 @@ impl RecordHudLayout {
         let xf = Transform::from_scale(scale, scale);
 
         // 1. Outer-only 2px border strictly outside `record_rect` (non-AA to prevent edge bleed).
-        let border_color = if self.finalizing || chrome.snapshot_flash {
+        let border_color = if chrome.snapshot_flash {
             pal.selection_stroke
+        } else if self.finalizing {
+            pal.accent
         } else if chrome.paused {
             pal.record_amber
         } else {
@@ -306,7 +308,7 @@ impl RecordHudLayout {
         sep_paint.set_color_rgba8(pal.sep[0], pal.sep[1], pal.sep[2], pal.sep[3]);
         let sep_count = if self.finalizing { 1 } else { 2 };
         for &sx in &self.seps[..sep_count] {
-            if let Some(r) = Rect::from_xywh(sx - sep_w * 0.5, cy + 9.0, sep_w, ch - 18.0) {
+            if let Some(r) = Rect::from_xywh(sx - sep_w * 0.5, cy + 8.0, sep_w, ch - 16.0) {
                 pixmap.fill_rect(r, &sep_paint, xf, None);
             }
         }
@@ -329,7 +331,37 @@ impl RecordHudLayout {
             return;
         }
 
-        // Live screen annotation toggle button (`IconKind::Annotate`).
+        // Instant recording snapshot button (`IconKind::Camera`).
+        if let Some((cx, cy, cw, ch)) = self.item_rect(RecordHudHit::Snapshot) {
+            let is_hov = chrome.hovered == Some(RecordHudHit::Snapshot);
+            theme::draw_pill_button(
+                pixmap,
+                cx,
+                cy,
+                cw,
+                ch,
+                is_hov,
+                chrome.snapshot_flash,
+                false,
+                scale,
+            );
+            let fg = if chrome.snapshot_flash {
+                rgba_tuple(pal.on_accent)
+            } else {
+                rgba_tuple(pal.text_primary)
+            };
+            theme::draw_icon(
+                pixmap,
+                IconKind::Camera,
+                cx + cw * 0.5,
+                cy + ch * 0.5,
+                13.0,
+                fg,
+                scale,
+            );
+        }
+
+        // Live screen annotation toggle button (`IconKind::Pen`).
         if let Some((ax, ay, aw, ah)) = self.item_rect(RecordHudHit::AnnotateToggle) {
             let is_hov = chrome.hovered == Some(RecordHudHit::AnnotateToggle);
             theme::draw_pill_button(
@@ -350,7 +382,7 @@ impl RecordHudLayout {
             };
             theme::draw_icon(
                 pixmap,
-                IconKind::Annotate,
+                IconKind::Pen,
                 ax + aw * 0.5,
                 ay + ah * 0.5,
                 13.0,
@@ -383,36 +415,6 @@ impl RecordHudLayout {
                     pixmap.fill_path(&dot, &dp, FillRule::Winding, xf, None);
                 }
             }
-        }
-
-        // Instant recording snapshot button (`IconKind::Camera`).
-        if let Some((cx, cy, cw, ch)) = self.item_rect(RecordHudHit::Snapshot) {
-            let is_hov = chrome.hovered == Some(RecordHudHit::Snapshot);
-            theme::draw_pill_button(
-                pixmap,
-                cx,
-                cy,
-                cw,
-                ch,
-                is_hov,
-                chrome.snapshot_flash,
-                false,
-                scale,
-            );
-            let fg = if chrome.snapshot_flash {
-                rgba_tuple(pal.on_accent)
-            } else {
-                rgba_tuple(pal.text_primary)
-            };
-            theme::draw_icon(
-                pixmap,
-                IconKind::Camera,
-                cx + cw * 0.5,
-                cy + ch * 0.5,
-                13.0,
-                fg,
-                scale,
-            );
         }
 
         // Pause / Play toggle button.

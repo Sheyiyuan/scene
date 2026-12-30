@@ -29,6 +29,8 @@ pub const fn svg_source(kind: IconKind) -> &'static str {
     match kind {
         IconKind::Pin => include_str!("../../assets/icons/pin.svg"),
         IconKind::Save => include_str!("../../assets/icons/download.svg"),
+        IconKind::FolderDown => include_str!("../../assets/icons/folder-down.svg"),
+        IconKind::Trash => include_str!("../../assets/icons/trash-2.svg"),
         IconKind::CopyCheck => include_str!("../../assets/icons/check.svg"),
         IconKind::Copy => include_str!("../../assets/icons/copy.svg"),
         IconKind::Cancel | IconKind::Close => include_str!("../../assets/icons/x.svg"),
@@ -88,6 +90,8 @@ pub fn cached_icon_path(kind: IconKind) -> &'static Path {
     match kind {
         IconKind::Pin => icon_cache!(svg_source(IconKind::Pin)),
         IconKind::Save => icon_cache!(svg_source(IconKind::Save)),
+        IconKind::FolderDown => icon_cache!(svg_source(IconKind::FolderDown)),
+        IconKind::Trash => icon_cache!(svg_source(IconKind::Trash)),
         IconKind::CopyCheck => icon_cache!(svg_source(IconKind::CopyCheck)),
         IconKind::Copy => icon_cache!(svg_source(IconKind::Copy)),
         IconKind::Cancel | IconKind::Close => icon_cache!(svg_source(IconKind::Close)),

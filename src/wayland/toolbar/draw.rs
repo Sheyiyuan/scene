@@ -131,12 +131,12 @@ fn draw_palette_item(
 ) {
     match item.hit {
         ToolbarHit::DragHandle | ToolbarHit::Tool(_) | ToolbarHit::Undo | ToolbarHit::Redo => {
-            draw_main_item(pixmap, item, mode, state, is_hovered, text, scale);
+            draw_main_item(pixmap, item, state, is_hovered, text, scale);
         }
         ToolbarHit::Action(act) => {
             // In Overlay mode, only ClearAll lives inside AnnotationPalette; CaptureDeck owns the rest.
             if mode != ToolbarMode::Overlay || act == ToolbarAction::ClearAll {
-                draw_main_item(pixmap, item, mode, state, is_hovered, text, scale);
+                draw_main_item(pixmap, item, state, is_hovered, text, scale);
             }
         }
         ToolbarHit::ColorSlot(_)
@@ -155,7 +155,6 @@ fn draw_palette_item(
 fn draw_main_item(
     pixmap: &mut Pixmap,
     item: HitItem,
-    mode: ToolbarMode,
     state: &ToolbarState,
     is_hovered: bool,
     text: &mut TextEngine,
@@ -232,7 +231,7 @@ fn draw_main_item(
             );
         }
         ToolbarHit::Action(act) => {
-            draw_palette_action_button(pixmap, item, act, mode, state, is_hovered, text, scale);
+            draw_palette_action_button(pixmap, item, act, state, is_hovered, text, scale);
         }
         _ => {}
     }
@@ -243,7 +242,6 @@ fn draw_palette_action_button(
     pixmap: &mut Pixmap,
     item: HitItem,
     act: ToolbarAction,
-    mode: ToolbarMode,
     state: &ToolbarState,
     is_hovered: bool,
     text: &mut TextEngine,
@@ -251,22 +249,49 @@ fn draw_palette_action_button(
 ) {
     let pal = theme::palette();
     if act == ToolbarAction::ClearAll {
-        theme::draw_tool_button(
-            pixmap,
-            item.x,
-            item.y,
-            item.w,
-            IconKind::ResetZoom,
-            false,
-            is_hovered,
-            !state.has_annotations,
-            scale,
-        );
+        let disabled = !state.has_annotations;
+        if !disabled && is_hovered {
+            let xf = Transform::from_scale(scale, scale);
+            let r = CONTROL_RADIUS.min(item.w * 0.5);
+            if let Some(path) = theme::rounded_rect_path(item.x, item.y, item.w, item.h, r) {
+                let mut fill = Paint {
+                    anti_alias: true,
+                    ..Paint::default()
+                };
+                fill.set_color_rgba8(
+                    pal.danger_hover_bg[0],
+                    pal.danger_hover_bg[1],
+                    pal.danger_hover_bg[2],
+                    pal.danger_hover_bg[3],
+                );
+                pixmap.fill_path(&path, &fill, FillRule::Winding, xf, None);
+            }
+            theme::draw_icon(
+                pixmap,
+                IconKind::Trash,
+                item.x + item.w * 0.5,
+                item.y + item.h * 0.5,
+                item.w * 0.54,
+                rgba_tuple(pal.danger_hover_fg),
+                scale,
+            );
+        } else {
+            theme::draw_tool_button(
+                pixmap,
+                item.x,
+                item.y,
+                item.w,
+                IconKind::Trash,
+                false,
+                false,
+                disabled,
+                scale,
+            );
+        }
         return;
     }
 
-    let primary =
-        act == ToolbarAction::Copy || (act == ToolbarAction::Done && mode == ToolbarMode::Record);
+    let primary = act == ToolbarAction::Copy;
     let danger = act == ToolbarAction::Cancel;
     theme::draw_pill_button(
         pixmap, item.x, item.y, item.w, item.h, is_hovered, primary, danger, scale,
@@ -358,42 +383,18 @@ fn draw_palette_action_button(
             );
         }
         ToolbarAction::Done => {
-            if mode == ToolbarMode::Record {
-                theme::draw_icon(
-                    pixmap,
-                    IconKind::CopyCheck,
-                    item.x + 15.0,
-                    item.y + item.h * 0.5,
-                    13.0,
-                    rgba_tuple(pal.on_accent),
-                    scale,
-                );
-                text.draw_label_centered(
-                    pixmap,
-                    "完成",
-                    item.x + 22.0,
-                    item.y,
-                    item.w - 25.0,
-                    item.h,
-                    11.5,
-                    false,
-                    rgba_tuple(pal.on_accent),
-                    scale,
-                );
-            } else {
-                text.draw_label_centered(
-                    pixmap,
-                    "完成",
-                    item.x,
-                    item.y,
-                    item.w,
-                    item.h,
-                    11.5,
-                    false,
-                    rgba_tuple(pal.text_primary),
-                    scale,
-                );
-            }
+            text.draw_label_centered(
+                pixmap,
+                "完成",
+                item.x,
+                item.y,
+                item.w,
+                item.h,
+                11.5,
+                false,
+                rgba_tuple(pal.text_primary),
+                scale,
+            );
         }
         ToolbarAction::LiveToggle | ToolbarAction::ToggleAnnotate | ToolbarAction::ClearAll => {}
     }

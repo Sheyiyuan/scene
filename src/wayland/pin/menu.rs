@@ -1,4 +1,4 @@
-//! Self-drawn SkyPath Apple Modern Dark right-click context menu (`Layer::Overlay`) for pins.
+//! Self-drawn flat-minimal dual-theme right-click context menu (`Layer::Overlay`) for pins.
 
 use smithay_client_toolkit::{
     compositor::CompositorState,
@@ -49,7 +49,7 @@ pub struct MenuEntry {
     pub separator_before: bool,
 }
 
-/// Compact standalone SkyPath Apple Modern Dark context menu (`Layer::Overlay`).
+/// Compact standalone flat-minimal dual-theme context menu (`Layer::Overlay`).
 pub struct ContextMenu {
     pub id: u64,
     pub pin_id: u64,
@@ -275,7 +275,7 @@ pub(super) fn build_menu_entries(
         entry(
             Action::PinSaveAs,
             "另存为…",
-            Some(IconKind::Save),
+            Some(IconKind::FolderDown),
             false,
             false,
         ),

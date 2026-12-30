@@ -25,6 +25,7 @@ mod wayland_dispatch;
 #[cfg(test)]
 mod tests;
 
+pub use self::capture::is_low_res_combined_stream;
 pub use self::multi_monitor::{
     OutputDescriptor, PreparedMonitorSlice, RecordingStreamTarget, assign_captures_to_outputs,
     prepare_display_slices, resolve_recording_stream_target,
@@ -240,6 +241,7 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         app_config,
         session: CaptureSession::new(),
         reauth_attempted_topology: None,
+        low_res_stream_notified: false,
         initial_outputs_seen: false,
         clipboard: WaylandClipboard::new(),
         text_engine,
@@ -366,6 +368,7 @@ pub struct DaemonState {
     app_config: AppConfig,
     session: CaptureSession,
     reauth_attempted_topology: Option<Vec<(i32, i32, i32, i32)>>,
+    low_res_stream_notified: bool,
     initial_outputs_seen: bool,
     clipboard: WaylandClipboard,
     text_engine: TextEngine,

@@ -89,6 +89,11 @@ fn context_menu_entries_reflect_annotating_ghost_and_collapsed_states() {
     let normal = build_menu_entries(false, false, false, &keymap);
     assert_eq!(normal.len(), 9);
     assert_eq!(normal[0].action, Action::PinCopy);
+    assert_eq!(normal[1].action, Action::PinSave);
+    assert_eq!(normal[1].icon, Some(IconKind::Save));
+    assert_eq!(normal[2].action, Action::PinSaveAs);
+    assert_eq!(normal[2].icon, Some(IconKind::FolderDown));
+    assert_ne!(normal[1].icon, normal[2].icon);
     assert_eq!(normal[3].action, Action::PinAnnotateToggle);
     assert_eq!(normal[3].label, "原地二次批注");
     assert!(normal[3].separator_before);

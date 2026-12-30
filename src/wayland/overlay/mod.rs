@@ -55,6 +55,107 @@ pub use state::handle_cursor_shape;
 
 const HANDLE_HIT_RADIUS: f64 = 9.0;
 
+/// Maximum per-axis physical pixel rounding difference still eligible for crisp 1:1 pixel copy
+/// (avoids bilinear blurring of the entire frozen screen at fractional scales like `1.3x`).
+const EXACT_COPY_TOLERANCE_PX: u32 = 2;
+
+/// Convert a straight-alpha [`RgbaImage`] into a premultiplied `tiny-skia` [`Pixmap`] of size
+/// `(target_w, target_h)`.
+///
+/// - When `|image.width - target_w| <= 2` and `|image.height - target_h| <= 2`, performs an exact
+///   1:1 physical pixel copy: excess 1–2px at the right/bottom edge are cropped, and missing 1–2px
+///   are clamp-edge-extended from the last valid source column/row (zero bilinear blur, zero black
+///   edge fringe).
+/// - Otherwise falls back to smooth bilinear scaling via [`theme::blit_rgba_scaled`].
+pub fn blit_rgba_to_pixmap_1to1_or_scaled(
+    image: &RgbaImage,
+    target_w: u32,
+    target_h: u32,
+) -> Option<Pixmap> {
+    if target_w == 0 || target_h == 0 || image.width == 0 || image.height == 0 {
+        return None;
+    }
+    let expected_len = (image.width as usize)
+        .checked_mul(image.height as usize)
+        .and_then(|n| n.checked_mul(4))?;
+    if image.pixels.len() < expected_len {
+        return None;
+    }
+
+    let mut base = Pixmap::new(target_w, target_h)?;
+    if image.width.abs_diff(target_w) <= EXACT_COPY_TOLERANCE_PX
+        && image.height.abs_diff(target_h) <= EXACT_COPY_TOLERANCE_PX
+    {
+        let src_w = image.width as usize;
+        let src_h = image.height as usize;
+        let dst_w = target_w as usize;
+        let dst_h = target_h as usize;
+        let copy_w = src_w.min(dst_w);
+        let copy_h = src_h.min(dst_h);
+        let src = &image.pixels;
+        let dst = base.data_mut();
+
+        for y in 0..copy_h {
+            let src_row_off = y * src_w * 4;
+            let dst_row_off = y * dst_w * 4;
+            let (src_chunks, _) = src[src_row_off..src_row_off + copy_w * 4].as_chunks::<4>();
+            let (dst_chunks, _) = dst[dst_row_off..dst_row_off + copy_w * 4].as_chunks_mut::<4>();
+            for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+                if s[3] == 255 {
+                    *d = *s;
+                } else {
+                    let a = u32::from(s[3]);
+                    d[0] = ((u32::from(s[0]) * a + 127) / 255) as u8;
+                    d[1] = ((u32::from(s[1]) * a + 127) / 255) as u8;
+                    d[2] = ((u32::from(s[2]) * a + 127) / 255) as u8;
+                    d[3] = s[3];
+                }
+            }
+
+            if dst_w > copy_w {
+                let last_off = dst_row_off + (copy_w - 1) * 4;
+                let last_px = [
+                    dst[last_off],
+                    dst[last_off + 1],
+                    dst[last_off + 2],
+                    dst[last_off + 3],
+                ];
+                let (pad_chunks, _) =
+                    dst[dst_row_off + copy_w * 4..dst_row_off + dst_w * 4].as_chunks_mut::<4>();
+                for d in pad_chunks {
+                    *d = last_px;
+                }
+            }
+        }
+
+        if dst_h > copy_h {
+            let row_bytes = dst_w * 4;
+            let last_src_row_off = (copy_h - 1) * row_bytes;
+            for y in copy_h..dst_h {
+                let (prev, cur) = dst.split_at_mut(y * row_bytes);
+                cur[..row_bytes]
+                    .copy_from_slice(&prev[last_src_row_off..last_src_row_off + row_bytes]);
+            }
+        }
+    } else {
+        theme::blit_rgba_scaled(
+            &mut base,
+            &image.pixels,
+            image.width,
+            image.height,
+            0,
+            0,
+            target_w,
+            target_h,
+            1.0,
+            false,
+            false,
+        );
+    }
+
+    Some(base)
+}
+
 /// Pure backing pixel-cache container for [`OverlayMonitor`] (unit-testable offline).
 #[derive(Debug)]
 struct MonitorImageCache {
@@ -277,41 +378,9 @@ impl OverlayMonitor {
             return self.ensure_pixmap(phys_w, phys_h);
         }
 
-        let Some(mut base) = Pixmap::new(phys_w, phys_h) else {
+        let Some(base) = blit_rgba_to_pixmap_1to1_or_scaled(&self.image, phys_w, phys_h) else {
             return false;
         };
-        if self.image.width == phys_w && self.image.height == phys_h {
-            // Fast lossless 1:1 physical pixel copy (straight RGBA -> premul RGBA).
-            let src = &self.image.pixels;
-            let dst = base.data_mut();
-            let (src_chunks, _) = src.as_chunks::<4>();
-            let (dst_chunks, _) = dst.as_chunks_mut::<4>();
-            for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-                if s[3] == 255 {
-                    *d = *s;
-                } else {
-                    let a = u32::from(s[3]);
-                    d[0] = ((u32::from(s[0]) * a + 127) / 255) as u8;
-                    d[1] = ((u32::from(s[1]) * a + 127) / 255) as u8;
-                    d[2] = ((u32::from(s[2]) * a + 127) / 255) as u8;
-                    d[3] = s[3];
-                }
-            }
-        } else {
-            theme::blit_rgba_scaled(
-                &mut base,
-                &self.image.pixels,
-                self.image.width,
-                self.image.height,
-                0,
-                0,
-                phys_w,
-                phys_h,
-                1.0,
-                false,
-                false,
-            );
-        }
 
         let Some(mut dimmed) = Pixmap::new(phys_w, phys_h) else {
             return false;

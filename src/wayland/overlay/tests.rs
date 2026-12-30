@@ -7,13 +7,14 @@ use crate::{
     annotate::{AnnotationKind, AnnotationStyle, AnnotationTool},
     config::RecordConfig,
     geometry::{RectI, SelectionHandle},
+    image_io::RgbaImage,
     protocol::CaptureDelivery,
 };
 
 use super::super::toolbar::DeckMode;
 use super::{
     CaptureOverlay, MonitorImageCache, OverlayPointerOutcome, ToolbarDragController,
-    handle_cursor_shape,
+    blit_rgba_to_pixmap_1to1_or_scaled, handle_cursor_shape,
 };
 
 #[test]
@@ -222,4 +223,103 @@ fn overlay_annotate_default_closed_toggle_shortcut_auto_open_and_independent_dra
     );
     assert_eq!(ov.deck_offset(), (0.0, 0.0));
     assert_eq!(ov.toolbar_offset(), (-30.0, 15.0));
+}
+
+fn make_checkerboard_rgba(w: u32, h: u32) -> RgbaImage {
+    let mut pixels = Vec::with_capacity((w as usize) * (h as usize) * 4);
+    for y in 0..h {
+        for x in 0..w {
+            let v = if (x + y) & 1 == 0 { 240u8 } else { 20u8 };
+            pixels.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    RgbaImage::new(w, h, pixels).unwrap()
+}
+
+#[test]
+fn blit_rgba_1to1_or_scaled_preserves_sharpness_within_2px_and_scales_beyond() {
+    // 1. Exact 0px diff preserves 1px alternating pattern 1:1 with zero blurring.
+    let src_exact = make_checkerboard_rgba(16, 12);
+    let pix_exact = blit_rgba_to_pixmap_1to1_or_scaled(&src_exact, 16, 12).unwrap();
+    for y in 0..12 {
+        for x in 0..16 {
+            let expected = if (x + y) & 1 == 0 { 240 } else { 20 };
+            let px = pix_exact.pixel(x, y).unwrap();
+            assert_eq!(
+                (px.red(), px.green(), px.blue(), px.alpha()),
+                (expected, expected, expected, 255),
+                "0px diff pixel mismatch at ({x}, {y})"
+            );
+        }
+    }
+
+    // 2. -1px / -2px diff (simulating 1.3x fractional scale rounding, e.g. 2559 vs 2560):
+    //    preserves crisp 1:1 alternating pixels in [0..15, 0..10] and clamp-extends right/bottom
+    //    edges with zero black fringe and zero bilinear blur.
+    let src_smaller = make_checkerboard_rgba(15, 10);
+    let pix_ext = blit_rgba_to_pixmap_1to1_or_scaled(&src_smaller, 16, 12).unwrap();
+    for y in 0..10 {
+        for x in 0..15 {
+            let expected = if (x + y) & 1 == 0 { 240 } else { 20 };
+            let px = pix_ext.pixel(x, y).unwrap();
+            assert_eq!(
+                (px.red(), px.green(), px.blue(), px.alpha()),
+                (expected, expected, expected, 255),
+                "overlap pixel blurred at ({x}, {y})"
+            );
+        }
+        // Right edge column x=15 extends x=14 cleanly (never black 0).
+        let edge_src = pix_ext.pixel(14, y).unwrap();
+        let edge_ext = pix_ext.pixel(15, y).unwrap();
+        assert_eq!(edge_ext, edge_src, "right edge seam mismatch at row {y}");
+    }
+    // Bottom extended rows y=10,11 clamp-extend row y=9 (including bottom-right corner).
+    for y in 10..12 {
+        for x in 0..16 {
+            assert_eq!(
+                pix_ext.pixel(x, y).unwrap(),
+                pix_ext.pixel(x, 9).unwrap(),
+                "bottom edge seam mismatch at ({x}, {y})"
+            );
+        }
+    }
+
+    // 3. +1px / +2px diff crops right/bottom excess while preserving 1:1 pixels.
+    let src_larger = make_checkerboard_rgba(17, 14);
+    let pix_crop = blit_rgba_to_pixmap_1to1_or_scaled(&src_larger, 16, 12).unwrap();
+    for y in 0..12 {
+        for x in 0..16 {
+            let expected = if (x + y) & 1 == 0 { 240 } else { 20 };
+            let px = pix_crop.pixel(x, y).unwrap();
+            assert_eq!(
+                (px.red(), px.green(), px.blue(), px.alpha()),
+                (expected, expected, expected, 255),
+                "+1/+2px crop pixel mismatch at ({x}, {y})"
+            );
+        }
+    }
+
+    // 4. Diff > 2px falls through to smooth bilinear scaling and fills the entire target.
+    let src_small = make_checkerboard_rgba(16, 12);
+    let pix_scaled = blit_rgba_to_pixmap_1to1_or_scaled(&src_small, 24, 18).unwrap();
+    assert_eq!((pix_scaled.width(), pix_scaled.height()), (24, 18));
+    let has_interpolated = pix_scaled
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|p| p[3] == 255 && p[0] > 20 && p[0] < 240);
+    assert!(
+        has_interpolated,
+        "expected >2px diff to use smooth bilinear scaling"
+    );
+    assert!(
+        pix_scaled
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| p[3] == 255),
+        "scaled pixmap must cover every target pixel"
+    );
 }

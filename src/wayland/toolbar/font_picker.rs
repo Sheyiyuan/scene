@@ -571,7 +571,7 @@ fn draw_font_list(
         let is_highlighted = entry_idx == state.font_highlighted;
         let is_hovered = hovered == Some(ToolbarHit::FontListItem(entry_idx));
 
-        if (is_highlighted || is_hovered)
+        if (is_highlighted || is_selected || is_hovered)
             && let Some(hl) =
                 theme::rounded_rect_path(lx, ry + 1.0, row_w, FONT_ROW_H - 2.0, CONTROL_RADIUS)
         {
@@ -579,7 +579,7 @@ fn draw_font_list(
                 anti_alias: true,
                 ..Paint::default()
             };
-            let bg = if is_highlighted {
+            let bg = if is_highlighted || is_selected {
                 pal.surface_active
             } else {
                 pal.surface_hover
@@ -587,16 +587,16 @@ fn draw_font_list(
             fill.set_color_rgba8(bg[0], bg[1], bg[2], bg[3]);
             pixmap.fill_path(&hl, &fill, FillRule::Winding, xf, None);
 
-            if is_highlighted {
+            if is_highlighted || is_selected {
                 let mut border = Paint {
                     anti_alias: true,
                     ..Paint::default()
                 };
                 border.set_color_rgba8(
-                    pal.border_strong[0],
-                    pal.border_strong[1],
-                    pal.border_strong[2],
-                    pal.border_strong[3],
+                    pal.border_subtle[0],
+                    pal.border_subtle[1],
+                    pal.border_subtle[2],
+                    pal.border_subtle[3],
                 );
                 let st = Stroke {
                     width: (1.0 / scale.max(0.5)).max(0.85),
@@ -613,7 +613,7 @@ fn draw_font_list(
                 lx + 11.0,
                 ry + FONT_ROW_H * 0.5,
                 12.0,
-                rgba_tuple(pal.accent),
+                rgba_tuple(pal.text_primary),
                 scale,
             );
         }
@@ -658,11 +658,7 @@ fn draw_font_list(
 
         let label_x = lx + 23.0;
         let label_max_w = (row_w - 23.0 - right_tag_w - 6.0).max(40.0);
-        let fg = if is_selected {
-            rgba_tuple(pal.accent)
-        } else {
-            rgba_tuple(pal.text_primary)
-        };
+        let fg = rgba_tuple(pal.text_primary);
         let row_font = 12.0_f32;
         let row_y_text = ry + (FONT_ROW_H - row_font * 1.35) * 0.5;
 

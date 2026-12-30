@@ -3,7 +3,7 @@
 //!
 //! Renders an outer-only `2px` recording border strictly outside the capture crop rectangle,
 //! optional live vector annotations strictly clipped inside `record_rect`, and a compact,
-//! draggable SkyPath Apple Modern Dark control capsule.
+//! draggable flat-minimal dual-theme control capsule.
 
 mod annotate;
 mod layout;
@@ -54,7 +54,7 @@ pub use layout::{
 };
 pub use render::{RecordHudChromeState, draw_clipped_annotations};
 
-/// Duration of the subtle lime highlight feedback after taking a recording snapshot.
+/// Duration of the subtle border and button highlight feedback after taking a recording snapshot.
 pub const SNAPSHOT_FLASH_DURATION: Duration = Duration::from_millis(320);
 
 /// Interactive control hit target on the [`RecordHud`] control capsule.
@@ -113,7 +113,6 @@ pub struct RecordHud {
     pub hovered: Option<RecordHudHit>,
     pub hovered_toolbar: Option<ToolbarHit>,
     pub(super) drag_ctrl: ToolbarDragController,
-    pub(super) toolbar_drag_ctrl: ToolbarDragController,
     pub(super) snapshot_flash_until: Option<Instant>,
 }
 
@@ -200,7 +199,6 @@ impl RecordHud {
             hovered: None,
             hovered_toolbar: None,
             drag_ctrl: ToolbarDragController::default(),
-            toolbar_drag_ctrl: ToolbarDragController::default(),
             snapshot_flash_until: None,
         })
     }
@@ -218,10 +216,9 @@ impl RecordHud {
         f64::from(self.integer_scale.max(1))
     }
 
-    /// Return `true` when any pointer drag (capsule, toolbar, slider/picker, or canvas shape) is active.
+    /// Return `true` when any pointer drag (capsule, slider/picker, or canvas shape) is active.
     pub fn is_dragging(&self) -> bool {
         self.drag_ctrl.is_dragging()
-            || self.toolbar_drag_ctrl.is_dragging()
             || self.editor.is_dragging()
             || self.editor.is_toolbar_dragging()
     }
@@ -257,11 +254,11 @@ impl RecordHud {
             self.logical_w,
             self.logical_h,
             &state,
-            self.toolbar_drag_ctrl.offset,
+            (0.0, 0.0),
         )
     }
 
-    /// Trigger the 320ms lime highlight feedback on the snapshot button and border.
+    /// Trigger the 320ms highlight feedback on the snapshot button and border.
     pub fn trigger_snapshot_flash(&mut self) {
         self.snapshot_flash_until = Some(Instant::now() + SNAPSHOT_FLASH_DURATION);
         self.needs_redraw = true;

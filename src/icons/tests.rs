@@ -6,7 +6,9 @@ use super::*;
 
 #[test]
 fn all_embedded_lucide_icons_parse_with_valid_24x24_bounds() {
-    assert_eq!(IconKind::ALL.len(), 45);
+    assert_eq!(IconKind::ALL.len(), 47);
+    assert!(IconKind::ALL.contains(&IconKind::FolderDown));
+    assert!(IconKind::ALL.contains(&IconKind::Trash));
     assert!(IconKind::ALL.contains(&IconKind::GripVertical));
     assert!(IconKind::ALL.contains(&IconKind::Play));
     assert!(IconKind::ALL.contains(&IconKind::Pause));

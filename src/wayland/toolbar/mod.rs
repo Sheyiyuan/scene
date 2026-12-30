@@ -47,7 +47,8 @@ pub enum ToolbarMode {
     Standalone,
     /// Pin in-place annotation: unified `AnnotationPalette` with `[保存]`, `[复制]`, `[完成]`.
     Pin,
-    /// Recording HUD live screen annotation: unified `AnnotationPalette` with `[清空]`, `[完成]`.
+    /// Recording HUD live screen annotation: unified `AnnotationPalette` with `[清空]`
+    /// (anchored directly to the draggable HUD capsule; no duplicate `Done` or second drag grip).
     Record,
 }
 
@@ -339,7 +340,6 @@ const BTN_COPY_W: f32 = 64.0;
 const BTN_CANCEL_W: f32 = 28.0;
 const BTN_CLEAR_W: f32 = 28.0;
 const BTN_DONE_W: f32 = 58.0;
-const BTN_RECORD_DONE_W: f32 = 64.0;
 
 const POPOVER_GAP_Y: f32 = 8.0;
 const ATTR_PAD_X: f32 = 10.0;

@@ -9,6 +9,7 @@ use crate::{
     geometry::RectI,
     ime::ComposedView,
     text::TextEngine,
+    theme::{self, ThemeMode},
 };
 
 use super::*;
@@ -541,19 +542,53 @@ fn toolbar_offset_clamps_to_bounds_and_flips_popover_above_unified_card() {
 }
 
 #[test]
-fn record_mode_toolbar_filters_tools_hides_eyedropper_and_anchors_to_hud_capsule() {
+fn record_mode_toolbar_filters_tools_omits_grip_and_done_and_anchors_to_hud_capsule() {
     let km = Keymap::default_map();
     let rect_state = sample_state(Some(AnnotationTool::Rect), false);
-    let capsule_mid = (600.0_f32, 300.0_f32, 353.0_f32, 38.0_f32);
+    let capsule_mid = (600.0_f32, 300.0_f32, 344.0_f32, 36.0_f32);
 
-    // 1. Anchors below capsule with 10px gap when space permits.
+    // 1. Compact tools row omits both DragHandle and duplicate Done (< 400px wide).
+    let (tools_w, tools_h) = ToolbarLayout::tools_row_size(ToolbarMode::Record);
+    assert!(
+        (tools_w - 384.0).abs() < 0.01,
+        "expected compact Record tools row width 384px, got {tools_w}"
+    );
+    assert!((tools_h - TOOLS_ROW_H).abs() < 0.01);
+
+    // Overlay, Standalone, and Pin keep DragHandle; Record omits it.
+    for mode in [
+        ToolbarMode::Overlay,
+        ToolbarMode::Standalone,
+        ToolbarMode::Pin,
+    ] {
+        let lay = ToolbarLayout::compute_for_overlay(
+            RectI::new(200, 150, 600, 400),
+            1920,
+            1080,
+            mode,
+            &rect_state,
+        );
+        assert!(
+            lay.item_rect(ToolbarHit::DragHandle).is_some(),
+            "{mode:?} must keep DragHandle"
+        );
+    }
+
+    // 2. Anchors below capsule with 10px gap when space permits.
     let below =
         ToolbarLayout::compute_for_record_hud(capsule_mid, 1920, 1080, &rect_state, (0.0, 0.0));
     assert!((below.main_rect.1 - (capsule_mid.1 + capsule_mid.3 + 10.0)).abs() < 0.01);
     let attr_below = below.attr_rect.expect("Rect tool shows attribute capsule");
     assert!(attr_below.1 > below.main_rect.1);
 
-    // 2. Exposes exactly 9 live vector tools (no Mosaic, no Loupe) and hides Eyedropper.
+    // 3. Exposes exactly 9 live vector tools (no Mosaic, no Loupe), hides Eyedropper,
+    //    and omits redundant DragHandle and Done controls.
+    assert!(below.item_rect(ToolbarHit::DragHandle).is_none());
+    assert!(
+        below
+            .item_rect(ToolbarHit::Action(ToolbarAction::Done))
+            .is_none()
+    );
     assert!(
         below
             .item_rect(ToolbarHit::Tool(AnnotationTool::Mosaic))
@@ -572,17 +607,10 @@ fn record_mode_toolbar_filters_tools_hides_eyedropper_and_anchors_to_hud_capsule
         );
     }
 
-    // 3. Right action cluster is [ClearAll, Done] with concise tooltips.
-    assert!(
-        below
-            .item_rect(ToolbarHit::Action(ToolbarAction::ClearAll))
-            .is_some()
-    );
-    assert!(
-        below
-            .item_rect(ToolbarHit::Action(ToolbarAction::Done))
-            .is_some()
-    );
+    // 4. Right action cluster is [ClearAll] only (neutral at rest, disabled when empty).
+    let clear_r = below
+        .item_rect(ToolbarHit::Action(ToolbarAction::ClearAll))
+        .expect("Record mode must include ClearAll");
     assert!(
         below
             .item_rect(ToolbarHit::Action(ToolbarAction::Copy))
@@ -602,18 +630,22 @@ fn record_mode_toolbar_filters_tools_hides_eyedropper_and_anchors_to_hud_capsule
         ),
         Some(("清空批注".to_owned(), None))
     );
+
+    let mut empty_state = rect_state.clone();
+    empty_state.has_annotations = false;
+    let empty_layout =
+        ToolbarLayout::compute_for_record_hud(capsule_mid, 1920, 1080, &empty_state, (0.0, 0.0));
     assert_eq!(
-        tooltip_for_hit(
-            ToolbarHit::Action(ToolbarAction::Done),
-            ToolbarMode::Record,
-            false,
-            &km
+        empty_layout.hit_test(
+            (clear_r.0 + clear_r.2 * 0.5) as f64,
+            (clear_r.1 + clear_r.3 * 0.5) as f64
         ),
-        Some(("退出批注".to_owned(), Some("Esc".to_owned())))
+        None,
+        "ClearAll must be non-interactive when empty"
     );
 
-    // 4. Near bottom of screen -> entire unified card flips cleanly above capsule.
-    let capsule_bottom = (600.0_f32, 1020.0_f32, 353.0_f32, 38.0_f32);
+    // 5. Near bottom of screen -> entire unified card flips cleanly above capsule.
+    let capsule_bottom = (600.0_f32, 1020.0_f32, 344.0_f32, 36.0_f32);
     let above =
         ToolbarLayout::compute_for_record_hud(capsule_bottom, 1920, 1080, &rect_state, (0.0, 0.0));
     let pal_above = above.palette_rect.expect("unified palette rect");
@@ -623,7 +655,7 @@ fn record_mode_toolbar_filters_tools_hides_eyedropper_and_anchors_to_hud_capsule
         .expect("attached attr row inside unified card");
     assert!((attr_above.1 - (pal_above.1 + TOOLS_ROW_H + ATTR_DIVIDER_H)).abs() < 0.01);
 
-    // 5. Drag offset clamps strictly within monitor bounds and renders cleanly at 1.25x.
+    // 6. Clamps cleanly and renders in both Dark and Light themes at 1.25x.
     let clamped = ToolbarLayout::clamp_record_hud_offset(
         capsule_mid,
         1280,
@@ -635,14 +667,20 @@ fn record_mode_toolbar_filters_tools_hides_eyedropper_and_anchors_to_hud_capsule
     assert!((moved.main_rect.0 - 10.0).abs() < 0.01);
     assert!((moved.main_rect.1 - 10.0).abs() < 0.01);
 
-    let mut pix = Pixmap::new(1600, 900).unwrap();
+    let _theme_guard = theme::TEST_THEME_LOCK.write().unwrap();
+    let prev_mode = theme::theme_mode();
     let mut text = TextEngine::new();
-    moved.draw(
-        &mut pix,
-        &rect_state,
-        Some(ToolbarHit::Action(ToolbarAction::ClearAll)),
-        &mut text,
-        1.25,
-    );
-    assert!(pix.data().iter().any(|&b| b != 0));
+    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+        theme::set_theme_mode(mode);
+        let mut pix = Pixmap::new(1600, 900).unwrap();
+        moved.draw(
+            &mut pix,
+            &rect_state,
+            Some(ToolbarHit::Action(ToolbarAction::ClearAll)),
+            &mut text,
+            1.25,
+        );
+        assert!(pix.data().iter().any(|&b| b != 0));
+    }
+    theme::set_theme_mode(prev_mode);
 }

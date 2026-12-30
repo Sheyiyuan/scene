@@ -11,8 +11,7 @@ use crate::{
     wayland::{
         editor::EditorPointerEvent,
         toolbar::{
-            ToolbarAction, ToolbarHit, ToolbarLayout, cursor_shape_for_toolbar_drag,
-            cursor_shape_for_toolbar_hit,
+            ToolbarAction, ToolbarHit, cursor_shape_for_toolbar_drag, cursor_shape_for_toolbar_hit,
         },
     },
 };
@@ -55,7 +54,6 @@ impl RecordHud {
         self.editor.draft = None;
         self.editor.selected_item = None;
         let _ = self.editor.end_toolbar_drag();
-        let _ = self.toolbar_drag_ctrl.on_release();
         self.annotating = false;
         self.hovered_toolbar = None;
         self.needs_redraw = true;
@@ -98,19 +96,6 @@ impl RecordHud {
                 .drag_ctrl
                 .on_motion(pos, |off| RecordHudLayout::clamp_offset(rect, bw, bh, off))
             {
-                self.needs_redraw = true;
-            }
-            return;
-        }
-
-        if self.toolbar_drag_ctrl.is_dragging() {
-            let capsule_rect = self.layout().capsule_rect;
-            let bw = self.logical_w;
-            let bh = self.logical_h;
-            let state = self.toolbar_state();
-            if self.toolbar_drag_ctrl.on_motion(pos, |off| {
-                ToolbarLayout::clamp_record_hud_offset(capsule_rect, bw, bh, &state, off)
-            }) {
                 self.needs_redraw = true;
             }
             return;
@@ -193,27 +178,11 @@ impl RecordHud {
             return RecordHudAction::None;
         }
 
-        // 2. Annotation toolbar capsule, attribute capsule, color picker, and font picker.
+        // 2. Annotation palette (anchored directly to HUD capsule), color picker, and font picker.
         let tb_layout = self.toolbar_layout();
-        let tb_hit = tb_layout.hit_test(pos.0, pos.1);
-        let is_tb_drag_zone = tb_hit == Some(ToolbarHit::DragHandle)
-            || (tb_hit.is_none() && tb_layout.contains_primary_capsule(pos.0, pos.1));
-        if is_tb_drag_zone {
-            let reset = self.toolbar_drag_ctrl.on_grip_press_at(pos, Instant::now());
-            if reset {
-                let _ = self.update_hover_state(pos);
-            } else {
-                self.hovered = None;
-                self.hovered_toolbar = None;
-            }
-            self.needs_redraw = true;
-            return RecordHudAction::SyncInputRegion;
-        }
-
-        if let Some(tb_hit) = tb_hit {
-            self.toolbar_drag_ctrl.clear_double_click_history();
+        if let Some(tb_hit) = tb_layout.hit_test(pos.0, pos.1) {
             return match tb_hit {
-                ToolbarHit::DragHandle => unreachable!(),
+                ToolbarHit::DragHandle => RecordHudAction::None,
                 ToolbarHit::Action(ToolbarAction::ClearAll) => {
                     let had_ime =
                         self.editor.is_text_editing() || self.editor.is_font_picker_open();
@@ -226,7 +195,6 @@ impl RecordHud {
                         RecordHudAction::SyncInputRegion
                     }
                 }
-                ToolbarHit::Action(ToolbarAction::Done) => RecordHudAction::ToggleAnnotate,
                 ToolbarHit::Action(_) => RecordHudAction::None,
                 ToolbarHit::Slider(_) | ToolbarHit::PickerSv | ToolbarHit::PickerHue => {
                     if self.editor.begin_toolbar_drag(&tb_layout, tb_hit, pos) {
@@ -301,9 +269,6 @@ impl RecordHud {
         if self.drag_ctrl.on_release() {
             changed = true;
         }
-        if self.toolbar_drag_ctrl.on_release() {
-            changed = true;
-        }
         if self.editor.end_toolbar_drag() {
             changed = true;
         }
@@ -339,7 +304,7 @@ impl RecordHud {
     }
 
     pub fn cursor_shape_at(&self, pos: (f64, f64)) -> Shape {
-        if self.drag_ctrl.is_dragging() || self.toolbar_drag_ctrl.is_dragging() {
+        if self.drag_ctrl.is_dragging() {
             return Shape::Grabbing;
         }
         if let Some(td) = self.editor.toolbar_drag {
@@ -381,9 +346,6 @@ impl RecordHud {
                 self.editor.doc.can_undo(),
                 self.editor.doc.can_redo(),
             );
-        }
-        if tb_layout.contains_primary_capsule(pos.0, pos.1) {
-            return Shape::Grab;
         }
         if tb_layout.contains_any_capsule(pos.0, pos.1) {
             return Shape::Default;
