@@ -27,7 +27,7 @@ fn rects_overlap(a: (f32, f32, f32, f32), b: RectI) -> bool {
 }
 
 #[test]
-fn scroll_hud_matches_358x38_deck_and_record_hud_with_zero_shift() {
+fn scroll_hud_matches_384x38_deck_and_record_hud_with_zero_shift() {
     let rect = RectI::new(360, 220, 640, 360);
     let bw = 1920u32;
     let bh = 1080u32;
@@ -43,7 +43,7 @@ fn scroll_hud_matches_358x38_deck_and_record_hud_with_zero_shift() {
     let rec_layout = RecordHudLayout::compute(rect, bw, bh, (0.0, 0.0), false);
     let scroll_layout = ScrollHudLayout::compute(rect, bw, bh, (0.0, 0.0));
 
-    assert!((SCROLL_HUD_W - 358.0).abs() < 0.01);
+    assert!((SCROLL_HUD_W - 384.0).abs() < 0.01);
     assert!((SCROLL_HUD_H - 38.0).abs() < 0.01);
     assert!((SCROLL_HUD_W - CAPTURE_DECK_W).abs() < 0.01);
     assert!((SCROLL_HUD_H - CAPTURE_DECK_H).abs() < 0.01);
@@ -61,11 +61,11 @@ fn scroll_hud_matches_358x38_deck_and_record_hud_with_zero_shift() {
     let cancel = scroll_layout.item_rect(ScrollHudHit::Cancel).unwrap();
 
     assert_eq!((grip.0 - cx, grip.2), (6.0, 12.0));
-    assert!((scroll_layout.sep_x - (cx + 196.0)).abs() < 0.01);
-    assert_eq!((pin.0 - cx, pin.2, pin.3), (204.0, 30.0, 26.0));
-    assert_eq!((save.0 - cx, save.2, save.3), (238.0, 30.0, 26.0));
-    assert_eq!((copy.0 - cx, copy.2, copy.3), (274.0, 52.0, 26.0));
-    assert_eq!((cancel.0 - cx, cancel.2, cancel.3), (332.0, 20.0, 26.0));
+    assert!((scroll_layout.sep_x - (cx + 222.0)).abs() < 0.01);
+    assert_eq!((pin.0 - cx, pin.2, pin.3), (230.0, 30.0, 26.0));
+    assert_eq!((save.0 - cx, save.2, save.3), (264.0, 30.0, 26.0));
+    assert_eq!((copy.0 - cx, copy.2, copy.3), (300.0, 52.0, 26.0));
+    assert_eq!((cancel.0 - cx, cancel.2, cancel.3), (358.0, 20.0, 26.0));
 }
 
 #[test]

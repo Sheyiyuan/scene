@@ -16,7 +16,7 @@ use crate::{
     theme::{self, MAGNIFIER_CARD_H, MAGNIFIER_CARD_W, PANEL_RADIUS, rgba_tuple},
 };
 
-use super::super::DaemonState;
+use super::super::{DaemonState, vision::draw_status_pill};
 use super::{CaptureOverlay, OverlayPhase, state::sample_physical_coords};
 
 impl CaptureOverlay {
@@ -100,6 +100,9 @@ impl CaptureOverlay {
             _ => None,
         };
         let toolbar_layout = selected_rect.map(|rect| self.toolbar_layout(monitor_idx, rect));
+        let qr_pill_layout = selected_rect.and_then(|rect| self.qr_pill_layout(monitor_idx, rect));
+        let hovered_qr_pill = self.hovered_qr_pill;
+        let ocr_status_msg = self.ocr_status.as_ref().map(|st| st.message.clone());
 
         // Fast transparent path while capturing a live frame or on sibling monitors in Live Mode.
         let is_sibling_in_live = live_mode
@@ -478,6 +481,33 @@ impl CaptureOverlay {
                 text,
                 scale_f,
             );
+            if let Some(qr_pill) = qr_pill_layout.as_ref() {
+                qr_pill.draw(
+                    pixmap,
+                    hovered_qr_pill,
+                    mon.logical_w as f32,
+                    mon.logical_h as f32,
+                    text,
+                    scale_f,
+                );
+            }
+            if let Some(msg) = ocr_status_msg.as_deref() {
+                let anchor = (
+                    sel_rect.x as f32,
+                    sel_rect.y as f32,
+                    sel_rect.w as f32,
+                    sel_rect.h as f32,
+                );
+                draw_status_pill(
+                    pixmap,
+                    msg,
+                    anchor,
+                    mon.logical_w as f32,
+                    mon.logical_h as f32,
+                    text,
+                    scale_f,
+                );
+            }
         }
 
         // 4. 8x physical-pixel magnifier card near cursor (ONLY when annotation Eyedropper is active).

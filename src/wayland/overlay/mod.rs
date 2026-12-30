@@ -43,12 +43,14 @@ use crate::{
     protocol::CaptureDelivery,
     record::RecordOptions,
     theme::{self, DIM_OVERLAY},
+    vision::QrHit,
 };
 
 use super::{
     DaemonState, ScaleTarget,
     editor::CanvasEditor,
     toolbar::{DeckMode, DelayPopoverState, RecordPopoverState, ToolbarAnimState, ToolbarHit},
+    vision::{QrPillHit, TransientStatus},
 };
 
 pub(crate) use state::ToolbarDragController;
@@ -433,6 +435,12 @@ pub struct CaptureOverlay {
     pub(super) deck_drag: ToolbarDragController,
     pub(super) toolbar_drag: ToolbarDragController,
     pub(crate) toolbar_anim: ToolbarAnimState,
+    pub auto_detect_qr: bool,
+    pub qr_hits: Vec<QrHit>,
+    pub hovered_qr_pill: Option<QrPillHit>,
+    pub active_ocr_job: Option<u64>,
+    pub ocr_trigger_serial: Option<u32>,
+    pub ocr_status: Option<TransientStatus>,
     cached_crop: Option<(usize, RectI, RgbaImage)>,
     last_click: Option<(Instant, usize, f64, f64)>,
 }
@@ -471,6 +479,8 @@ pub enum OverlayPointerOutcome {
     CancelScrollCountdown,
     /// User toggled cursor inclusion in Scroll mode; sync daemon & tray without recapturing.
     SyncCaptureCursor(bool),
+    /// User clicked a segment on the floating auto-QR action pill.
+    QrPillClick(QrPillHit),
 }
 
 impl CaptureOverlay {
@@ -485,6 +495,7 @@ impl CaptureOverlay {
         initial_recent_fonts: Vec<String>,
         record_config: &RecordConfig,
         capture_show_cursor: bool,
+        auto_detect_qr: bool,
     ) -> Self {
         let phase = match initial_selection {
             Some((monitor_idx, rect)) if !rect.is_empty() => {
@@ -528,7 +539,7 @@ impl CaptureOverlay {
         };
         let now = Instant::now();
         let annotate_open = deck_mode == DeckMode::Photo;
-        Self {
+        let mut ov = Self {
             session_id,
             delivery,
             standalone: false,
@@ -566,9 +577,19 @@ impl CaptureOverlay {
             deck_drag: ToolbarDragController::default(),
             toolbar_drag: ToolbarDragController::default(),
             toolbar_anim: ToolbarAnimState::new(annotate_open, now),
+            auto_detect_qr,
+            qr_hits: Vec::new(),
+            hovered_qr_pill: None,
+            active_ocr_job: None,
+            ocr_trigger_serial: None,
+            ocr_status: None,
             cached_crop: None,
             last_click: None,
+        };
+        if ov.delivery == CaptureDelivery::Interactive {
+            ov.refresh_auto_qr();
         }
+        ov
     }
 
     /// Construct a standalone centered image annotation window (`scene annotate <FILE|->`).
@@ -631,6 +652,12 @@ impl CaptureOverlay {
             deck_drag: ToolbarDragController::default(),
             toolbar_drag: ToolbarDragController::default(),
             toolbar_anim: ToolbarAnimState::new(true, now),
+            auto_detect_qr: false,
+            qr_hits: Vec::new(),
+            hovered_qr_pill: None,
+            active_ocr_job: None,
+            ocr_trigger_serial: None,
+            ocr_status: None,
             cached_crop: None,
             last_click: None,
         }

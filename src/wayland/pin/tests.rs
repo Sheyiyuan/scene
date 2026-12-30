@@ -87,32 +87,42 @@ fn context_menu_entries_reflect_annotating_ghost_and_collapsed_states() {
     let keymap = Keymap::default();
 
     let normal = build_menu_entries(false, false, false, &keymap);
-    assert_eq!(normal.len(), 9);
+    assert_eq!(normal.len(), 11);
     assert_eq!(normal[0].action, Action::PinCopy);
     assert_eq!(normal[1].action, Action::PinSave);
     assert_eq!(normal[1].icon, Some(IconKind::Save));
     assert_eq!(normal[2].action, Action::PinSaveAs);
     assert_eq!(normal[2].icon, Some(IconKind::FolderDown));
     assert_ne!(normal[1].icon, normal[2].icon);
-    assert_eq!(normal[3].action, Action::PinAnnotateToggle);
-    assert_eq!(normal[3].label, "原地二次批注");
+    assert_eq!(normal[3].action, Action::PinOcr);
+    assert_eq!(normal[3].label, "识别文字");
+    assert_eq!(normal[3].icon, Some(IconKind::Ocr));
+    assert_eq!(normal[3].shortcut.as_deref(), Some("O"));
     assert!(normal[3].separator_before);
-    assert_eq!(normal[4].action, Action::PinGhostToggle);
-    assert_eq!(normal[4].label, "开启鼠标穿透");
-    assert!(normal[4].separator_before);
-    assert_eq!(normal[7].action, Action::PinCollapseToggle);
-    assert_eq!(normal[7].label, "折叠为缩略图");
-    assert_eq!(normal[7].icon, Some(IconKind::Collapse));
-    assert_eq!(normal[8].action, Action::PinClose);
-    assert!(normal[8].danger);
-    assert!(normal[8].separator_before);
+    assert_eq!(normal[4].action, Action::PinQr);
+    assert_eq!(normal[4].label, "识别二维码");
+    assert_eq!(normal[4].icon, Some(IconKind::QrCode));
+    assert_eq!(normal[4].shortcut.as_deref(), Some("Q"));
+    assert!(!normal[4].separator_before);
+    assert_eq!(normal[5].action, Action::PinAnnotateToggle);
+    assert_eq!(normal[5].label, "原地二次批注");
+    assert!(normal[5].separator_before);
+    assert_eq!(normal[6].action, Action::PinGhostToggle);
+    assert_eq!(normal[6].label, "开启鼠标穿透");
+    assert!(normal[6].separator_before);
+    assert_eq!(normal[9].action, Action::PinCollapseToggle);
+    assert_eq!(normal[9].label, "折叠为缩略图");
+    assert_eq!(normal[9].icon, Some(IconKind::Collapse));
+    assert_eq!(normal[10].action, Action::PinClose);
+    assert!(normal[10].danger);
+    assert!(normal[10].separator_before);
     assert!(normal.iter().any(|e| e.shortcut.is_some()));
 
     let toggled = build_menu_entries(true, true, true, &keymap);
-    assert_eq!(toggled[3].label, "退出二次批注");
-    assert_eq!(toggled[4].label, "关闭鼠标穿透");
-    assert_eq!(toggled[7].label, "展开原图");
-    assert_eq!(toggled[7].icon, Some(IconKind::Expand));
+    assert_eq!(toggled[5].label, "退出二次批注");
+    assert_eq!(toggled[6].label, "关闭鼠标穿透");
+    assert_eq!(toggled[9].label, "展开原图");
+    assert_eq!(toggled[9].icon, Some(IconKind::Expand));
 }
 
 #[test]

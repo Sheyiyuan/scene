@@ -482,7 +482,10 @@ fn draw_palette_action_button(
                 scale,
             );
         }
-        ToolbarAction::LiveToggle | ToolbarAction::ToggleAnnotate | ToolbarAction::ClearAll => {}
+        ToolbarAction::LiveToggle
+        | ToolbarAction::ToggleAnnotate
+        | ToolbarAction::Ocr
+        | ToolbarAction::ClearAll => {}
     }
 }
 

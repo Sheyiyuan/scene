@@ -199,6 +199,7 @@ fn live_mode_hides_palette_dims_annotate_and_keeps_capture_deck_interactive() {
         ToolbarHit::DeckMode(DeckMode::Scroll),
         ToolbarHit::DeckCursorToggle,
         ToolbarHit::Action(ToolbarAction::LiveToggle),
+        ToolbarHit::Action(ToolbarAction::Ocr),
         ToolbarHit::Action(ToolbarAction::Pin),
         ToolbarHit::Action(ToolbarAction::Save),
         ToolbarHit::Action(ToolbarAction::Copy),
@@ -257,11 +258,11 @@ fn live_mode_hides_palette_dims_annotate_and_keeps_capture_deck_interactive() {
 }
 
 #[test]
-fn capture_deck_single_row_358x38_alignment_wheel_logic_and_themes() {
+fn capture_deck_single_row_384x38_alignment_wheel_logic_and_themes() {
     let sel = RectI::new(300, 180, 640, 360);
 
     // 1. Photo mode (default-open slim AnnotationPalette when active_tool == None):
-    //    CaptureDeck is exact 358 x 38 below selection, slim 38px palette above selection.
+    //    CaptureDeck is exact 384 x 38 below selection, slim 38px palette above selection.
     let mut photo_state = sample_state(None, false);
     photo_state.annotate_open = true;
     photo_state.deck_mode = DeckMode::Photo;
@@ -269,10 +270,31 @@ fn capture_deck_single_row_358x38_alignment_wheel_logic_and_themes() {
     let photo_layout =
         ToolbarLayout::compute_for_overlay(sel, 1920, 1080, ToolbarMode::Overlay, &photo_state);
     let photo_deck = photo_layout.deck_rect.expect("Photo CaptureDeck rect");
-    assert!((photo_deck.2 - 358.0).abs() < 0.01);
+    assert!((photo_deck.2 - 384.0).abs() < 0.01);
     assert!((photo_deck.3 - 38.0).abs() < 0.01);
     assert!((photo_deck.2 - CAPTURE_DECK_W).abs() < 0.01);
     assert!((photo_deck.3 - CAPTURE_DECK_H).abs() < 0.01);
+    let ocr_r = photo_layout
+        .item_rect(ToolbarHit::Action(ToolbarAction::Ocr))
+        .expect("Photo OCR button rect");
+    assert_eq!(
+        photo_layout.hit_test(
+            (ocr_r.0 + ocr_r.2 * 0.5) as f64,
+            (ocr_r.1 + ocr_r.3 * 0.5) as f64,
+        ),
+        Some(ToolbarHit::Action(ToolbarAction::Ocr))
+    );
+    let km_ocr = Keymap::default_map();
+    let (ocr_tip, ocr_sc) = tooltip_for_hit(
+        ToolbarHit::Action(ToolbarAction::Ocr),
+        ToolbarMode::Overlay,
+        false,
+        &km_ocr,
+    )
+    .expect("OCR tooltip");
+    assert_eq!(ocr_tip, "提取文字");
+    assert!(!ocr_tip.contains('(') && !ocr_tip.contains('（'));
+    assert_eq!(ocr_sc.as_deref(), Some("O"));
     let slim_pal = photo_layout
         .palette_rect
         .expect("default-open AnnotationPalette");
@@ -280,7 +302,7 @@ fn capture_deck_single_row_358x38_alignment_wheel_logic_and_themes() {
     assert!(photo_deck.1 >= sel.bottom() as f32);
     assert!(slim_pal.1 + slim_pal.3 <= sel.y as f32);
 
-    // 2. Record Ready & Scroll Ready modes: IDENTICAL 358 x 38 rect at IDENTICAL (x, y) (zero shift!).
+    // 2. Record Ready & Scroll Ready modes: IDENTICAL 384 x 38 rect at IDENTICAL (x, y) (zero shift!).
     let mut rec_state = sample_state(Some(AnnotationTool::Text), true);
     rec_state.font_picker_open = true;
     rec_state.deck_mode = DeckMode::Record;

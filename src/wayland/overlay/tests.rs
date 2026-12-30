@@ -146,6 +146,7 @@ fn overlay_annotate_default_open_toggle_shortcut_and_independent_drags() {
         Vec::new(),
         &RecordConfig::default(),
         false,
+        true,
     );
 
     // 1. Default Overlay state: Photo mode, annotate_open = true (slim strip), no active tool.
@@ -258,6 +259,7 @@ fn delay_custom_input_typing_clamping_backspace_and_shortcut_suppression() {
         Vec::new(),
         &RecordConfig::default(),
         false,
+        true,
     );
     let mods = Modifiers::default();
 
@@ -316,6 +318,7 @@ fn deck_wheel_quick_adjust_and_popover_mutual_exclusivity() {
         Vec::new(),
         &RecordConfig::default(),
         false,
+        true,
     );
 
     // Wheel over Delay Timer accumulates fractional notches (0.5 + 0.5 -> +1) and clamps 0..=15.

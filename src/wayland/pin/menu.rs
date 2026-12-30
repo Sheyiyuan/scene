@@ -279,6 +279,14 @@ pub(super) fn build_menu_entries(
             false,
             false,
         ),
+        entry(Action::PinOcr, "识别文字", Some(IconKind::Ocr), false, true),
+        entry(
+            Action::PinQr,
+            "识别二维码",
+            Some(IconKind::QrCode),
+            false,
+            false,
+        ),
         entry(
             Action::PinAnnotateToggle,
             annotate_label,

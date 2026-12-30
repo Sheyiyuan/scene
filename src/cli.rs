@@ -34,6 +34,10 @@ pub(crate) enum Commands {
     Capture(CaptureArgs),
     /// Start interactive vertical scroll capture (`scene capture --scroll` alias)
     Scroll,
+    /// Extract text via offline OCR from a PNG file or interactive region capture
+    Ocr(OcrArgs),
+    /// Decode QR codes from a PNG file or interactive region capture
+    Qr(QrArgs),
     /// Record screen region or full display to MP4, GIF, WebP, or WebM
     Record(RecordArgs),
     /// Annotate an existing PNG file, stdin PNG (`-`), or history entry in a standalone window
@@ -86,6 +90,40 @@ impl From<CliCaptureMode> for CaptureMode {
             CliCaptureMode::Screen => Self::Screen,
         }
     }
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct OcrArgs {
+    /// PNG file path to recognize offline (omit for interactive region OCR)
+    #[arg(value_name = "PATH", conflicts_with = "download_models")]
+    pub(crate) path: Option<PathBuf>,
+
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    pub(crate) json: bool,
+
+    /// Copy recognized text to clipboard via running daemon
+    #[arg(long, conflicts_with = "download_models")]
+    pub(crate) copy: bool,
+
+    /// Download and verify offline PP-OCRv5 ONNX models
+    #[arg(long = "download-models")]
+    pub(crate) download_models: bool,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct QrArgs {
+    /// PNG file path to scan offline (omit for interactive region QR decode)
+    #[arg(value_name = "PATH")]
+    pub(crate) path: Option<PathBuf>,
+
+    /// Emit machine-readable JSON
+    #[arg(long)]
+    pub(crate) json: bool,
+
+    /// Copy decoded QR payload to clipboard via running daemon
+    #[arg(long)]
+    pub(crate) copy: bool,
 }
 
 #[derive(Debug, Args)]

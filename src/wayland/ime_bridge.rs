@@ -390,6 +390,7 @@ impl DaemonState {
     }
 
     pub(super) fn on_caret_tick(&mut self) {
+        self.tick_vision_timers();
         if let Some(ov) = &mut self.overlay {
             let mut dirty = false;
             if let Some(ts) = &mut ov.editor.text_session {

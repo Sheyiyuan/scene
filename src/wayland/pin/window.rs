@@ -30,7 +30,11 @@ use crate::{
     image_io::RgbaImage,
     protocol::PinSummary,
     text::TextEngine,
-    wayland::{DaemonState, ScaleTarget, editor::CanvasEditor},
+    wayland::{
+        DaemonState, ScaleTarget,
+        editor::CanvasEditor,
+        vision::{PinOcrOverlay, TransientStatus},
+    },
 };
 
 use super::PIN_SHADOW_PAD;
@@ -91,6 +95,12 @@ pub struct PinWindow {
     pub editor: CanvasEditor,
     pub annotating: bool,
 
+    pub ocr_overlay: Option<PinOcrOverlay>,
+    pub active_ocr_job: Option<u64>,
+    pub ocr_trigger_serial: Option<u32>,
+    pub ocr_job_flipped_h: bool,
+    pub vision_status: Option<TransientStatus>,
+
     pub hovered: bool,
     pub close_hovered: bool,
     pub dragging: bool,
@@ -138,6 +148,11 @@ impl PinWindow {
                 initial_recent_fonts,
             ),
             annotating: false,
+            ocr_overlay: None,
+            active_ocr_job: None,
+            ocr_trigger_serial: None,
+            ocr_job_flipped_h: false,
+            vision_status: None,
             hovered: false,
             close_hovered: false,
             dragging: false,
@@ -473,6 +488,16 @@ impl PinWindow {
         (pos.0 - cx).hypot(pos.1 - cy) <= CLOSE_BADGE_RADIUS + 2.0
     }
 
+    /// Hit-test a surface-local logical coordinate against interactive OCR text boxes.
+    pub fn hit_ocr_block(&self, pos: (f64, f64)) -> Option<usize> {
+        if self.transform.ghost || self.transform.collapsed || self.annotating {
+            return None;
+        }
+        self.ocr_overlay
+            .as_ref()
+            .and_then(|ov| ov.hit_test(&self.transform, pos))
+    }
+
     /// Record a left click on the pin body and return `true` if it forms a double-click.
     pub fn register_left_click(&mut self, pos: (f64, f64)) -> bool {
         let now = Instant::now();
@@ -583,7 +608,7 @@ impl PinWindow {
             };
         }
 
-        if self.hit_close_badge(pos) {
+        if self.hit_close_badge(pos) || self.hit_ocr_block(pos).is_some() {
             Shape::Pointer
         } else {
             Shape::Grab

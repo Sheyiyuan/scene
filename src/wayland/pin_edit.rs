@@ -152,6 +152,7 @@ impl DaemonState {
                     self.exit_pin_annotate(pin_id);
                 }
                 ToolbarAction::Pin
+                | ToolbarAction::Ocr
                 | ToolbarAction::LiveToggle
                 | ToolbarAction::ToggleAnnotate
                 | ToolbarAction::ClearAll => {}

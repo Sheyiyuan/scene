@@ -1,7 +1,7 @@
 //! Layout calculation, drag clamping, pass-through `wl_region`, hit testing, and tooltips for
 //! [`RecordHud`].
 //!
-//! Aligns pixel-for-pixel with `CaptureDeck`'s `358 × 38` (`r = 10`) single-row skeleton so
+//! Aligns pixel-for-pixel with `CaptureDeck`'s `384 × 38` (`r = 10`) single-row skeleton so
 //! transitioning from Record Ready (`[● 录制]`) to Recording Active (`[■ 00:42]`) produces `0px`
 //! horizontal or vertical layout jump.
 
@@ -18,7 +18,7 @@ use super::{RecordHud, RecordHudHit};
 pub const BORDER_THICKNESS: f32 = 2.0;
 
 /// Exact logical width of the single-row recording HUD capsule (identical to `CAPTURE_DECK_W`).
-pub const HUD_W: f32 = 358.0;
+pub const HUD_W: f32 = 384.0;
 /// Exact logical height of the single-row recording HUD capsule (identical to `CAPTURE_DECK_H`).
 pub const HUD_H: f32 = 38.0;
 
@@ -37,11 +37,11 @@ const ANNOTATE_X: f32 = 80.0;
 const PAUSE_X: f32 = 127.0;
 const DIV1_X: f32 = 171.0;
 const STATUS_X: f32 = 177.0;
-const STATUS_W: f32 = 74.0;
-const DIV2_X: f32 = 256.0;
-const STOP_X: f32 = 262.0;
+const STATUS_W: f32 = 100.0;
+const DIV2_X: f32 = 282.0;
+const STOP_X: f32 = 288.0;
 const STOP_W: f32 = 67.0;
-const CANCEL_X: f32 = 332.0;
+const CANCEL_X: f32 = 358.0;
 const CANCEL_W: f32 = 20.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -159,7 +159,7 @@ pub fn compute_outer_border_strips(
     ]
 }
 
-/// Pure computed logical layout for the recording HUD border and `358 × 38` control capsule.
+/// Pure computed logical layout for the recording HUD border and `384 × 38` control capsule.
 #[derive(Debug, Clone)]
 pub struct RecordHudLayout {
     pub rect: RectI,
@@ -175,7 +175,7 @@ pub struct RecordHudLayout {
 }
 
 impl RecordHudLayout {
-    /// Fixed logical dimensions `(width, height)` of the control capsule (`332 × 38`),
+    /// Fixed logical dimensions `(width, height)` of the control capsule (`384 × 38`),
     /// matching [`crate::wayland::toolbar::CAPTURE_DECK_W`] × `CAPTURE_DECK_H`.
     pub const fn capsule_size() -> (f32, f32) {
         (HUD_W, HUD_H)

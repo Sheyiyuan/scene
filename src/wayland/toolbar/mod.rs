@@ -66,6 +66,7 @@ pub enum ToolbarMode {
 pub enum ToolbarAction {
     LiveToggle,
     ToggleAnnotate,
+    Ocr,
     Pin,
     Save,
     Copy,

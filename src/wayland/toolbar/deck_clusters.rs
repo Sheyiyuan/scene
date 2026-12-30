@@ -1,5 +1,5 @@
 //! Right-hand mode-specific action clusters for `CaptureDeck` (`Photo`, `Record`, and `Scroll`)
-//! sharing identical `x = 172..331` bounding coordinates for zero-shift crossfade transitions.
+//! sharing identical `x = 172..357` bounding coordinates for zero-shift crossfade transitions.
 
 use tiny_skia::{FillRule, Pixmap, Rect, Transform};
 
@@ -48,7 +48,9 @@ pub(super) fn draw_photo_right_cluster(
     draw_annotate_toggle(pixmap, ann, state, hovered == Some(ann.hit), scale);
     let live = item(ToolbarHit::Action(ToolbarAction::LiveToggle), 206.0, 26.0);
     draw_deck_live_toggle(pixmap, live, state, hovered == Some(live.hit), scale);
-    let pin = item(ToolbarHit::Action(ToolbarAction::Pin), 243.0, 24.0);
+    let ocr = item(ToolbarHit::Action(ToolbarAction::Ocr), 243.0, 24.0);
+    draw_ocr_action(pixmap, ocr, hovered == Some(ocr.hit), scale);
+    let pin = item(ToolbarHit::Action(ToolbarAction::Pin), 269.0, 24.0);
     draw_icon_action(
         pixmap,
         pin,
@@ -57,7 +59,7 @@ pub(super) fn draw_photo_right_cluster(
         hovered == Some(pin.hit),
         scale,
     );
-    let save = item(ToolbarHit::Action(ToolbarAction::Save), 269.0, 24.0);
+    let save = item(ToolbarHit::Action(ToolbarAction::Save), 295.0, 24.0);
     draw_icon_action(
         pixmap,
         save,
@@ -66,7 +68,7 @@ pub(super) fn draw_photo_right_cluster(
         hovered == Some(save.hit),
         scale,
     );
-    let copy = item(ToolbarHit::Action(ToolbarAction::Copy), 297.0, 32.0);
+    let copy = item(ToolbarHit::Action(ToolbarAction::Copy), 323.0, 32.0);
     draw_icon_action(
         pixmap,
         copy,
@@ -97,7 +99,7 @@ pub(super) fn draw_record_right_cluster(
     draw_record_summary_pill(pixmap, dx, dy, state, hovered, text, scale);
     let start = HitItem {
         hit: ToolbarHit::RecordStart,
-        x: dx + 262.0,
+        x: dx + 288.0,
         y: dy + ROW_Y,
         w: 67.0,
         h: CTRL_H,
@@ -133,9 +135,9 @@ pub(super) fn draw_scroll_right_cluster(
         pixmap.fill_rect(r, &aa_paint(pal.sep), xf, None);
     }
 
-    // Read-only selection size pill (x = 177..251, 74 x 26, r = 6).
+    // Read-only selection size pill (x = 177..277, 100 x 26, r = 6).
     let sx = dx + DECK_SUMMARY_X;
-    let sw = 74.0_f32;
+    let sw = 100.0_f32;
     if let Some(path) = theme::rounded_rect_path(sx, sy, sw, CTRL_H, CONTROL_RADIUS) {
         pixmap.fill_path(
             &path,
@@ -169,8 +171,8 @@ pub(super) fn draw_scroll_right_cluster(
         scale,
     );
 
-    // Primary accent Start Scroll CTA (x = 262..329, 67 x 26, r = 6).
-    let cx = dx + 262.0;
+    // Primary accent Start Scroll CTA (x = 288..355, 67 x 26, r = 6).
+    let cx = dx + 288.0;
     let cw = 67.0_f32;
     let is_hov = hovered == Some(ToolbarHit::ScrollStart);
     let fill = if is_hov { pal.accent_hover } else { pal.accent };
@@ -263,6 +265,31 @@ fn draw_deck_live_toggle(
         item.x + item.w * 0.5,
         item.y + item.h * 0.5,
         13.0,
+        fg,
+        scale,
+    );
+}
+
+fn draw_ocr_action(pixmap: &mut Pixmap, item: HitItem, is_hovered: bool, scale: f32) {
+    let pal = theme::palette();
+    draw_deck_toggle_box(pixmap, item, false, is_hovered, false, scale);
+    let fg = if !crate::vision::OCR_COMPILED_IN {
+        rgba_tuple(if is_hovered {
+            pal.text_secondary
+        } else {
+            pal.icon_disabled
+        })
+    } else if is_hovered {
+        rgba_tuple(pal.text_primary)
+    } else {
+        rgba_tuple(pal.icon_default)
+    };
+    theme::draw_icon(
+        pixmap,
+        IconKind::Ocr,
+        item.x + item.w * 0.5,
+        item.y + item.h * 0.5,
+        13.5,
         fg,
         scale,
     );

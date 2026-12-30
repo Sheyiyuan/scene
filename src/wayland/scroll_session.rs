@@ -358,6 +358,8 @@ impl DaemonState {
             CaptureDelivery::Copy
             | CaptureDelivery::Interactive
             | CaptureDelivery::Scroll
+            | CaptureDelivery::Ocr
+            | CaptureDelivery::Qr
             | CaptureDelivery::Record(_) => {
                 let (w, h) = (image.width, image.height);
                 self.copy_image_to_clipboard(&image, serial);

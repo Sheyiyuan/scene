@@ -307,7 +307,16 @@ impl DaemonState {
                 pin.latest_pointer_pos = event.position;
                 if !pin.dragging {
                     let close_hit = pin.hit_close_badge(event.position);
-                    if !pin.hovered || pin.close_hovered != close_hit {
+                    let ocr_hit = if close_hit {
+                        None
+                    } else {
+                        pin.hit_ocr_block(event.position)
+                    };
+                    let ocr_changed = pin
+                        .ocr_overlay
+                        .as_mut()
+                        .is_some_and(|ov| ov.set_hovered(ocr_hit));
+                    if !pin.hovered || pin.close_hovered != close_hit || ocr_changed {
                         pin.hovered = true;
                         pin.close_hovered = close_hit;
                         pin.mark_dirty();
@@ -316,7 +325,11 @@ impl DaemonState {
             }
             PointerEventKind::Leave { .. } => {
                 let pin = &mut self.pins[pin_idx];
-                if !pin.dragging && (pin.hovered || pin.close_hovered) {
+                let ocr_changed = pin
+                    .ocr_overlay
+                    .as_mut()
+                    .is_some_and(|ov| ov.set_hovered(None));
+                if !pin.dragging && (pin.hovered || pin.close_hovered || ocr_changed) {
                     pin.hovered = false;
                     pin.close_hovered = false;
                     pin.mark_dirty();
@@ -329,18 +342,32 @@ impl DaemonState {
                     *fallback_motion_pin = Some(pin_idx);
                 } else {
                     let close_hit = pin.hit_close_badge(event.position);
-                    if !pin.hovered || pin.close_hovered != close_hit {
+                    let ocr_hit = if close_hit {
+                        None
+                    } else {
+                        pin.hit_ocr_block(event.position)
+                    };
+                    let ocr_changed = pin
+                        .ocr_overlay
+                        .as_mut()
+                        .is_some_and(|ov| ov.set_hovered(ocr_hit));
+                    if !pin.hovered || pin.close_hovered != close_hit || ocr_changed {
                         pin.hovered = true;
                         pin.close_hovered = close_hit;
                         pin.mark_dirty();
                     }
                 }
             }
-            PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+            PointerEventKind::Press { button, serial, .. } if button == BTN_LEFT => {
                 self.close_context_menu();
                 self.focused_pin_id = Some(pin_id);
                 if self.pins[pin_idx].hit_close_badge(event.position) {
                     self.remove_pin(pin_id);
+                    return;
+                }
+                if let Some(block_idx) = self.pins[pin_idx].hit_ocr_block(event.position) {
+                    self.copy_pin_ocr_block(pin_idx, block_idx, Some(serial));
+                    self.refresh_cursor_shape_for(surface, event.position);
                     return;
                 }
                 if self.pins[pin_idx].register_left_click(event.position) {

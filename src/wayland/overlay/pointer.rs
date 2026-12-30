@@ -31,6 +31,7 @@ impl CaptureOverlay {
         let prev = self.cursor_monitor;
         self.cursor_monitor = Some(monitor_idx);
         self.cursor_pos = pos;
+        self.clear_transient_vision_status();
         if let Some(p) = prev
             && p != monitor_idx
         {
@@ -44,6 +45,7 @@ impl CaptureOverlay {
         if self.cursor_monitor == Some(monitor_idx) {
             self.cursor_monitor = None;
             self.hovered_toolbar = None;
+            self.hovered_qr_pill = None;
             if let OverlayPhase::HoverSnap { hovered_window } = &mut self.phase
                 && hovered_window.is_some_and(|(idx, _)| idx == monitor_idx)
             {
@@ -64,6 +66,7 @@ impl CaptureOverlay {
     pub fn on_pointer_motion(&mut self, monitor_idx: usize, pos: (f64, f64), shift: bool) {
         self.cursor_monitor = Some(monitor_idx);
         self.cursor_pos = pos;
+        self.clear_transient_vision_status();
 
         let ix = pos.0.round() as i32;
         let iy = pos.1.round() as i32;
@@ -190,50 +193,15 @@ impl CaptureOverlay {
                 }
             }
             OverlayPhase::Selected { .. } => {
-                let prev_hover = self.hovered_toolbar;
+                let prev = (self.hovered_toolbar, self.hovered_qr_pill);
                 self.update_hover_state(monitor_idx, pos);
-                if prev_hover != self.hovered_toolbar || self.editor.eyedropper_active() {
+                if prev != (self.hovered_toolbar, self.hovered_qr_pill)
+                    || self.editor.eyedropper_active()
+                {
                     self.mark_dirty(monitor_idx);
                 }
             }
         }
-    }
-
-    /// Scroll the open font picker popover or quick-adjust `CaptureDeck` wheel controls
-    /// (Delay Timer `0–15s`, Record Format circular wrap, Record FPS clamped).
-    pub fn on_pointer_axis(&mut self, monitor_idx: usize, pos: (f64, f64), steps: f32) -> bool {
-        let OverlayPhase::Selected {
-            monitor_idx: sel_mon,
-            rect,
-        } = self.phase
-        else {
-            return false;
-        };
-        if sel_mon != monitor_idx {
-            return false;
-        }
-        let layout = self.toolbar_layout(monitor_idx, rect);
-        if self.editor.is_font_picker_open() {
-            let over_panel = layout.font_picker_rect.is_some_and(|(x, y, w, h)| {
-                let px = pos.0 as f32;
-                let py = pos.1 as f32;
-                px >= x && px <= x + w && py >= y && py <= y + h
-            });
-            if over_panel {
-                if self.editor.scroll_font_picker(steps) {
-                    self.update_hover_state(monitor_idx, pos);
-                    self.mark_dirty(monitor_idx);
-                }
-                return true;
-            }
-        }
-        if let Some(hit) = layout.wheel_hit_test(pos.0, pos.1)
-            && self.handle_deck_wheel(hit, steps)
-        {
-            self.update_hover_state(monitor_idx, pos);
-            return true;
-        }
-        false
     }
 
     pub fn on_left_press(
@@ -244,6 +212,7 @@ impl CaptureOverlay {
     ) -> OverlayPointerOutcome {
         self.cursor_monitor = Some(monitor_idx);
         self.cursor_pos = pos;
+        self.clear_transient_vision_status();
         let ix = pos.0.round() as i32;
         let iy = pos.1.round() as i32;
 
@@ -322,6 +291,7 @@ impl CaptureOverlay {
                             ToolbarAction::LiveToggle
                             | ToolbarAction::ToggleAnnotate
                             | ToolbarAction::ClearAll => unreachable!(),
+                            ToolbarAction::Ocr => Action::OverlayOcr,
                             ToolbarAction::Pin => Action::OverlayPin,
                             ToolbarAction::Save => Action::OverlaySave,
                             ToolbarAction::Copy => Action::OverlayCopy,
@@ -361,6 +331,9 @@ impl CaptureOverlay {
             }
             if layout.contains_any_capsule(pos.0, pos.1) {
                 return OverlayPointerOutcome::None;
+            }
+            if let Some(qr_hit) = self.hit_test_qr_pill(monitor_idx, rect, pos) {
+                return OverlayPointerOutcome::QrPillClick(qr_hit);
             }
             if self.live_mode {
                 return OverlayPointerOutcome::None;
@@ -558,6 +531,7 @@ impl CaptureOverlay {
         let prev_recent = self.editor.recent_fonts.clone();
         self.editor = CanvasEditor::new_with_style_and_recent(true, None, prev_style, prev_recent);
         self.cached_crop = None;
+        self.clear_vision_state();
         self.phase = OverlayPhase::DraggingNew {
             monitor_idx,
             anchor_x: clamped_x,
@@ -581,6 +555,7 @@ impl CaptureOverlay {
     ) -> OverlayPointerOutcome {
         self.cursor_monitor = Some(monitor_idx);
         self.cursor_pos = pos;
+        self.clear_transient_vision_status();
 
         if self.deck_drag.on_release() || self.toolbar_drag.on_release() {
             self.update_hover_state(monitor_idx, pos);
@@ -653,6 +628,9 @@ impl CaptureOverlay {
                         return OverlayPointerOutcome::None;
                     }
                     self.annotate_open = self.photo_annotate_pref;
+                    if self.delivery == CaptureDelivery::Interactive {
+                        self.refresh_auto_qr();
+                    }
                     self.update_hover_state(monitor_idx, pos);
                     self.mark_all_dirty();
                     if self.delivery != CaptureDelivery::Interactive {
@@ -676,6 +654,7 @@ impl CaptureOverlay {
                     rect: current_rect,
                 };
                 self.cached_crop = None;
+                self.refresh_auto_qr();
                 self.update_hover_state(monitor_idx, pos);
                 self.mark_dirty(adj_mon);
             }
@@ -774,6 +753,7 @@ impl CaptureOverlay {
                 self.editor =
                     CanvasEditor::new_with_style_and_recent(true, None, prev_style, prev_recent);
                 self.cached_crop = None;
+                self.clear_vision_state();
                 if let Some(idx) = self.cursor_monitor {
                     let pos = self.cursor_pos;
                     self.update_hover_state(idx, pos);

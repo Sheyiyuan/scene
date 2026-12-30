@@ -278,6 +278,10 @@ pub fn tooltip_for_hit(
                 Some((label.to_owned(), None))
             }
             ToolbarAction::ToggleAnnotate => Some(("批注".to_owned(), None)),
+            ToolbarAction::Ocr => Some((
+                "提取文字".to_owned(),
+                keymap.display_shortcut(Action::OverlayOcr),
+            )),
             ToolbarAction::Pin => Some((
                 "贴图".to_owned(),
                 keymap.display_shortcut(Action::OverlayPin),

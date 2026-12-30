@@ -362,7 +362,7 @@ pub(super) fn draw_record_summary_pill(
     let px = (1.0 / scale.max(0.5)).max(0.8);
     let sx = dx + DECK_SUMMARY_X;
     let sy = dy + ROW_Y;
-    let (sw, sh) = (74.0_f32, CTRL_H);
+    let (sw, sh) = (100.0_f32, CTRL_H);
     let open = state.record.open;
     let fmt_hov = hovered == Some(ToolbarHit::RecordSummaryFormat);
     let fps_hov = hovered == Some(ToolbarHit::RecordSummaryFps);
@@ -382,9 +382,9 @@ pub(super) fn draw_record_summary_pill(
         pixmap.fill_path(&path, &aa_paint(bg), FillRule::Winding, xf, None);
     }
     let hover_hl = if fmt_hov && !open {
-        Some((sx + 1.0, 39.0))
+        Some((sx + 1.0, 51.0))
     } else if fps_hov && !open {
-        Some((sx + 40.0, 33.0))
+        Some((sx + 52.0, 47.0))
     } else {
         None
     };
@@ -402,7 +402,7 @@ pub(super) fn draw_record_summary_pill(
     if let Some(path) = theme::rounded_rect_path(sx, sy, sw, sh, CONTROL_RADIUS) {
         pixmap.stroke_path(&path, &aa_paint(border), &hairline_stroke(scale), xf, None);
     }
-    if let Some(inner_div) = Rect::from_xywh(sx + 40.0 - px * 0.5, sy + 5.0, px, sh - 10.0) {
+    if let Some(inner_div) = Rect::from_xywh(sx + 52.0 - px * 0.5, sy + 5.0, px, sh - 10.0) {
         pixmap.fill_rect(inner_div, &aa_paint(pal.sep), xf, None);
     }
 
@@ -416,7 +416,7 @@ pub(super) fn draw_record_summary_pill(
         format_badge_label(state.record.format),
         sx + 1.0,
         sy,
-        39.0,
+        51.0,
         sh,
         10.0,
         true,
@@ -433,9 +433,9 @@ pub(super) fn draw_record_summary_pill(
     text.draw_label_centered(
         pixmap,
         &fps_label,
-        sx + 41.0,
+        sx + 53.0,
         sy,
-        22.0,
+        31.0,
         sh,
         10.0,
         true,
@@ -445,7 +445,7 @@ pub(super) fn draw_record_summary_pill(
     theme::draw_icon(
         pixmap,
         IconKind::ChevronDown,
-        sx + 66.5,
+        sx + 91.0,
         sy + sh * 0.5,
         9.5,
         rgba_tuple(pal.text_secondary),

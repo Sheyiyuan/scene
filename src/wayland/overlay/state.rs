@@ -257,6 +257,7 @@ impl CaptureOverlay {
                 rect: next,
             };
             self.cached_crop = None;
+            self.refresh_auto_qr();
             self.mark_dirty(monitor_idx);
         }
     }
@@ -300,6 +301,7 @@ impl CaptureOverlay {
                 self.record_popover.open = false;
                 self.close_delay_popover();
                 self.annotate_open = self.photo_annotate_pref;
+                self.refresh_auto_qr();
                 if let Some(idx) = self.selected_monitor_idx() {
                     self.mark_dirty(idx);
                 }
@@ -332,6 +334,8 @@ impl CaptureOverlay {
                 self.editor.active_tool = None;
                 self.editor.selected_item = None;
                 self.editor.draft = None;
+                self.qr_hits.clear();
+                self.hovered_qr_pill = None;
                 self.mark_all_dirty();
                 if was_live {
                     OverlayPointerOutcome::SyncLiveInputRegion
@@ -447,9 +451,15 @@ impl CaptureOverlay {
             } if sel_mon == monitor_idx => {
                 let layout = self.toolbar_layout(monitor_idx, rect);
                 self.hovered_toolbar = layout.hit_test(pos.0, pos.1);
+                self.hovered_qr_pill = if self.hovered_toolbar.is_none() {
+                    self.hit_test_qr_pill(monitor_idx, rect, pos)
+                } else {
+                    None
+                };
             }
             _ => {
                 self.hovered_toolbar = None;
+                self.hovered_qr_pill = None;
             }
         }
     }
@@ -511,7 +521,7 @@ impl CaptureOverlay {
         )
     }
 
-    pub(super) fn ensure_crop_image(
+    pub(crate) fn ensure_crop_image(
         &mut self,
         monitor_idx: usize,
         rect: RectI,
@@ -580,6 +590,9 @@ impl CaptureOverlay {
                 }
                 if layout.contains_any_capsule(pos.0, pos.1) {
                     return Shape::Default;
+                }
+                if self.hit_test_qr_pill(monitor_idx, rect, pos).is_some() {
+                    return Shape::Pointer;
                 }
 
                 if self.editor.eyedropper_active {

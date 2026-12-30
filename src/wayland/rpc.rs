@@ -153,6 +153,22 @@ impl DaemonState {
                 self.unghost_all_pins();
                 RpcResult::ok(self.status())
             }
+            DaemonRequest::Ocr => {
+                match self.start_vision_capture(crate::protocol::CaptureDelivery::Ocr, None) {
+                    Ok(v) => RpcResult::ok(v),
+                    Err(msg) => RpcResult::err(ERR_INTERNAL_ERROR, msg),
+                }
+            }
+            DaemonRequest::Qr => {
+                match self.start_vision_capture(crate::protocol::CaptureDelivery::Qr, None) {
+                    Ok(v) => RpcResult::ok(v),
+                    Err(msg) => RpcResult::err(ERR_INTERNAL_ERROR, msg),
+                }
+            }
+            DaemonRequest::CopyText { text } => {
+                self.write_clipboard(ClipboardContent::Text(text), None);
+                RpcResult::ok(json!({ "ok": true }))
+            }
             DaemonRequest::Reauth => match self.reauthorize_displays() {
                 Ok(count) => RpcResult::ok(json!({ "reauthorized": true, "displays": count })),
                 Err(msg) => RpcResult::err(ERR_INTERNAL_ERROR, msg),

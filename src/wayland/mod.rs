@@ -7,6 +7,7 @@ pub mod pin;
 pub mod record_hud;
 pub mod scroll_hud;
 pub mod toolbar;
+pub mod vision;
 
 mod actions;
 mod capture;
@@ -96,6 +97,7 @@ use self::{
     pin::{ContextMenu, PinToolbarSurface, PinWindow},
     record_hud::RecordHud,
     scroll_session::ActiveScrollSession,
+    vision::{VisionOcrCompletion, VisionWorker},
 };
 
 const CARET_TICK_INTERVAL: Duration = Duration::from_millis(150);
@@ -207,6 +209,10 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         portal_theme::spawn_portal_theme_watcher(theme_tx);
     }
 
+    // 6. Dedicated background PaddleOCR worker channel (never blocks the Wayland loop).
+    let (vision_done_tx, vision_done_rx) = calloop::channel::channel::<VisionOcrCompletion>();
+    let vision_worker = VisionWorker::new(vision_done_tx);
+
     let initial_capture_cursor = app_config.capture.show_cursor;
     let mut state = DaemonState {
         conn: conn.clone(),
@@ -285,6 +291,7 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         record_done_tx,
         scroll_session: None,
         next_scroll_session_id: 1,
+        vision_worker,
 
         exit: false,
     };
@@ -306,6 +313,7 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
             match tray_evt {
                 TrayEvent::Action(action) => app.dispatch_action(action, None),
                 TrayEvent::StartScrollCapture => app.trigger_scroll_capture(None),
+                TrayEvent::StartOcrCapture => app.trigger_ocr_capture_from_tray(None),
             }
         }
     })?;
@@ -325,6 +333,12 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     loop_handle.insert_source(theme_rx, |evt, _, app| {
         if let ChannelEvent::Msg(mode) = evt {
             app.apply_theme_mode(mode);
+        }
+    })?;
+
+    loop_handle.insert_source(vision_done_rx, |evt, _, app| {
+        if let ChannelEvent::Msg(done) = evt {
+            app.on_vision_ocr_done(done);
         }
     })?;
 
@@ -421,6 +435,7 @@ pub struct DaemonState {
     record_done_tx: calloop::channel::Sender<(u64, Result<RecordCompletion, RecordError>)>,
     scroll_session: Option<ActiveScrollSession>,
     next_scroll_session_id: u64,
+    vision_worker: VisionWorker,
 
     exit: bool,
 }

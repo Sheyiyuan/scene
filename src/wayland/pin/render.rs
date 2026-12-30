@@ -1,5 +1,7 @@
 //! Software rendering and Wayland buffer commit for [`PinWindow`].
 
+use std::time::Instant;
+
 use smithay_client_toolkit::shell::WaylandSurface;
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use wayland_client::{QueueHandle, protocol::wl_shm};
@@ -11,7 +13,12 @@ use crate::{
     image_io::RgbaImage,
     text::TextEngine,
     theme::{self, PANEL_RADIUS, rgba_tuple, rgba_with_alpha},
-    wayland::{DaemonState, editor::CanvasEditor, toolbar::draw_tooltip},
+    wayland::{
+        DaemonState,
+        editor::CanvasEditor,
+        toolbar::draw_tooltip,
+        vision::{PinOcrOverlay, TransientStatus, draw_status_pill},
+    },
 };
 
 use super::window::{CLOSE_BADGE_OFFSET, PinWindow};
@@ -51,6 +58,8 @@ impl PinWindow {
             self.annotating,
             self.hovered,
             self.close_hovered,
+            self.ocr_overlay.as_ref(),
+            self.vision_status.as_ref(),
             pixmap,
             scale_f,
             keymap,
@@ -102,6 +111,8 @@ impl PinWindow {
             self.annotating,
             self.hovered,
             self.close_hovered,
+            self.ocr_overlay.as_ref(),
+            self.vision_status.as_ref(),
             pixmap,
             scale_f,
             keymap,
@@ -147,6 +158,8 @@ pub(super) fn render_pin_to_pixmap(
     annotating: bool,
     hovered: bool,
     close_hovered: bool,
+    ocr_overlay: Option<&PinOcrOverlay>,
+    vision_status: Option<&TransientStatus>,
     pixmap: &mut Pixmap,
     scale_f: f32,
     keymap: &Keymap,
@@ -265,6 +278,14 @@ pub(super) fn render_pin_to_pixmap(
                 flip_h: transform.flipped_h,
             };
             let _ = editor.render_on_pixmap(pixmap, image, &vp, annotating, text);
+        }
+
+        // 2c. Interactive clickable OCR text-box highlights (when active and not annotating).
+        if !annotating
+            && !transform.ghost
+            && let Some(ocr) = ocr_overlay
+        {
+            ocr.render(pixmap, transform, scale_f, Instant::now());
         }
     }
 
@@ -426,5 +447,18 @@ pub(super) fn render_pin_to_pixmap(
                 );
             }
         }
+    }
+
+    // 5. Transient OCR/QR loading or feedback pill.
+    if let Some(status) = vision_status {
+        draw_status_pill(
+            pixmap,
+            &status.message,
+            (pad, pad, cw as f32, ch as f32),
+            sw as f32,
+            sh as f32,
+            text,
+            scale_f,
+        );
     }
 }

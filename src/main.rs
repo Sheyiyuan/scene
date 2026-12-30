@@ -3,6 +3,7 @@
 mod cli;
 
 use std::env;
+use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
@@ -10,13 +11,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::cli::{
-    Cli, Commands, PinsCommand, RecordSubcommand, print_actions, print_history, print_pins_list,
-    print_status, resolve_cli_path,
+    Cli, Commands, OcrArgs, PinsCommand, QrArgs, RecordSubcommand, print_actions, print_history,
+    print_pins_list, print_status, resolve_cli_path,
 };
 use scene::action::Action;
+use scene::config::AppConfig;
+use scene::image_io::RgbaImage;
 use scene::protocol::{
     AnnotateSource, CaptureCommand, CaptureDelivery, CaptureMode, DaemonRequest, DaemonStatus,
     PinSource, RecordCommand, RpcClient, RpcError, base64_encode, default_socket_path,
@@ -110,6 +113,8 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             });
             let _ = send_with_autostart(&default_socket_path(), &req)?;
         }
+        Commands::Ocr(args) => run_ocr(args)?,
+        Commands::Qr(args) => run_qr(args)?,
         Commands::Record(args) => {
             let sock = default_socket_path();
             match args.action {
@@ -260,6 +265,90 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let _ = send_with_autostart(&sock, &DaemonRequest::Trigger(action))?;
         }
     }
+    Ok(())
+}
+
+fn run_ocr(args: OcrArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if args.download_models {
+        let cfg = AppConfig::load_default_path();
+        let paths = scene::vision::ocr::download_models(&cfg.ocr)?;
+        let model_dir = paths
+            .dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "model_dir": model_dir,
+                    "det": paths.det,
+                    "cls": paths.cls,
+                    "rec": paths.rec,
+                }))?
+            );
+        } else {
+            println!("{model_dir}");
+        }
+        return Ok(());
+    }
+
+    if let Some(path) = args.path {
+        let cfg = AppConfig::load_default_path();
+        let resolved = resolve_cli_path(&path)?;
+        let bytes = fs::read(&resolved)?;
+        let img = RgbaImage::decode_png(&bytes)?;
+        let result = scene::vision::ocr::recognize_rgba_blocking(&img, &cfg.ocr)?;
+        if args.copy && !result.text.is_empty() {
+            let _ = send_with_autostart(
+                &default_socket_path(),
+                &DaemonRequest::CopyText {
+                    text: result.text.clone(),
+                },
+            )?;
+        }
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else if !result.text.is_empty() {
+            println!("{}", result.text);
+        }
+        return Ok(());
+    }
+
+    let _ = send_with_autostart(&default_socket_path(), &DaemonRequest::Ocr)?;
+    Ok(())
+}
+
+fn run_qr(args: QrArgs) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(path) = args.path {
+        let resolved = resolve_cli_path(&path)?;
+        let bytes = fs::read(&resolved)?;
+        let img = RgbaImage::decode_png(&bytes)?;
+        let hits = scene::vision::qr::decode_qr_rgba(&img);
+        if args.copy && !hits.is_empty() {
+            let joined = hits
+                .iter()
+                .map(|h| h.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let _ = send_with_autostart(
+                &default_socket_path(),
+                &DaemonRequest::CopyText { text: joined },
+            )?;
+        }
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "hits": hits }))?
+            );
+        } else {
+            for hit in hits {
+                println!("{}", hit.content);
+            }
+        }
+        return Ok(());
+    }
+
+    let _ = send_with_autostart(&default_socket_path(), &DaemonRequest::Qr)?;
     Ok(())
 }
 
@@ -456,5 +545,68 @@ mod tests {
         assert!(Cli::try_parse_from(["scene", "capture", "--scroll", "--copy"]).is_err());
         let scroll_alias = Cli::try_parse_from(["scene", "scroll"]).unwrap();
         assert!(matches!(scroll_alias.command, Commands::Scroll));
+    }
+
+    #[test]
+    fn cli_parses_ocr_and_qr_subcommands_and_flags() {
+        // Interactive `scene ocr`.
+        let ocr_interactive = Cli::try_parse_from(["scene", "ocr"]).unwrap();
+        assert!(matches!(
+            ocr_interactive.command,
+            Commands::Ocr(OcrArgs {
+                path: None,
+                json: false,
+                copy: false,
+                download_models: false,
+            })
+        ));
+
+        // Offline file OCR with `--json --copy`.
+        let ocr_file =
+            Cli::try_parse_from(["scene", "ocr", "shot.png", "--json", "--copy"]).unwrap();
+        match ocr_file.command {
+            Commands::Ocr(a) => {
+                assert_eq!(a.path, Some(PathBuf::from("shot.png")));
+                assert!(a.json);
+                assert!(a.copy);
+                assert!(!a.download_models);
+            }
+            other => panic!("expected Ocr, got {other:?}"),
+        }
+
+        // Explicit model download.
+        let ocr_dl = Cli::try_parse_from(["scene", "ocr", "--download-models", "--json"]).unwrap();
+        assert!(matches!(
+            ocr_dl.command,
+            Commands::Ocr(OcrArgs {
+                path: None,
+                json: true,
+                copy: false,
+                download_models: true,
+            })
+        ));
+        assert!(Cli::try_parse_from(["scene", "ocr", "shot.png", "--download-models"]).is_err());
+
+        // Interactive `scene qr`.
+        let qr_interactive = Cli::try_parse_from(["scene", "qr"]).unwrap();
+        assert!(matches!(
+            qr_interactive.command,
+            Commands::Qr(QrArgs {
+                path: None,
+                json: false,
+                copy: false,
+            })
+        ));
+
+        // Offline file QR decode with `--json`.
+        let qr_file = Cli::try_parse_from(["scene", "qr", "code.png", "--json"]).unwrap();
+        match qr_file.command {
+            Commands::Qr(a) => {
+                assert_eq!(a.path, Some(PathBuf::from("code.png")));
+                assert!(a.json);
+                assert!(!a.copy);
+            }
+            other => panic!("expected Qr, got {other:?}"),
+        }
     }
 }

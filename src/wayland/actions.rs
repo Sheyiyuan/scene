@@ -385,9 +385,8 @@ impl DaemonState {
                     ov.nudge(1, 0, false);
                 }
             }
-            Action::OverlayOcr | Action::OverlayQr => {
-                // Wired in SC-007 Stage 2 (overlay OCR and QR workflow).
-            }
+            Action::OverlayOcr => self.trigger_overlay_ocr(serial),
+            Action::OverlayQr => self.trigger_overlay_qr(serial),
 
             // ── Pin actions ──────────────────────────────────────────────────
             Action::PinCopy => {
@@ -539,11 +538,36 @@ impl DaemonState {
                         self.refresh_cursor_at_last_pointer();
                         return;
                     }
+                    let dismissed_ocr = self
+                        .pins
+                        .iter_mut()
+                        .find(|p| {
+                            p.id == pin_id
+                                && (p.ocr_overlay.is_some() || p.active_ocr_job.is_some())
+                        })
+                        .is_some_and(|p| {
+                            p.ocr_overlay = None;
+                            p.active_ocr_job = None;
+                            p.vision_status = None;
+                            p.mark_dirty();
+                            true
+                        });
+                    if dismissed_ocr {
+                        self.refresh_cursor_at_last_pointer();
+                        return;
+                    }
                     self.remove_pin(pin_id);
                 }
             }
-            Action::PinOcr | Action::PinQr => {
-                // Wired in SC-007 Stage 2 (pin OCR and QR workflow).
+            Action::PinOcr => {
+                if let Some(pin_id) = self.target_pin_id() {
+                    self.trigger_pin_ocr(pin_id, serial);
+                }
+            }
+            Action::PinQr => {
+                if let Some(pin_id) = self.target_pin_id() {
+                    self.trigger_pin_qr(pin_id, serial);
+                }
             }
 
             // ── Shared Annotate actions ──────────────────────────────────────

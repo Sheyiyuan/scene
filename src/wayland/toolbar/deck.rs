@@ -1,8 +1,8 @@
-//! Ultra-clean single-row constant `358 × 38` `CaptureDeck` bar for `ToolbarMode::Overlay`.
+//! Ultra-clean single-row constant `384 × 38` `CaptureDeck` bar for `ToolbarMode::Overlay`.
 //!
 //! Shares identical left-cluster coordinates (`x = 0..171`: drag grip, 3-way Photo/Record/Scroll
 //! switch, shared Cursor toggle, animated `0–15s` Delay Timer) and identical right-edge Close
-//! button (`x = 332..352`) across all three modes so toggling tabs produces zero horizontal or
+//! button (`x = 358..378`) across all three modes so toggling tabs produces zero horizontal or
 //! vertical layout shift.
 
 use std::f32::consts::{FRAC_PI_2, TAU};
@@ -24,7 +24,7 @@ use super::{
 };
 
 /// Constant logical width of the single-row `CaptureDeck` bar across Photo, Record, and Scroll modes.
-pub const CAPTURE_DECK_W: f32 = 358.0;
+pub const CAPTURE_DECK_W: f32 = 384.0;
 /// Constant logical height of the single-row `CaptureDeck` bar across all modes.
 pub const CAPTURE_DECK_H: f32 = 38.0;
 /// Compatibility alias for Photo mode deck height (identical to [`CAPTURE_DECK_H`]).
@@ -45,11 +45,11 @@ pub(super) const ROW_Y: f32 = 6.0;
 pub(super) const CTRL_H: f32 = 26.0;
 const DIV1_X: f32 = 171.0;
 pub(super) const PHOTO_DIV2_X: f32 = 237.0;
-pub(super) const RECORD_DIV2_X: f32 = 256.0;
+pub(super) const RECORD_DIV2_X: f32 = 282.0;
 const MODE_TAB_X0: f32 = 23.0;
 const MODE_TAB_STEP: f32 = 27.0;
 const RIGHT_CLUSTER_X: f32 = 172.0;
-const RIGHT_CLUSTER_W: f32 = 159.0;
+const RIGHT_CLUSTER_W: f32 = 185.0;
 const MODE_CROSSFADE_SLIDE_PX: f32 = 3.0;
 
 /// Active capture mode tab displayed inside `CaptureDeck`.
@@ -62,7 +62,7 @@ pub enum DeckMode {
 }
 
 impl DeckMode {
-    /// Constant logical `(width, height)` (`358 × 38`) of the `CaptureDeck` bar.
+    /// Constant logical `(width, height)` (`384 × 38`) of the `CaptureDeck` bar.
     pub const fn deck_size(self) -> (f32, f32) {
         (CAPTURE_DECK_W, CAPTURE_DECK_H)
     }
@@ -158,7 +158,7 @@ pub(super) fn build_layout(
         CTRL_H,
     );
 
-    // Mode-specific Right Cluster (x = 172..358).
+    // Mode-specific Right Cluster (x = 172..384).
     match state.deck_mode {
         DeckMode::Photo => {
             push(
@@ -179,7 +179,7 @@ pub(super) fn build_layout(
             );
             push(
                 items,
-                ToolbarHit::Action(ToolbarAction::Pin),
+                ToolbarHit::Action(ToolbarAction::Ocr),
                 dx + 243.0,
                 y,
                 24.0,
@@ -187,7 +187,7 @@ pub(super) fn build_layout(
             );
             push(
                 items,
-                ToolbarHit::Action(ToolbarAction::Save),
+                ToolbarHit::Action(ToolbarAction::Pin),
                 dx + 269.0,
                 y,
                 24.0,
@@ -195,8 +195,16 @@ pub(super) fn build_layout(
             );
             push(
                 items,
+                ToolbarHit::Action(ToolbarAction::Save),
+                dx + 295.0,
+                y,
+                24.0,
+                CTRL_H,
+            );
+            push(
+                items,
                 ToolbarHit::Action(ToolbarAction::Copy),
-                dx + 297.0,
+                dx + 323.0,
                 y,
                 32.0,
                 CTRL_H,
@@ -208,29 +216,29 @@ pub(super) fn build_layout(
                 ToolbarHit::RecordSummaryFormat,
                 dx + DECK_SUMMARY_X,
                 y,
-                40.0,
+                52.0,
                 CTRL_H,
             );
             push(
                 items,
                 ToolbarHit::RecordSummaryFps,
-                dx + 217.0,
+                dx + 229.0,
                 y,
-                34.0,
+                48.0,
                 CTRL_H,
             );
-            push(items, ToolbarHit::RecordStart, dx + 262.0, y, 67.0, CTRL_H);
+            push(items, ToolbarHit::RecordStart, dx + 288.0, y, 67.0, CTRL_H);
         }
         DeckMode::Scroll => {
-            push(items, ToolbarHit::ScrollStart, dx + 262.0, y, 67.0, CTRL_H);
+            push(items, ToolbarHit::ScrollStart, dx + 288.0, y, 67.0, CTRL_H);
         }
     }
 
-    // Shared Close button (x = 332..352, 20 x 26, identical position in all modes).
+    // Shared Close button (x = 358..378, 20 x 26, identical position in all modes).
     push(
         items,
         ToolbarHit::Action(ToolbarAction::Cancel),
-        dx + 332.0,
+        dx + 358.0,
         y,
         20.0,
         CTRL_H,
@@ -322,7 +330,7 @@ pub(super) fn draw_capture_deck(
         }
     }
 
-    // Mode-specific right cluster (x = 172..331): smooth opacity + 3px settle crossfade.
+    // Mode-specific right cluster (x = 172..357): smooth opacity + 3px settle crossfade.
     let cluster_bounds = (dx + RIGHT_CLUSTER_X, dy, RIGHT_CLUSTER_W, dh);
     let target = state.deck_mode;
     let from_idx = prev_mode.index();

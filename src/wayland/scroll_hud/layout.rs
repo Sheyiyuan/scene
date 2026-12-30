@@ -1,7 +1,7 @@
 //! Pure layout calculation, click-through `wl_region`, external preview strip placement,
 //! hit testing, and tooltips for [`ScrollHud`].
 //!
-//! Aligns pixel-for-pixel with `CaptureDeck`'s `358 × 38` (`r = 10`) single-row skeleton so
+//! Aligns pixel-for-pixel with `CaptureDeck`'s `384 × 38` (`r = 10`) single-row skeleton so
 //! transitioning from Scroll Ready to active scrolling produces `0px` layout shift.
 
 use smithay_client_toolkit::{
@@ -20,7 +20,7 @@ pub const BORDER_OUTER_PX: f32 = 2.5;
 pub const BORDER_INNER_PX: f32 = 1.25;
 
 /// Exact logical width of the single-row scroll HUD capsule (matches `CAPTURE_DECK_W`).
-pub const SCROLL_HUD_W: f32 = 358.0;
+pub const SCROLL_HUD_W: f32 = 384.0;
 /// Exact logical height of the single-row scroll HUD capsule (matches `CAPTURE_DECK_H`).
 pub const SCROLL_HUD_H: f32 = 38.0;
 
@@ -40,15 +40,15 @@ const CTRL_H: f32 = 26.0;
 const GRIP_X: f32 = 6.0;
 const GRIP_W: f32 = 12.0;
 const STATUS_X: f32 = 24.0;
-const STATUS_W: f32 = 166.0;
-const DIV_X: f32 = 196.0;
-const PIN_X: f32 = 204.0;
+const STATUS_W: f32 = 192.0;
+const DIV_X: f32 = 222.0;
+const PIN_X: f32 = 230.0;
 const PIN_W: f32 = 30.0;
-const SAVE_X: f32 = 238.0;
+const SAVE_X: f32 = 264.0;
 const SAVE_W: f32 = 30.0;
-const COPY_X: f32 = 274.0;
+const COPY_X: f32 = 300.0;
 const COPY_W: f32 = 52.0;
-const CANCEL_X: f32 = 332.0;
+const CANCEL_X: f32 = 358.0;
 const CANCEL_W: f32 = 20.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -122,7 +122,7 @@ pub fn compute_preview_card_rect(
     right_cand.or(left_cand)
 }
 
-/// Pure computed logical layout for the scroll capture border, `358 × 38` HUD capsule, and
+/// Pure computed logical layout for the scroll capture border, `384 × 38` HUD capsule, and
 /// optional external live preview strip.
 #[derive(Debug, Clone)]
 pub struct ScrollHudLayout {
@@ -139,7 +139,7 @@ pub struct ScrollHudLayout {
 }
 
 impl ScrollHudLayout {
-    /// Fixed logical dimensions `(358 × 38)` matching `CaptureDeck` and `RecordHud`.
+    /// Fixed logical dimensions `(384 × 38)` matching `CaptureDeck` and `RecordHud`.
     pub const fn capsule_size() -> (f32, f32) {
         (SCROLL_HUD_W, SCROLL_HUD_H)
     }
@@ -231,7 +231,7 @@ impl ScrollHudLayout {
         }
     }
 
-    /// Return `true` when `(px, py)` lies inside the `358 × 38` HUD capsule.
+    /// Return `true` when `(px, py)` lies inside the `384 × 38` HUD capsule.
     pub fn contains_capsule(&self, px: f64, py: f64) -> bool {
         let px = px as f32;
         let py = py as f32;
@@ -263,7 +263,7 @@ impl ScrollHudLayout {
 impl ScrollHud {
     /// Apply strict click-through `wl_region`:
     /// - During active capsule drag: full-surface input (`None`) so fast drags never drop.
-    /// - Otherwise: ONLY the `358 × 38` HUD capsule (+4px pad) receives pointer input; both
+    /// - Otherwise: ONLY the `384 × 38` HUD capsule (+4px pad) receives pointer input; both
     ///   `scroll_rect` interior and the external preview strip remain 100% mouse/wheel pass-through.
     pub fn apply_input_region(&self, compositor: &CompositorState) {
         let wl_surf = self.layer.wl_surface();

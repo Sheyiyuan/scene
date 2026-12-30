@@ -31,6 +31,7 @@ pub struct TraySnapshot {
 pub enum TrayEvent {
     Action(Action),
     StartScrollCapture,
+    StartOcrCapture,
 }
 
 /// Format elapsed recording seconds as `MM:SS`.
@@ -56,6 +57,10 @@ impl SceneTray {
 
     fn emit_scroll_start(&self) {
         let _ = self.tx.send(TrayEvent::StartScrollCapture);
+    }
+
+    fn emit_ocr_start(&self) {
+        let _ = self.tx.send(TrayEvent::StartOcrCapture);
     }
 }
 
@@ -219,6 +224,13 @@ impl Tray for SceneTray {
                 label: "滚动长截图".into(),
                 enabled: !self.snapshot.recording && !self.snapshot.scrolling,
                 activate: Box::new(|tray: &mut Self| tray.emit_scroll_start()),
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: "文字识别".into(),
+                enabled: !self.snapshot.recording && !self.snapshot.scrolling,
+                activate: Box::new(|tray: &mut Self| tray.emit_ocr_start()),
                 ..Default::default()
             }
             .into(),
@@ -784,6 +796,10 @@ mod tests {
         assert!(idle_menu.iter().any(|item| matches!(
             item,
             MenuItem::Standard(StandardItem { label, enabled: true, .. }) if label == "滚动长截图"
+        )));
+        assert!(idle_menu.iter().any(|item| matches!(
+            item,
+            MenuItem::Standard(StandardItem { label, enabled: true, .. }) if label == "文字识别"
         )));
         assert!(idle_menu.iter().any(|item| matches!(
             item,

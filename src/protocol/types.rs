@@ -40,6 +40,8 @@ pub enum CaptureDelivery {
     Save(PathBuf),
     Record(RecordOptions),
     Scroll,
+    Ocr,
+    Qr,
 }
 
 /// Parameters for the `"capture"` RPC command.
@@ -162,6 +164,11 @@ pub enum DaemonRequest {
     PinsToggle,
     PinsClear,
     PinsUnghost,
+    Ocr,
+    Qr,
+    CopyText {
+        text: String,
+    },
     Reauth,
     Quit,
 }
@@ -197,6 +204,9 @@ impl DaemonRequest {
             Self::PinsToggle => ("pins.toggle", Value::Null),
             Self::PinsClear => ("pins.clear", Value::Null),
             Self::PinsUnghost => ("pins.unghost", Value::Null),
+            Self::Ocr => ("ocr", Value::Null),
+            Self::Qr => ("qr", Value::Null),
+            Self::CopyText { text } => ("clipboard.copy_text", json!({ "text": text })),
             Self::Reauth => ("reauth", Value::Null),
             Self::Quit => ("quit", Value::Null),
         }
@@ -214,6 +224,16 @@ impl DaemonRequest {
             "pins.toggle" => Ok(Self::PinsToggle),
             "pins.clear" => Ok(Self::PinsClear),
             "pins.unghost" => Ok(Self::PinsUnghost),
+            "ocr" => Ok(Self::Ocr),
+            "qr" => Ok(Self::Qr),
+            "clipboard.copy_text" => {
+                let text = params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| (ERR_INVALID_PARAMS, "missing string field 'text'".to_owned()))?
+                    .to_owned();
+                Ok(Self::CopyText { text })
+            }
             "record.stop" => Ok(Self::RecordStop),
             "record.pause_toggle" => Ok(Self::RecordPauseToggle),
             "record.cancel" => Ok(Self::RecordCancel),

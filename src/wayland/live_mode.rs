@@ -244,6 +244,7 @@ impl DaemonState {
         match next {
             LiveFreezeAction::ResumeEdit => {
                 if let Some(ov) = &mut self.overlay {
+                    ov.refresh_auto_qr();
                     ov.mark_all_dirty();
                 }
                 self.sync_overlay_live_input_regions();
@@ -327,6 +328,9 @@ impl DaemonState {
             OverlayPointerOutcome::SyncCaptureCursor(show) => {
                 self.capture_show_cursor = show;
                 self.sync_tray();
+            }
+            OverlayPointerOutcome::QrPillClick(hit) => {
+                self.handle_overlay_qr_pill_click(hit, serial);
             }
         }
     }
@@ -444,6 +448,7 @@ impl DaemonState {
             }
             ov.capture_show_cursor = next_show_cursor;
             ov.capturing_live_frame = false;
+            ov.refresh_auto_qr();
             ov.mark_all_dirty();
             self.capture_show_cursor = next_show_cursor;
             self.sync_tray();

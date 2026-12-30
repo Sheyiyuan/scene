@@ -247,4 +247,23 @@ fn record_and_cursor_protocol_roundtrip() {
         DaemonRequest::from_method_params(cm, cp).unwrap(),
         with_cursor
     );
+
+    // OCR, QR, and CopyText protocol roundtrip.
+    for (req, expected_method) in [
+        (DaemonRequest::Ocr, "ocr"),
+        (DaemonRequest::Qr, "qr"),
+        (
+            DaemonRequest::CopyText {
+                text: "识别结果".to_owned(),
+            },
+            "clipboard.copy_text",
+        ),
+    ] {
+        let (method, params) = req.to_method_params();
+        assert_eq!(method, expected_method);
+        assert_eq!(
+            DaemonRequest::from_method_params(method, params).unwrap(),
+            req
+        );
+    }
 }

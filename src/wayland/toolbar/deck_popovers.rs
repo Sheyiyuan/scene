@@ -211,7 +211,7 @@ pub(super) fn compute_deck_popover_origins(
         };
     }
     if state.show_record_popover(mode) {
-        let anchor_x = dr.0 + DECK_SUMMARY_X + 37.0 - RECORD_POPOVER_W * 0.5;
+        let anchor_x = dr.0 + DECK_SUMMARY_X + 50.0 - RECORD_POPOVER_W * 0.5;
         let origin = place_deck_popover(
             dr,
             anchor_x,

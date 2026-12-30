@@ -135,7 +135,11 @@ impl DaemonState {
 
         if !matches!(
             cmd.delivery,
-            CaptureDelivery::Interactive | CaptureDelivery::Record(_) | CaptureDelivery::Scroll
+            CaptureDelivery::Interactive
+                | CaptureDelivery::Record(_)
+                | CaptureDelivery::Scroll
+                | CaptureDelivery::Ocr
+                | CaptureDelivery::Qr
         ) && cmd.mode != CaptureMode::Region
         {
             return match cmd.mode {
@@ -265,6 +269,7 @@ impl DaemonState {
             self.persisted_style.recent_fonts.clone(),
             &self.app_config.record,
             show_cursor,
+            self.app_config.ocr.auto_detect_qr,
         ));
         let _ = self.conn.flush();
         Ok(json!({ "overlay_active": true }))
@@ -491,6 +496,7 @@ impl DaemonState {
             snap.recent_fonts,
             &self.app_config.record,
             snap.show_cursor,
+            self.app_config.ocr.auto_detect_qr,
         );
         ov.editor.doc = snap.doc;
         ov.delay_popover.set_delay(snap.delay_secs);
@@ -688,9 +694,11 @@ impl DaemonState {
                 );
                 Ok(json!({ "delivered": "save", "path": saved }))
             }
-            CaptureDelivery::Interactive | CaptureDelivery::Record(_) | CaptureDelivery::Scroll => {
-                Ok(json!({ "ok": true }))
-            }
+            CaptureDelivery::Interactive
+            | CaptureDelivery::Record(_)
+            | CaptureDelivery::Scroll
+            | CaptureDelivery::Ocr
+            | CaptureDelivery::Qr => Ok(json!({ "ok": true })),
         }
     }
 
@@ -753,6 +761,8 @@ impl DaemonState {
                     diagnostics::report_error("无法开始长截图", &err);
                 }
             }
+            CaptureDelivery::Ocr => self.trigger_overlay_ocr(serial),
+            CaptureDelivery::Qr => self.trigger_overlay_qr(serial),
             CaptureDelivery::Save(path) => {
                 let selection = self
                     .overlay

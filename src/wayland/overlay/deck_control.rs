@@ -8,11 +8,47 @@ use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 
 use crate::wayland::toolbar::{DeckMode, ToolbarHit};
 
-use super::{CaptureOverlay, OverlayPointerOutcome};
+use super::{CaptureOverlay, OverlayPhase, OverlayPointerOutcome};
 
 const DELAY_CARET_BLINK_MS: u128 = 530;
 
 impl CaptureOverlay {
+    /// Scroll the open font picker popover or quick-adjust `CaptureDeck` wheel controls
+    /// (Delay Timer `0–15s`, Record Format circular wrap, Record FPS clamped).
+    pub fn on_pointer_axis(&mut self, monitor_idx: usize, pos: (f64, f64), steps: f32) -> bool {
+        let OverlayPhase::Selected {
+            monitor_idx: sel_mon,
+            rect,
+        } = self.phase
+        else {
+            return false;
+        };
+        if sel_mon != monitor_idx {
+            return false;
+        }
+        let layout = self.toolbar_layout(monitor_idx, rect);
+        if self.editor.is_font_picker_open() {
+            let over_panel = layout.font_picker_rect.is_some_and(|(x, y, w, h)| {
+                let px = pos.0 as f32;
+                let py = pos.1 as f32;
+                px >= x && px <= x + w && py >= y && py <= y + h
+            });
+            if over_panel {
+                if self.editor.scroll_font_picker(steps) {
+                    self.update_hover_state(monitor_idx, pos);
+                    self.mark_dirty(monitor_idx);
+                }
+                return true;
+            }
+        }
+        if let Some(hit) = layout.wheel_hit_test(pos.0, pos.1)
+            && self.handle_deck_wheel(hit, steps)
+        {
+            self.update_hover_state(monitor_idx, pos);
+            return true;
+        }
+        false
+    }
     /// Return `true` when the Delay Timer Popover's custom numeric input currently has focus.
     pub fn delay_input_focused(&self) -> bool {
         !self.standalone
