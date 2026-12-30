@@ -32,7 +32,6 @@ use super::{
 };
 
 const SCROLL_POLL_INTERVAL: Duration = Duration::from_millis(100);
-const SCROLL_CAPTURE_FPS: u32 = 120;
 
 /// Live background scroll-stitching session paired with its click-through [`ScrollHud`].
 pub(super) struct ActiveScrollSession {
@@ -198,7 +197,7 @@ impl DaemonState {
 
         let sub = self
             .session
-            .subscribe_frames(target.display_index, SCROLL_CAPTURE_FPS, show_cursor)
+            .subscribe_frames_unthrottled(target.display_index, show_cursor)
             .map_err(|e| format!("failed to subscribe to scroll frames: {e}"))?;
 
         let handle = ScrollHandle::start(sub, crop_phys, initial_crop)?;

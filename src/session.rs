@@ -454,7 +454,7 @@ impl CaptureSession {
             CursorMode::Hidden
         };
         let config = SessionConfig::screencast()
-            .with_max_fps(120)
+            .with_max_fps(240)
             .with_cursor_mode(cursor_mode);
         let backend = skypath_core::screencast(config)?;
 
@@ -565,7 +565,8 @@ impl CaptureSession {
         Ok((captures, false))
     }
 
-    /// Subscribe to a continuous frame stream for `display_index` at up to `max_fps`.
+    /// Subscribe to a continuous frame stream for `display_index` at up to `max_fps`
+    /// (`None` = unthrottled native compositor cadence up to PipeWire's negotiated ceiling).
     ///
     /// Uses the `CursorMode::Embedded` session when `show_cursor == true`, or `CursorMode::Hidden`
     /// otherwise.
@@ -577,8 +578,20 @@ impl CaptureSession {
     ) -> Result<FrameSubscription, SessionError> {
         let backend = self.ensure_connected_cursor(show_cursor)?;
         let request = FrameStreamRequest::new(display_index)
-            .with_max_fps(max_fps.clamp(1, 120))
+            .with_max_fps(max_fps.clamp(1, 240))
             .with_queue_capacity(24);
+        Ok(backend.subscribe_frames(request)?)
+    }
+
+    /// Subscribe to an unthrottled frame stream matching the display's native refresh rate
+    /// (up to 240Hz, zero artificial FPS ceiling) for high-refresh-rate scroll stitching.
+    pub fn subscribe_frames_unthrottled(
+        &mut self,
+        display_index: u32,
+        show_cursor: bool,
+    ) -> Result<FrameSubscription, SessionError> {
+        let backend = self.ensure_connected_cursor(show_cursor)?;
+        let request = FrameStreamRequest::new(display_index).with_queue_capacity(24);
         Ok(backend.subscribe_frames(request)?)
     }
 
